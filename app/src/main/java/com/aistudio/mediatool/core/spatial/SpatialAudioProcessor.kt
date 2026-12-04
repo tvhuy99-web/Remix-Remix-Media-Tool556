@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.core.spatial
 
+import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
@@ -10,18 +11,20 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
- * Media3 ExoPlayer real-time AudioProcessor backed by Steam Audio 4.8.1 (HOA room + LR4 bass
- * management + dual binaural speakers). Parameter updates apply on the next 512-frame block (~10 ms)
- * without restarting playback.
+ * Media3 ExoPlayer real-time AudioProcessor backed by Steam Audio 4.8.1 (splayed-wall dual-source
+ * HOA room + LR4 bass management + optional True-Stereo BRIR convolution).
  */
 @OptIn(UnstableApi::class)
 class SpatialAudioProcessor(
+    context: Context,
     initialConfig: SoundstageConfig = SoundstageConfig(),
 ) : BaseAudioProcessor() {
 
+    private val appContext = context.applicationContext
     private val desiredConfig = AtomicReference(initialConfig.normalized())
     private var appliedConfig: SoundstageConfig = initialConfig.normalized()
     private var activeSofaPath: String? = null
+    private var activeBrirPath: String? = null
     private var session: RealtimeSpatialSessionHandle? = null
 
     private var inputFloatScratch = FloatArray(RealtimeSpatialBridge.DEFAULT_FRAME_SIZE * 2)
@@ -115,25 +118,31 @@ class SpatialAudioProcessor(
         val sampleRate = inputAudioFormat.sampleRate
         if (sampleRate <= 0) return
         val target = desiredConfig.get()
-        if (session != null && activeSofaPath == target.customSofaPath) return
+        val resolvedBrir = BrirAssetStore.resolveBrirPath(appContext, target)
+        if (session != null && activeSofaPath == target.customSofaPath && activeBrirPath == resolvedBrir) {
+            return
+        }
         releaseSession()
         runCatching {
             val created = RealtimeSpatialBridge.createSession(
                 sampleRate = sampleRate,
                 frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                 sofaPath = target.customSofaPath,
+                brirPath = resolvedBrir,
             )
             created.updateParams(target)
             session = created
             appliedConfig = target
             activeSofaPath = target.customSofaPath
+            activeBrirPath = resolvedBrir
         }
     }
 
     private fun syncParamsIfNeeded() {
         val target = desiredConfig.get()
         if (target == appliedConfig) return
-        if (target.customSofaPath != activeSofaPath) {
+        val resolvedBrir = BrirAssetStore.resolveBrirPath(appContext, target)
+        if (target.customSofaPath != activeSofaPath || resolvedBrir != activeBrirPath) {
             ensureSession()
             return
         }
@@ -145,5 +154,6 @@ class SpatialAudioProcessor(
         session?.close()
         session = null
         activeSofaPath = null
+        activeBrirPath = null
     }
 }

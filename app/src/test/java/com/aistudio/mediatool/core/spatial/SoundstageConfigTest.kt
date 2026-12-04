@@ -59,4 +59,13 @@ class SoundstageConfigTest {
         assertEquals(12f, vocal.gainDb, 0f)
         assertTrue(cfg.diagnosticFields()["hoa_order"] == 2)
     }
+
+    @Test
+    fun bundledBrirPresetsMapToValidAssetFilenames() {
+        assertEquals(BundledBrirPreset.NONE, BundledBrirPreset.fromName(null))
+        assertEquals("wdr_control_room_ku100.wav", BundledBrirPreset.WDR_CONTROL_ROOM.assetFileName)
+        assertEquals("binaural_listening_room.wav", BundledBrirPreset.BINAURAL_LISTENING_ROOM.assetFileName)
+        assertEquals("ku100_anechoic_stereo.wav", BundledBrirPreset.KU100_STUDIO.assetFileName)
+        assertEquals("fabian_studio_stereo.wav", BundledBrirPreset.FABIAN_STUDIO.assetFileName)
+    }
 }

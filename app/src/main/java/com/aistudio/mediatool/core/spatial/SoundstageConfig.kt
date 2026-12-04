@@ -1,6 +1,7 @@
 package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
+import java.io.File
 
 enum class AcousticRoomPreset(val label: String) {
     OFF("Tắt"),
@@ -22,6 +23,21 @@ enum class HoaOrder(val order: Int, val label: String) {
 
     companion object {
         fun fromOrder(order: Int): HoaOrder = if (order >= 3) ORDER_3 else ORDER_2
+    }
+}
+
+enum class BundledBrirPreset(val assetFileName: String?, val label: String) {
+    NONE(null, "Mô phỏng 3D (Steam Audio)"),
+    WDR_CONTROL_ROOM("wdr_control_room_ku100.wav", "Phòng thu WDR (KU100)"),
+    BINAURAL_LISTENING_ROOM("binaural_listening_room.wav", "Phòng nghe Binaural"),
+    KU100_STUDIO("ku100_anechoic_stereo.wav", "Loa kiểm âm KU100"),
+    FABIAN_STUDIO("fabian_studio_stereo.wav", "Loa kiểm âm FABIAN"),
+    CUSTOM(null, "Tệp BRIR tùy chọn"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): BundledBrirPreset =
+            entries.firstOrNull { it.name == value } ?: NONE
     }
 }
 
@@ -67,6 +83,8 @@ data class SoundstageConfig(
     val preserveBass: Boolean = true,
     val hoaOrder: HoaOrder = HoaOrder.ORDER_2,
     val customSofaPath: String? = null,
+    val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
+    val customBrirPath: String? = null,
     val layerPoses: Map<SoundstageLayer, LayerSpatialPose> = emptyMap(),
 ) {
     fun normalized(): SoundstageConfig {
@@ -78,6 +96,7 @@ data class SoundstageConfig(
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
+            customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
             layerPoses = layerPoses.mapValues { (_, pose) -> pose.normalized() },
         )
     }
@@ -96,8 +115,34 @@ data class SoundstageConfig(
             "preserve_bass" to v.preserveBass,
             "hoa_order" to v.hoaOrder.order,
             "hrtf_type" to if (v.customSofaPath == null) "built_in" else "custom_sofa",
+            "brir_preset" to v.brirPreset.name,
         )
     }
+}
+
+object BrirAssetStore {
+    fun resolveBrirPath(context: Context, config: SoundstageConfig): String? {
+        val v = config.normalized()
+        return when (v.brirPreset) {
+            BundledBrirPreset.NONE -> null
+            BundledBrirPreset.CUSTOM -> v.customBrirPath?.takeIf { File(it).isFile }
+            else -> {
+                val assetName = v.brirPreset.assetFileName ?: return null
+                materializeBundledBrir(context.applicationContext, assetName)?.absolutePath
+            }
+        }
+    }
+
+    private fun materializeBundledBrir(context: Context, assetFileName: String): File? = runCatching {
+        val dir = File(context.filesDir, "brir_bundled").apply { mkdirs() }
+        val target = File(dir, assetFileName)
+        if (!target.isFile || target.length() == 0L) {
+            context.assets.open("brir/$assetFileName").use { input ->
+                target.outputStream().use(input::copyTo)
+            }
+        }
+        target.takeIf { it.isFile && it.length() > 0L }
+    }.getOrNull()
 }
 
 object SoundstagePreferences {
@@ -116,6 +161,8 @@ object SoundstagePreferences {
             preserveBass = prefs.getBoolean("preserve_bass", true),
             hoaOrder = HoaOrder.fromOrder(prefs.getInt("hoa_order", 2)),
             customSofaPath = prefs.getString("custom_sofa_path", null),
+            brirPreset = BundledBrirPreset.fromName(prefs.getString("brir_preset", null)),
+            customBrirPath = prefs.getString("custom_brir_path", null),
         ).normalized()
     }
 
@@ -132,9 +179,12 @@ object SoundstagePreferences {
             .putFloat("room_wet", v.roomWet)
             .putBoolean("preserve_bass", v.preserveBass)
             .putInt("hoa_order", v.hoaOrder.order)
+            .putString("brir_preset", v.brirPreset.name)
             .apply {
                 if (v.customSofaPath == null) remove("custom_sofa_path")
                 else putString("custom_sofa_path", v.customSofaPath)
+                if (v.customBrirPath == null) remove("custom_brir_path")
+                else putString("custom_brir_path", v.customBrirPath)
             }
             .apply()
     }

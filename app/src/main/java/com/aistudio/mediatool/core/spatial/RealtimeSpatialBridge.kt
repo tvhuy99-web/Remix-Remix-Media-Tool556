@@ -16,12 +16,14 @@ object RealtimeSpatialBridge {
         sampleRate: Int,
         frameSize: Int = DEFAULT_FRAME_SIZE,
         sofaPath: String? = null,
+        brirPath: String? = null,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
         val handle = nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             sofaPath = sofaPath.orEmpty(),
+            brirPath = brirPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Steam Audio" }
         return RealtimeSpatialSessionHandle(handle)
@@ -31,6 +33,7 @@ object RealtimeSpatialBridge {
         inputPcm: File,
         outputPcm: File,
         config: SoundstageConfig,
+        brirPath: String? = null,
         sampleRate: Int = 48_000,
         frameSize: Int = 1_024,
     ) {
@@ -43,6 +46,7 @@ object RealtimeSpatialBridge {
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
             sofaPath = v.customSofaPath.orEmpty(),
+            brirPath = brirPath.orEmpty(),
             sampleRate = sampleRate,
             frameSize = frameSize,
             enabled = v.enabled,
@@ -94,6 +98,7 @@ object RealtimeSpatialBridge {
         sampleRate: Int,
         frameSize: Int,
         sofaPath: String,
+        brirPath: String,
     ): Long
 
     private external fun nativeUpdateParams(
@@ -124,6 +129,7 @@ object RealtimeSpatialBridge {
         inputPath: String,
         outputPath: String,
         sofaPath: String,
+        brirPath: String,
         sampleRate: Int,
         frameSize: Int,
         enabled: Boolean,

@@ -12,3 +12,9 @@
 
 Các model được tải khi chạy và không nằm trong kho mã nguồn.
 - Steam Audio SDK 4.8.1: Apache License 2.0; binary Android ARM64 và header được ghim bằng SHA-256 trong `app/src/main/cpp/third_party/steam_audio/METADATA.json`.
+
+## Bundled BRIR / HRTF Impulse Responses (48 kHz True-Stereo)
+- **WDR Control Room 1 BRIR (KU100)** — TH Köln (Stade, Bernschütz & Rühl 2012), CC BY-SA 3.0.
+- **TH Köln KU100 HRTF** — TH Köln (Bernschütz), CC BY-SA 3.0.
+- **FABIAN HRTF (TU Berlin)** — TU Berlin (Brinkmann et al., JAES 2017), CC BY 4.0.
+- **Synthetic Binaural Room** — M0Rf30/easyeffects-presets (MIT).

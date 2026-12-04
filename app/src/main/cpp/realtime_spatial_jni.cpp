@@ -3,14 +3,12 @@
 #include <phonon.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -22,7 +20,7 @@ constexpr float kSoftKneeThreshold = 0.80f;
 constexpr float kBassCrossoverHz = 120.0f;
 constexpr const char* kTag = "MediaToolRealtimeSpatial";
 
-// 2nd-order biquad filter (used in pairs for 4th-order Linkwitz-Riley crossover at 120 Hz).
+// 2nd-order biquad filter (cascaded in pairs for 4th-order Linkwitz-Riley crossover at 120 Hz).
 struct Biquad {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
     float a1 = 0.0f, a2 = 0.0f;
@@ -89,43 +87,404 @@ struct LR4Crossover {
     }
 };
 
+// Lightweight power-of-2 radix-2 FFT for real-time partitioned BRIR convolution.
+class Radix2Fft {
+public:
+    void configure(int n) {
+        n_ = n;
+        bitRev_.assign(static_cast<size_t>(n), 0);
+        int bits = 0;
+        while ((1 << bits) < n) ++bits;
+        for (int i = 0; i < n; ++i) {
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < bits; ++b) {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+            bitRev_[static_cast<size_t>(i)] = rev;
+        }
+        cosTable_.resize(static_cast<size_t>(n / 2));
+        sinTable_.resize(static_cast<size_t>(n / 2));
+        for (int i = 0; i < n / 2; ++i) {
+            const float angle = -2.0f * kPi * static_cast<float>(i) / static_cast<float>(n);
+            cosTable_[static_cast<size_t>(i)] = std::cos(angle);
+            sinTable_[static_cast<size_t>(i)] = std::sin(angle);
+        }
+    }
+
+    void transform(float* re, float* im, bool inverse) const {
+        for (int i = 0; i < n_; ++i) {
+            const int j = bitRev_[static_cast<size_t>(i)];
+            if (i < j) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        const float sign = inverse ? -1.0f : 1.0f;
+        for (int len = 2; len <= n_; len <<= 1) {
+            const int half = len >> 1;
+            const int step = n_ / len;
+            for (int i = 0; i < n_; i += len) {
+                for (int j = 0; j < half; ++j) {
+                    const int tw = j * step;
+                    const float wr = cosTable_[static_cast<size_t>(tw)];
+                    const float wi = sign * sinTable_[static_cast<size_t>(tw)];
+                    const int u = i + j;
+                    const int v = u + half;
+                    const float tr = re[v] * wr - im[v] * wi;
+                    const float ti = re[v] * wi + im[v] * wr;
+                    re[v] = re[u] - tr;
+                    im[v] = im[u] - ti;
+                    re[u] += tr;
+                    im[u] += ti;
+                }
+            }
+        }
+        if (inverse) {
+            const float invN = 1.0f / static_cast<float>(n_);
+            for (int i = 0; i < n_; ++i) {
+                re[i] *= invN;
+                im[i] *= invN;
+            }
+        }
+    }
+
+    int size() const { return n_; }
+
+private:
+    int n_ = 0;
+    std::vector<int> bitRev_;
+    std::vector<float> cosTable_;
+    std::vector<float> sinTable_;
+};
+
+// Uniformly Partitioned Overlap-Add True-Stereo (4-path: LL, LR, RL, RR) BRIR Convolver.
+class TrueStereoBrirConvolver {
+public:
+    bool loadWav(const std::string& path, int targetSampleRate, int blockSize) {
+        clear();
+        if (path.empty() || blockSize <= 0) return false;
+
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+
+        char riff[12];
+        file.read(riff, 12);
+        if (!file || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
+            return false;
+        }
+
+        uint16_t audioFormat = 0;
+        uint16_t numChannels = 0;
+        uint32_t sampleRate = 0;
+        uint16_t bitsPerSample = 0;
+        std::vector<uint8_t> pcmData;
+
+        while (file.good()) {
+            char chunkId[4];
+            uint32_t chunkSize = 0;
+            file.read(chunkId, 4);
+            file.read(reinterpret_cast<char*>(&chunkSize), 4);
+            if (!file) break;
+
+            if (std::memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16) {
+                std::vector<uint8_t> fmt(chunkSize);
+                file.read(reinterpret_cast<char*>(fmt.data()), static_cast<std::streamsize>(chunkSize));
+                if (!file) return false;
+                std::memcpy(&audioFormat, fmt.data() + 0, 2);
+                std::memcpy(&numChannels, fmt.data() + 2, 2);
+                std::memcpy(&sampleRate, fmt.data() + 4, 4);
+                std::memcpy(&bitsPerSample, fmt.data() + 14, 2);
+                if (audioFormat == 0xFFFE && chunkSize >= 26) {
+                    // WAVE_FORMAT_EXTENSIBLE: subFormat first 2 bytes at offset 24
+                    std::memcpy(&audioFormat, fmt.data() + 24, 2);
+                }
+            } else if (std::memcmp(chunkId, "data", 4) == 0) {
+                // Cap BRIR load at ~16 MB for safety.
+                const uint32_t safeBytes = std::min<uint32_t>(chunkSize, 16u * 1024u * 1024u);
+                pcmData.resize(safeBytes);
+                file.read(reinterpret_cast<char*>(pcmData.data()), static_cast<std::streamsize>(safeBytes));
+                if (!file) return false;
+                break;
+            } else {
+                file.seekg(static_cast<std::streamoff>(chunkSize), std::ios::cur);
+            }
+            if (chunkSize & 1u) file.seekg(1, std::ios::cur);
+        }
+
+        if (pcmData.empty() || sampleRate < 8000 || (numChannels != 2 && numChannels != 4)) {
+            return false;
+        }
+        const int bytesPerSample = bitsPerSample / 8;
+        if ((audioFormat != 1 && audioFormat != 3) ||
+            (bytesPerSample != 2 && bytesPerSample != 3 && bytesPerSample != 4)) {
+            return false;
+        }
+
+        const size_t frameStride = static_cast<size_t>(numChannels) * static_cast<size_t>(bytesPerSample);
+        const size_t rawFrames = pcmData.size() / frameStride;
+        if (rawFrames == 0) return false;
+
+        // Decode into 4 channels: 0=LL, 1=LR, 2=RL, 3=RR.
+        std::vector<float> ch[4];
+        for (int c = 0; c < 4; ++c) ch[c].assign(rawFrames, 0.0f);
+
+        auto decodeSample = [&](const uint8_t* p) -> float {
+            if (audioFormat == 3 && bytesPerSample == 4) {
+                float v = 0.0f;
+                std::memcpy(&v, p, 4);
+                return std::isfinite(v) ? v : 0.0f;
+            }
+            if (audioFormat == 1 && bytesPerSample == 2) {
+                int16_t s = 0;
+                std::memcpy(&s, p, 2);
+                return static_cast<float>(s) / 32768.0f;
+            }
+            if (audioFormat == 1 && bytesPerSample == 3) {
+                int32_t s = (static_cast<int32_t>(p[0])) |
+                            (static_cast<int32_t>(p[1]) << 8) |
+                            (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                return static_cast<float>(s) / 8388608.0f;
+            }
+            if (audioFormat == 1 && bytesPerSample == 4) {
+                int32_t s = 0;
+                std::memcpy(&s, p, 4);
+                return static_cast<float>(s) / 2147483648.0f;
+            }
+            return 0.0f;
+        };
+
+        for (size_t f = 0; f < rawFrames; ++f) {
+            const uint8_t* base = pcmData.data() + f * frameStride;
+            if (numChannels == 4) {
+                ch[0][f] = decodeSample(base + 0 * bytesPerSample);
+                ch[1][f] = decodeSample(base + 1 * bytesPerSample);
+                ch[2][f] = decodeSample(base + 2 * bytesPerSample);
+                ch[3][f] = decodeSample(base + 3 * bytesPerSample);
+            } else {
+                // 2-channel stereo IR: LL and RR
+                ch[0][f] = decodeSample(base + 0 * bytesPerSample);
+                ch[3][f] = decodeSample(base + 1 * bytesPerSample);
+            }
+        }
+
+        // Linear resample if BRIR sample rate differs from playback session sample rate.
+        if (static_cast<int>(sampleRate) != targetSampleRate) {
+            const double ratio = static_cast<double>(targetSampleRate) / static_cast<double>(sampleRate);
+            const size_t newFrames = std::max<size_t>(1, static_cast<size_t>(std::llround(rawFrames * ratio)));
+            for (int c = 0; c < 4; ++c) {
+                std::vector<float> resampled(newFrames, 0.0f);
+                for (size_t i = 0; i < newFrames; ++i) {
+                    const double srcPos = static_cast<double>(i) / ratio;
+                    const size_t i0 = std::min(rawFrames - 1, static_cast<size_t>(srcPos));
+                    const size_t i1 = std::min(rawFrames - 1, i0 + 1);
+                    const float frac = static_cast<float>(srcPos - static_cast<double>(i0));
+                    resampled[i] = ch[c][i0] * (1.0f - frac) + ch[c][i1] * frac;
+                }
+                ch[c].swap(resampled);
+            }
+        }
+
+        // Cap IR length to 2.5 seconds (~120,000 samples at 48 kHz) for real-time safety.
+        const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 5u / 2u;
+        const size_t irFrames = std::min(ch[0].size(), maxFrames);
+
+        blockSize_ = blockSize;
+        fftSize_ = 1;
+        while (fftSize_ < blockSize_ * 2) fftSize_ <<= 1;
+        fft_.configure(fftSize_);
+
+        numPartitions_ = static_cast<int>((irFrames + static_cast<size_t>(blockSize_) - 1u) / static_cast<size_t>(blockSize_));
+        if (numPartitions_ <= 0) return false;
+
+        std::vector<float> tmpRe(static_cast<size_t>(fftSize_), 0.0f);
+        std::vector<float> tmpIm(static_cast<size_t>(fftSize_), 0.0f);
+
+        for (int c = 0; c < 4; ++c) {
+            irRe_[c].assign(static_cast<size_t>(numPartitions_) * static_cast<size_t>(fftSize_), 0.0f);
+            irIm_[c].assign(static_cast<size_t>(numPartitions_) * static_cast<size_t>(fftSize_), 0.0f);
+            for (int p = 0; p < numPartitions_; ++p) {
+                std::fill(tmpRe.begin(), tmpRe.end(), 0.0f);
+                std::fill(tmpIm.begin(), tmpIm.end(), 0.0f);
+                const size_t start = static_cast<size_t>(p) * static_cast<size_t>(blockSize_);
+                const size_t copyLen = std::min<size_t>(static_cast<size_t>(blockSize_), irFrames - start);
+                for (size_t i = 0; i < copyLen; ++i) tmpRe[i] = ch[c][start + i];
+                fft_.transform(tmpRe.data(), tmpIm.data(), false);
+                const size_t dstOff = static_cast<size_t>(p) * static_cast<size_t>(fftSize_);
+                std::copy(tmpRe.begin(), tmpRe.end(), irRe_[c].begin() + static_cast<std::ptrdiff_t>(dstOff));
+                std::copy(tmpIm.begin(), tmpIm.end(), irIm_[c].begin() + static_cast<std::ptrdiff_t>(dstOff));
+            }
+        }
+
+        for (int chIdx = 0; chIdx < 2; ++chIdx) {
+            fdlRe_[chIdx].assign(static_cast<size_t>(numPartitions_) * static_cast<size_t>(fftSize_), 0.0f);
+            fdlIm_[chIdx].assign(static_cast<size_t>(numPartitions_) * static_cast<size_t>(fftSize_), 0.0f);
+            overlap_[chIdx].assign(static_cast<size_t>(blockSize_), 0.0f);
+        }
+        accumRe_[0].assign(static_cast<size_t>(fftSize_), 0.0f);
+        accumIm_[0].assign(static_cast<size_t>(fftSize_), 0.0f);
+        accumRe_[1].assign(static_cast<size_t>(fftSize_), 0.0f);
+        accumIm_[1].assign(static_cast<size_t>(fftSize_), 0.0f);
+        fdlPos_ = 0;
+        loaded_ = true;
+        return true;
+    }
+
+    void reset() {
+        if (!loaded_) return;
+        for (int chIdx = 0; chIdx < 2; ++chIdx) {
+            std::fill(fdlRe_[chIdx].begin(), fdlRe_[chIdx].end(), 0.0f);
+            std::fill(fdlIm_[chIdx].begin(), fdlIm_[chIdx].end(), 0.0f);
+            std::fill(overlap_[chIdx].begin(), overlap_[chIdx].end(), 0.0f);
+        }
+        fdlPos_ = 0;
+    }
+
+    void clear() {
+        loaded_ = false;
+        numPartitions_ = 0;
+        fdlPos_ = 0;
+    }
+
+    bool isLoaded() const { return loaded_; }
+
+    // Processes exactly blockSize_ frames (left/right planar in -> left/right planar out).
+    void processBlock(const float* inL, const float* inR, float* outL, float* outR) {
+        if (!loaded_) {
+            std::copy(inL, inL + blockSize_, outL);
+            std::copy(inR, inR + blockSize_, outR);
+            return;
+        }
+
+        const size_t slotOff = static_cast<size_t>(fdlPos_) * static_cast<size_t>(fftSize_);
+        float* curLRe = fdlRe_[0].data() + slotOff;
+        float* curLIm = fdlIm_[0].data() + slotOff;
+        float* curRRe = fdlRe_[1].data() + slotOff;
+        float* curRIm = fdlIm_[1].data() + slotOff;
+
+        std::copy(inL, inL + blockSize_, curLRe);
+        std::fill(curLRe + blockSize_, curLRe + fftSize_, 0.0f);
+        std::fill(curLIm, curLIm + fftSize_, 0.0f);
+        fft_.transform(curLRe, curLIm, false);
+
+        std::copy(inR, inR + blockSize_, curRRe);
+        std::fill(curRRe + blockSize_, curRRe + fftSize_, 0.0f);
+        std::fill(curRIm, curRIm + fftSize_, 0.0f);
+        fft_.transform(curRRe, curRIm, false);
+
+        std::fill(accumRe_[0].begin(), accumRe_[0].end(), 0.0f);
+        std::fill(accumIm_[0].begin(), accumIm_[0].end(), 0.0f);
+        std::fill(accumRe_[1].begin(), accumRe_[1].end(), 0.0f);
+        std::fill(accumIm_[1].begin(), accumIm_[1].end(), 0.0f);
+
+        // True-stereo complex MAC:
+        // OutL = sum_p (InL[p] * LL[p] + InR[p] * RL[p])
+        // OutR = sum_p (InL[p] * LR[p] + InR[p] * RR[p])
+        for (int p = 0; p < numPartitions_; ++p) {
+            int fdlIdx = fdlPos_ - p;
+            if (fdlIdx < 0) fdlIdx += numPartitions_;
+            const size_t fOff = static_cast<size_t>(fdlIdx) * static_cast<size_t>(fftSize_);
+            const size_t hOff = static_cast<size_t>(p) * static_cast<size_t>(fftSize_);
+
+            const float* xLRe = fdlRe_[0].data() + fOff;
+            const float* xLIm = fdlIm_[0].data() + fOff;
+            const float* xRRe = fdlRe_[1].data() + fOff;
+            const float* xRIm = fdlIm_[1].data() + fOff;
+
+            const float* hLLRe = irRe_[0].data() + hOff;
+            const float* hLLIm = irIm_[0].data() + hOff;
+            const float* hLRRe = irRe_[1].data() + hOff;
+            const float* hLRIm = irIm_[1].data() + hOff;
+            const float* hRLRe = irRe_[2].data() + hOff;
+            const float* hRLIm = irIm_[2].data() + hOff;
+            const float* hRRRe = irRe_[3].data() + hOff;
+            const float* hRRIm = irIm_[3].data() + hOff;
+
+            float* yLRe = accumRe_[0].data();
+            float* yLIm = accumIm_[0].data();
+            float* yRRe = accumRe_[1].data();
+            float* yRIm = accumIm_[1].data();
+
+            for (int k = 0; k < fftSize_; ++k) {
+                const float xlR = xLRe[k], xlI = xLIm[k];
+                const float xrR = xRRe[k], xrI = xRIm[k];
+                yLRe[k] += (xlR * hLLRe[k] - xlI * hLLIm[k]) + (xrR * hRLRe[k] - xrI * hRLIm[k]);
+                yLIm[k] += (xlR * hLLIm[k] + xlI * hLLRe[k]) + (xrR * hRLIm[k] + xrI * hRLRe[k]);
+                yRRe[k] += (xlR * hLRRe[k] - xlI * hLRIm[k]) + (xrR * hRRRe[k] - xrI * hRRIm[k]);
+                yRIm[k] += (xlR * hLRIm[k] + xlI * hLRRe[k]) + (xrR * hRRIm[k] + xrI * hRRRe[k]);
+            }
+        }
+
+        fft_.transform(accumRe_[0].data(), accumIm_[0].data(), true);
+        fft_.transform(accumRe_[1].data(), accumIm_[1].data(), true);
+
+        for (int i = 0; i < blockSize_; ++i) {
+            outL[i] = accumRe_[0][static_cast<size_t>(i)] + overlap_[0][static_cast<size_t>(i)];
+            outR[i] = accumRe_[1][static_cast<size_t>(i)] + overlap_[1][static_cast<size_t>(i)];
+            overlap_[0][static_cast<size_t>(i)] = accumRe_[0][static_cast<size_t>(i + blockSize_)];
+            overlap_[1][static_cast<size_t>(i)] = accumRe_[1][static_cast<size_t>(i + blockSize_)];
+        }
+
+        fdlPos_ = (fdlPos_ + 1) % numPartitions_;
+    }
+
+private:
+    bool loaded_ = false;
+    int blockSize_ = 512;
+    int fftSize_ = 1024;
+    int numPartitions_ = 0;
+    int fdlPos_ = 0;
+    Radix2Fft fft_;
+    std::vector<float> irRe_[4];
+    std::vector<float> irIm_[4];
+    std::vector<float> fdlRe_[2];
+    std::vector<float> fdlIm_[2];
+    std::vector<float> overlap_[2];
+    std::vector<float> accumRe_[2];
+    std::vector<float> accumIm_[2];
+};
+
 struct RoomGeometrySpec {
-    float widthM;
+    float frontWidthM;
+    float rearWidthM;
     float lengthM;
-    float heightM;
+    float frontHeightM;
+    float rearHeightM;
     float irDurationSec;
     IPLMaterial wallMaterial;
     IPLMaterial floorMaterial;
     IPLMaterial ceilingMaterial;
 };
 
+// Acoustic room geometries with splayed walls & sloped ceiling to eliminate parallel-wall flutter echo.
 RoomGeometrySpec roomPresetSpec(int preset) {
     switch (preset) {
-        case 1: // STUDIO
+        case 1: // STUDIO (control room: splayed side walls, sloped ceiling, damped absorption)
             return RoomGeometrySpec{
-                5.2f, 4.4f, 2.9f, 0.9f,
-                IPLMaterial{{0.24f, 0.36f, 0.48f}, 0.45f, {0.0f, 0.0f, 0.0f}},
+                4.6f, 5.8f, 4.8f, 2.7f, 3.2f, 0.9f,
+                IPLMaterial{{0.24f, 0.36f, 0.50f}, 0.55f, {0.0f, 0.0f, 0.0f}},
                 IPLMaterial{{0.20f, 0.45f, 0.65f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.30f, 0.50f, 0.65f}, 0.55f, {0.0f, 0.0f, 0.0f}},
+                IPLMaterial{{0.32f, 0.52f, 0.68f}, 0.60f, {0.0f, 0.0f, 0.0f}},
             };
-        case 2: // LIVING_ROOM
+        case 2: // LIVING_ROOM (slightly asymmetric warm home hi-fi room)
             return RoomGeometrySpec{
-                7.2f, 5.6f, 3.1f, 1.3f,
-                IPLMaterial{{0.14f, 0.22f, 0.30f}, 0.40f, {0.0f, 0.0f, 0.0f}},
+                6.8f, 7.6f, 5.8f, 3.0f, 3.25f, 1.3f,
+                IPLMaterial{{0.14f, 0.22f, 0.30f}, 0.45f, {0.0f, 0.0f, 0.0f}},
                 IPLMaterial{{0.18f, 0.38f, 0.55f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.12f, 0.18f, 0.24f}, 0.35f, {0.0f, 0.0f, 0.0f}},
+                IPLMaterial{{0.12f, 0.18f, 0.24f}, 0.38f, {0.0f, 0.0f, 0.0f}},
             };
-        case 3: // CONCERT_HALL
+        case 3: // CONCERT_HALL (fan-shaped hall with sloped canopy)
             return RoomGeometrySpec{
-                16.0f, 14.0f, 8.0f, 2.0f,
-                IPLMaterial{{0.10f, 0.12f, 0.18f}, 0.55f, {0.0f, 0.0f, 0.0f}},
+                14.5f, 18.0f, 15.0f, 7.2f, 8.8f, 2.0f,
+                IPLMaterial{{0.10f, 0.12f, 0.18f}, 0.60f, {0.0f, 0.0f, 0.0f}},
                 IPLMaterial{{0.14f, 0.20f, 0.26f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.08f, 0.10f, 0.16f}, 0.55f, {0.0f, 0.0f, 0.0f}},
+                IPLMaterial{{0.08f, 0.10f, 0.16f}, 0.60f, {0.0f, 0.0f, 0.0f}},
             };
         default: // OFF
             return RoomGeometrySpec{
-                5.2f, 4.4f, 2.9f, 0.8f,
-                IPLMaterial{{0.25f, 0.35f, 0.45f}, 0.45f, {0.0f, 0.0f, 0.0f}},
+                4.6f, 5.8f, 4.8f, 2.7f, 3.2f, 0.8f,
+                IPLMaterial{{0.25f, 0.35f, 0.45f}, 0.50f, {0.0f, 0.0f, 0.0f}},
                 IPLMaterial{{0.25f, 0.45f, 0.60f}, 0.50f, {0.0f, 0.0f, 0.0f}},
                 IPLMaterial{{0.25f, 0.45f, 0.60f}, 0.50f, {0.0f, 0.0f, 0.0f}},
             };
@@ -188,17 +547,13 @@ struct SoundstageParams {
     int hoaOrder = 2; // 2 or 3
 };
 
-/**
- * Real-time & offline-consistent Steam Audio 4.8.1 soundstage session.
- * Designed around independent binaural objects + HOA physical room simulation so Phase 2
- * multi-stem objects can attach directly to the same acoustic room.
- */
 class RealtimeSpatialSession {
 public:
-    RealtimeSpatialSession(int sampleRate, int frameSize, const std::string& sofaPath)
+    RealtimeSpatialSession(int sampleRate, int frameSize, const std::string& sofaPath, const std::string& brirPath)
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
-          sofaPath_(sofaPath) {}
+          sofaPath_(sofaPath),
+          brirPath_(brirPath) {}
 
     ~RealtimeSpatialSession() { destroy(); }
 
@@ -228,7 +583,6 @@ public:
             return false;
         }
 
-        // Max HOA order = 3 (16 channels), max IR duration = 2.0s.
         const int maxOrder = 3;
         const int maxHoaChannels = (maxOrder + 1) * (maxOrder + 1);
         const int maxIrSize = static_cast<int>(std::ceil(2.0f * static_cast<float>(sampleRate_)));
@@ -237,8 +591,9 @@ public:
         reflSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
         reflSettings.irSize = maxIrSize;
         reflSettings.numChannels = maxHoaChannels;
-        if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffect_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLReflectionEffect (Hybrid HOA)";
+        if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectL_) != IPL_STATUS_SUCCESS ||
+            iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectR_) != IPL_STATUS_SUCCESS) {
+            errorOut = "Không tạo được IPLReflectionEffect (Dual Hybrid HOA)";
             destroy();
             return false;
         }
@@ -254,10 +609,11 @@ public:
 
         if (iplAudioBufferAllocate(context_, 1, frameSize_, &leftMonoIn_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 1, frameSize_, &rightMonoIn_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 1, frameSize_, &roomMonoIn_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &leftBinauralOut_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &rightBinauralOut_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaBuffer_) != IPL_STATUS_SUCCESS ||
+            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaBufferL_) != IPL_STATUS_SUCCESS ||
+            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaBufferR_) != IPL_STATUS_SUCCESS ||
+            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaSumBuffer_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &roomBinauralOut_) != IPL_STATUS_SUCCESS) {
             errorOut = "Không cấp phát được bộ đệm âm thanh Steam Audio";
             destroy();
@@ -265,7 +621,6 @@ public:
         }
         buffersAllocated_ = true;
 
-        // Create physical 3D scene & simulator for ray-traced HOA room reflections.
         IPLSceneSettings sceneSettings{};
         sceneSettings.type = IPL_SCENETYPE_DEFAULT;
         if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
@@ -296,15 +651,25 @@ public:
 
         IPLSourceSettings srcSettings{};
         srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        if (iplSourceCreate(simulator_, &srcSettings, &roomSource_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLSource";
+        if (iplSourceCreate(simulator_, &srcSettings, &roomSourceL_) != IPL_STATUS_SUCCESS ||
+            iplSourceCreate(simulator_, &srcSettings, &roomSourceR_) != IPL_STATUS_SUCCESS) {
+            errorOut = "Không tạo được Dual IPLSource";
             destroy();
             return false;
         }
-        iplSourceAdd(roomSource_, simulator_);
+        iplSourceAdd(roomSourceL_, simulator_);
+        iplSourceAdd(roomSourceR_, simulator_);
 
         crossoverL_.configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
         crossoverR_.configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
+        brirOutL_.assign(static_cast<size_t>(frameSize_), 0.0f);
+        brirOutR_.assign(static_cast<size_t>(frameSize_), 0.0f);
+
+        if (!brirPath_.empty()) {
+            if (!brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_)) {
+                __android_log_print(ANDROID_LOG_WARN, kTag, "BRIR load failed, falling back to HOA room");
+            }
+        }
 
         rebuildRoomMeshAndSimulate(params_);
         initialized_ = true;
@@ -316,11 +681,12 @@ public:
         const bool roomChanged =
             next.roomPreset != params_.roomPreset ||
             next.hoaOrder != params_.hoaOrder ||
+            std::fabs(next.widthPercent - params_.widthPercent) > 3.0f ||
             std::fabs(next.distanceM - params_.distanceM) > 0.08f ||
             std::fabs(next.azimuthDeg - params_.azimuthDeg) > 2.0f ||
             std::fabs(next.elevationDeg - params_.elevationDeg) > 2.0f;
         params_ = next;
-        if (initialized_ && roomChanged && params_.roomPreset > 0) {
+        if (initialized_ && roomChanged && params_.roomPreset > 0 && !brirConvolver_.isLoaded()) {
             rebuildRoomMeshAndSimulate(params_);
         }
     }
@@ -329,9 +695,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         crossoverL_.reset();
         crossoverR_.reset();
+        brirConvolver_.reset();
         if (leftBinaural_) iplBinauralEffectReset(leftBinaural_);
         if (rightBinaural_) iplBinauralEffectReset(rightBinaural_);
-        if (reflectionEffect_) iplReflectionEffectReset(reflectionEffect_);
+        if (reflectionEffectL_) iplReflectionEffectReset(reflectionEffectL_);
+        if (reflectionEffectR_) iplReflectionEffectReset(reflectionEffectR_);
         if (ambiBinaural_) iplAmbisonicsBinauralEffectReset(ambiBinaural_);
         wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
     }
@@ -383,7 +751,7 @@ private:
     }
 
     void rebuildRoomMeshAndSimulate(const SoundstageParams& p) {
-        if (!scene_ || !simulator_ || !roomSource_) return;
+        if (!scene_ || !simulator_ || !roomSourceL_ || !roomSourceR_) return;
         const RoomGeometrySpec spec = roomPresetSpec(p.roomPreset);
 
         if (roomMesh_) {
@@ -392,28 +760,25 @@ private:
             roomMesh_ = nullptr;
         }
 
-        const float hx = spec.widthM * 0.5f;
+        const float hfx = spec.frontWidthM * 0.5f;
+        const float hrx = spec.rearWidthM * 0.5f;
         const float hz = spec.lengthM * 0.5f;
-        const float floorY = -1.35f; // listener ear height ~1.35 m above floor
-        const float ceilY = floorY + spec.heightM;
+        const float floorY = -1.35f;
+        const float frontCeilY = floorY + spec.frontHeightM;
+        const float rearCeilY = floorY + spec.rearHeightM;
 
+        // Splayed side walls (front narrower than rear) + sloped ceiling (rises front->rear).
         IPLVector3 vertices[8] = {
-            {-hx, floorY, -hz}, {hx, floorY, -hz}, {hx, floorY, hz}, {-hx, floorY, hz},
-            {-hx, ceilY,  -hz}, {hx, ceilY,  -hz}, {hx, ceilY,  hz}, {-hx, ceilY,  hz},
+            {-hfx, floorY, -hz}, {hfx, floorY, -hz}, {hrx, floorY, hz}, {-hrx, floorY, hz},
+            {-hfx, frontCeilY, -hz}, {hfx, frontCeilY, -hz}, {hrx, rearCeilY, hz}, {-hrx, rearCeilY, hz},
         };
         IPLTriangle triangles[12] = {
-            // Floor (material 1)
-            {{0, 1, 2}}, {{0, 2, 3}},
-            // Ceiling (material 2)
-            {{4, 6, 5}}, {{4, 7, 6}},
-            // Front wall -Z (material 0)
-            {{0, 5, 1}}, {{0, 4, 5}},
-            // Back wall +Z (material 0)
-            {{2, 7, 3}}, {{2, 6, 7}},
-            // Left wall -X (material 0)
-            {{3, 4, 0}}, {{3, 7, 4}},
-            // Right wall +X (material 0)
-            {{1, 6, 2}}, {{1, 5, 6}},
+            {{0, 1, 2}}, {{0, 2, 3}}, // Floor (1)
+            {{4, 6, 5}}, {{4, 7, 6}}, // Sloped Ceiling (2)
+            {{0, 5, 1}}, {{0, 4, 5}}, // Front wall -Z (0)
+            {{2, 7, 3}}, {{2, 6, 7}}, // Rear wall +Z (0)
+            {{3, 4, 0}}, {{3, 7, 4}}, // Splayed Left wall -X (0)
+            {{1, 6, 2}}, {{1, 5, 6}}, // Splayed Right wall +X (0)
         };
         IPLint32 materialIndices[12] = {1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0};
         IPLMaterial materials[3] = {spec.wallMaterial, spec.floorMaterial, spec.ceilingMaterial};
@@ -448,34 +813,51 @@ private:
         shared.irradianceMinDistance = 1.0f;
         iplSimulatorSetSharedInputs(simulator_, IPL_SIMULATIONFLAGS_REFLECTIONS, &shared);
 
-        const IPLVector3 centerDir = directionFromAngles(p.azimuthDeg, p.elevationDeg);
-        const float clampedDist = std::min(p.distanceM, std::min(hx, hz) * 0.85f);
-        IPLSimulationInputs srcInputs{};
-        srcInputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        srcInputs.source.right = IPLVector3{1.0f, 0.0f, 0.0f};
-        srcInputs.source.up = IPLVector3{0.0f, 1.0f, 0.0f};
-        srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, 1.0f};
-        srcInputs.source.origin = IPLVector3{
-            centerDir.x * clampedDist,
-            std::max(floorY + 0.2f, std::min(ceilY - 0.2f, centerDir.y * clampedDist)),
-            centerDir.z * clampedDist,
-        };
-        srcInputs.reverbScale[0] = 1.0f;
-        srcInputs.reverbScale[1] = 1.0f;
-        srcInputs.reverbScale[2] = 0.88f; // Gentle high-band damping to keep room natural without hiss
-        srcInputs.hybridReverbTransitionTime = 0.5f;
-        srcInputs.hybridReverbOverlapPercent = 0.25f;
-        srcInputs.baked = IPL_FALSE;
+        const float widthNorm = clampFinite(p.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
+        const float halfAngleDeg = 35.0f * widthNorm;
+        const float clampedDist = std::min(p.distanceM, std::min(hfx, hz) * 0.85f);
+        const float maxCeilY = std::min(frontCeilY, rearCeilY) - 0.2f;
 
-        iplSourceSetInputs(roomSource_, IPL_SIMULATIONFLAGS_REFLECTIONS, &srcInputs);
+        auto configureSpeakerSource = [&](IPLSource src, float azDeg) {
+            const IPLVector3 dir = directionFromAngles(azDeg, p.elevationDeg);
+            IPLSimulationInputs srcInputs{};
+            srcInputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
+            srcInputs.source.right = IPLVector3{1.0f, 0.0f, 0.0f};
+            srcInputs.source.up = IPLVector3{0.0f, 1.0f, 0.0f};
+            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, 1.0f};
+            srcInputs.source.origin = IPLVector3{
+                dir.x * clampedDist,
+                std::max(floorY + 0.2f, std::min(maxCeilY, dir.y * clampedDist)),
+                dir.z * clampedDist,
+            };
+            srcInputs.reverbScale[0] = 1.0f;
+            srcInputs.reverbScale[1] = 1.0f;
+            srcInputs.reverbScale[2] = 0.88f;
+            srcInputs.hybridReverbTransitionTime = 0.5f;
+            srcInputs.hybridReverbOverlapPercent = 0.25f;
+            srcInputs.baked = IPL_FALSE;
+            iplSourceSetInputs(src, IPL_SIMULATIONFLAGS_REFLECTIONS, &srcInputs);
+        };
+
+        configureSpeakerSource(roomSourceL_, p.azimuthDeg - halfAngleDeg);
+        configureSpeakerSource(roomSourceR_, p.azimuthDeg + halfAngleDeg);
         iplSimulatorCommit(simulator_);
         iplSimulatorRunReflections(simulator_);
 
-        IPLSimulationOutputs outputs{};
-        iplSourceGetOutputs(roomSource_, IPL_SIMULATIONFLAGS_REFLECTIONS, &outputs);
-        lastReflectionParams_ = outputs.reflections;
-        lastReflectionParams_.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        lastReflectionParams_.numChannels = (clampedOrder + 1) * (clampedOrder + 1);
+        const int hoaChannels = (clampedOrder + 1) * (clampedOrder + 1);
+        IPLSimulationOutputs outL{};
+        IPLSimulationOutputs outR{};
+        iplSourceGetOutputs(roomSourceL_, IPL_SIMULATIONFLAGS_REFLECTIONS, &outL);
+        iplSourceGetOutputs(roomSourceR_, IPL_SIMULATIONFLAGS_REFLECTIONS, &outR);
+
+        lastReflectionParamsL_ = outL.reflections;
+        lastReflectionParamsL_.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        lastReflectionParamsL_.numChannels = hoaChannels;
+
+        lastReflectionParamsR_ = outR.reflections;
+        lastReflectionParamsR_.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        lastReflectionParamsR_.numChannels = hoaChannels;
+
         lastHoaOrder_ = clampedOrder;
         hasValidRoomIr_ = true;
     }
@@ -484,7 +866,6 @@ private:
         const float targetWet = params_.enabled ? 1.0f : 0.0f;
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
 
-        // 1. Prepare dry/bass-managed inputs (zero-pad tail if partial block).
         std::vector<float> bassL(static_cast<size_t>(count), 0.0f);
         std::vector<float> bassR(static_cast<size_t>(count), 0.0f);
 
@@ -504,20 +885,46 @@ private:
                 }
                 const float mid = 0.5f * (procL + procR);
                 const float side = 0.5f * (procL - procR) * sideGain;
-                const float wideL = (mid + side) * distAtten;
-                const float wideR = (mid - side) * distAtten;
-                leftMonoIn_.data[0][i] = wideL;
-                rightMonoIn_.data[0][i] = wideR;
-                roomMonoIn_.data[0][i] = 0.5f * (wideL + wideR);
+                leftMonoIn_.data[0][i] = (mid + side) * distAtten;
+                rightMonoIn_.data[0][i] = (mid - side) * distAtten;
             } else {
                 leftMonoIn_.data[0][i] = 0.0f;
                 rightMonoIn_.data[0][i] = 0.0f;
-                roomMonoIn_.data[0][i] = 0.0f;
             }
         }
 
-        // 2. Dual virtual speaker binaural directions based on width, azimuth & elevation.
-        const float halfAngleDeg = 35.0f * widthNorm; // 0° at 0%, ±35° at 100%, ±52.5° at 150%
+        const bool useBrir = brirConvolver_.isLoaded();
+        if (useBrir) {
+            brirConvolver_.processBlock(
+                leftMonoIn_.data[0],
+                rightMonoIn_.data[0],
+                brirOutL_.data(),
+                brirOutR_.data()
+            );
+            for (int i = 0; i < count; ++i) {
+                if (wetMixEnvelope_ < targetWet) {
+                    wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
+                } else if (wetMixEnvelope_ > targetWet) {
+                    wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
+                }
+                const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
+                const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+                float spL = brirOutL_[static_cast<size_t>(i)];
+                float spR = brirOutR_[static_cast<size_t>(i)];
+                if (params_.preserveBass) {
+                    spL += bassL[static_cast<size_t>(i)];
+                    spR += bassR[static_cast<size_t>(i)];
+                }
+                const float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
+                const float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+                outInterleaved[i * 2] = softLimitSample(outL);
+                outInterleaved[i * 2 + 1] = softLimitSample(outR);
+            }
+            return;
+        }
+
+        // Dual virtual speaker binaural rendering.
+        const float halfAngleDeg = 35.0f * widthNorm;
         IPLBinauralEffectParams leftParams{};
         leftParams.direction = directionFromAngles(params_.azimuthDeg - halfAngleDeg, params_.elevationDeg);
         leftParams.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
@@ -531,19 +938,28 @@ private:
         iplBinauralEffectApply(leftBinaural_, &leftParams, &leftMonoIn_, &leftBinauralOut_);
         iplBinauralEffectApply(rightBinaural_, &rightParams, &rightMonoIn_, &rightBinauralOut_);
 
-        // 3. Physical 3D room early reflections + HOA binaural decode.
+        // Dual-source asymmetric physical 3D room HOA reflections -> single HOA binaural decode.
         const bool applyRoom = params_.roomPreset > 0 && params_.roomWet > 0.001f && hasValidRoomIr_;
         if (applyRoom) {
-            iplReflectionEffectApply(reflectionEffect_, &lastReflectionParams_, &roomMonoIn_, &hoaBuffer_, nullptr);
+            iplReflectionEffectApply(reflectionEffectL_, &lastReflectionParamsL_, &leftMonoIn_, &hoaBufferL_, nullptr);
+            iplReflectionEffectApply(reflectionEffectR_, &lastReflectionParamsR_, &rightMonoIn_, &hoaBufferR_, nullptr);
+            const int hoaCh = (lastHoaOrder_ + 1) * (lastHoaOrder_ + 1);
+            for (int c = 0; c < hoaCh; ++c) {
+                float* dst = hoaSumBuffer_.data[c];
+                const float* srcL = hoaBufferL_.data[c];
+                const float* srcR = hoaBufferR_.data[c];
+                for (int i = 0; i < frameSize_; ++i) {
+                    dst[i] = 0.5f * (srcL[i] + srcR[i]);
+                }
+            }
             IPLAmbisonicsBinauralEffectParams ambiParams{};
             ambiParams.hrtf = hrtf_;
             ambiParams.order = lastHoaOrder_;
-            iplAmbisonicsBinauralEffectApply(ambiBinaural_, &ambiParams, &hoaBuffer_, &roomBinauralOut_);
+            iplAmbisonicsBinauralEffectApply(ambiBinaural_, &ambiParams, &hoaSumBuffer_, &roomBinauralOut_);
         }
 
-        // 4. Recombine direct binaural + HOA room + preserved bass + click-free A/B bypass.
         const float wetRoomGain = applyRoom ? clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f) * 0.85f : 0.0f;
-        const float directScale = 0.72f; // Compensate dual-object HRTF summing energy
+        const float directScale = 0.72f;
 
         for (int i = 0; i < count; ++i) {
             if (wetMixEnvelope_ < targetWet) {
@@ -577,19 +993,25 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         initialized_ = false;
         hasValidRoomIr_ = false;
+        brirConvolver_.clear();
         if (buffersAllocated_ && context_) {
             iplAudioBufferFree(context_, &leftMonoIn_);
             iplAudioBufferFree(context_, &rightMonoIn_);
-            iplAudioBufferFree(context_, &roomMonoIn_);
             iplAudioBufferFree(context_, &leftBinauralOut_);
             iplAudioBufferFree(context_, &rightBinauralOut_);
-            iplAudioBufferFree(context_, &hoaBuffer_);
+            iplAudioBufferFree(context_, &hoaBufferL_);
+            iplAudioBufferFree(context_, &hoaBufferR_);
+            iplAudioBufferFree(context_, &hoaSumBuffer_);
             iplAudioBufferFree(context_, &roomBinauralOut_);
             buffersAllocated_ = false;
         }
-        if (roomSource_) {
-            if (simulator_) iplSourceRemove(roomSource_, simulator_);
-            iplSourceRelease(&roomSource_);
+        if (roomSourceL_) {
+            if (simulator_) iplSourceRemove(roomSourceL_, simulator_);
+            iplSourceRelease(&roomSourceL_);
+        }
+        if (roomSourceR_) {
+            if (simulator_) iplSourceRemove(roomSourceR_, simulator_);
+            iplSourceRelease(&roomSourceR_);
         }
         if (simulator_) iplSimulatorRelease(&simulator_);
         if (roomMesh_) {
@@ -598,7 +1020,8 @@ private:
         }
         if (scene_) iplSceneRelease(&scene_);
         if (ambiBinaural_) iplAmbisonicsBinauralEffectRelease(&ambiBinaural_);
-        if (reflectionEffect_) iplReflectionEffectRelease(&reflectionEffect_);
+        if (reflectionEffectL_) iplReflectionEffectRelease(&reflectionEffectL_);
+        if (reflectionEffectR_) iplReflectionEffectRelease(&reflectionEffectR_);
         if (rightBinaural_) iplBinauralEffectRelease(&rightBinaural_);
         if (leftBinaural_) iplBinauralEffectRelease(&leftBinaural_);
         if (hrtf_) iplHRTFRelease(&hrtf_);
@@ -608,6 +1031,7 @@ private:
     int sampleRate_;
     int frameSize_;
     std::string sofaPath_;
+    std::string brirPath_;
     std::mutex mutex_;
     bool initialized_ = false;
     bool buffersAllocated_ = false;
@@ -618,26 +1042,33 @@ private:
     SoundstageParams params_{};
     LR4Crossover crossoverL_{};
     LR4Crossover crossoverR_{};
+    TrueStereoBrirConvolver brirConvolver_{};
+    std::vector<float> brirOutL_;
+    std::vector<float> brirOutR_;
 
     IPLContext context_ = nullptr;
     IPLAudioSettings audioSettings_{};
     IPLHRTF hrtf_ = nullptr;
     IPLBinauralEffect leftBinaural_ = nullptr;
     IPLBinauralEffect rightBinaural_ = nullptr;
-    IPLReflectionEffect reflectionEffect_ = nullptr;
+    IPLReflectionEffect reflectionEffectL_ = nullptr;
+    IPLReflectionEffect reflectionEffectR_ = nullptr;
     IPLAmbisonicsBinauralEffect ambiBinaural_ = nullptr;
     IPLScene scene_ = nullptr;
     IPLStaticMesh roomMesh_ = nullptr;
     IPLSimulator simulator_ = nullptr;
-    IPLSource roomSource_ = nullptr;
-    IPLReflectionEffectParams lastReflectionParams_{};
+    IPLSource roomSourceL_ = nullptr;
+    IPLSource roomSourceR_ = nullptr;
+    IPLReflectionEffectParams lastReflectionParamsL_{};
+    IPLReflectionEffectParams lastReflectionParamsR_{};
 
     IPLAudioBuffer leftMonoIn_{};
     IPLAudioBuffer rightMonoIn_{};
-    IPLAudioBuffer roomMonoIn_{};
     IPLAudioBuffer leftBinauralOut_{};
     IPLAudioBuffer rightBinauralOut_{};
-    IPLAudioBuffer hoaBuffer_{};
+    IPLAudioBuffer hoaBufferL_{};
+    IPLAudioBuffer hoaBufferR_{};
+    IPLAudioBuffer hoaSumBuffer_{};
     IPLAudioBuffer roomBinauralOut_{};
 };
 
@@ -649,10 +1080,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeCreateSessi
     jobject,
     jint sampleRate,
     jint frameSize,
-    jstring sofaPathJ
+    jstring sofaPathJ,
+    jstring brirPathJ
 ) {
     const std::string sofaPath = fromJString(env, sofaPathJ);
-    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, sofaPath);
+    const std::string brirPath = fromJString(env, brirPathJ);
+    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, sofaPath, brirPath);
     std::string error;
     if (!session->init(error)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "init failed: %s", error.c_str());
@@ -739,6 +1172,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jstring inputPathJ,
     jstring outputPathJ,
     jstring sofaPathJ,
+    jstring brirPathJ,
     jint sampleRate,
     jint frameSize,
     jboolean enabled,
@@ -754,8 +1188,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     const std::string inputPath = fromJString(env, inputPathJ);
     const std::string outputPath = fromJString(env, outputPathJ);
     const std::string sofaPath = fromJString(env, sofaPathJ);
+    const std::string brirPath = fromJString(env, brirPathJ);
 
-    RealtimeSpatialSession session(sampleRate, frameSize, sofaPath);
+    RealtimeSpatialSession session(sampleRate, frameSize, sofaPath, brirPath);
     std::string error;
     if (!session.init(error)) return JNI_FALSE;
 

@@ -24,7 +24,7 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * Offline exporter for the real-time 3D soundstage screen.
- * Uses the exact same C++ HOA + LR4 bass-management engine as live playback.
+ * Uses the exact same C++ HOA + LR4 bass-management + True-Stereo BRIR engine as live playback.
  */
 class SoundstageExporter(
     private val context: Context,
@@ -81,10 +81,12 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.45f))
+            val brirPath = BrirAssetStore.resolveBrirPath(context, config)
             RealtimeSpatialBridge.renderFile(
                 inputPcm = decodedPcm,
                 outputPcm = renderedPcm,
                 config = config,
+                brirPath = brirPath,
                 sampleRate = 48_000,
                 frameSize = 1_024,
             )

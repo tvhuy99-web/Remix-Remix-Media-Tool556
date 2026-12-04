@@ -57,6 +57,7 @@ import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
+import com.aistudio.mediatool.core.spatial.BundledBrirPreset
 import com.aistudio.mediatool.core.spatial.HoaOrder
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
 import com.aistudio.mediatool.core.spatial.SoundstageExporter
@@ -89,7 +90,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val exporter = remember { SoundstageExporter(context, mediaEngine) }
 
     var config by remember { mutableStateOf(SoundstagePreferences.load(context)) }
-    val spatialProcessor = remember { SpatialAudioProcessor(config) }
+    val spatialProcessor = remember { SpatialAudioProcessor(context, config) }
 
     var sourceUriText by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -188,6 +189,34 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         sourceUriText = uri.toString()
         sourceName = DocumentUtils.displayName(context, uri)
         exportedPath = null
+    }
+
+    val brirPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(context.filesDir, "brir_custom").apply { mkdirs() }
+                val target = File(dir, "custom_${System.currentTimeMillis()}.wav")
+                context.contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Không thể mở tệp BRIR" }
+                    target.outputStream().use(input::copyTo)
+                }
+                require(target.length() >= 44L) { "Tệp BRIR không hợp lệ" }
+                withContext(Dispatchers.Main) {
+                    config.customBrirPath?.let(::File)?.delete()
+                    updateConfig(
+                        config.copy(
+                            brirPreset = BundledBrirPreset.CUSTOM,
+                            customBrirPath = target.absolutePath,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Tệp BRIR không hợp lệ", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     val sofaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
@@ -408,6 +437,27 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
                 if (showAdvanced) {
                     CompactDropdown(
+                        label = "BRIR phòng thật",
+                        values = BundledBrirPreset.entries.map { it.label },
+                        selectedIndex = config.brirPreset.ordinal,
+                        onSelected = { idx ->
+                            val selected = BundledBrirPreset.entries[idx]
+                            updateConfig(config.copy(brirPreset = selected))
+                            if (selected == BundledBrirPreset.CUSTOM && config.customBrirPath == null) {
+                                brirPicker.launch(arrayOf("audio/*", "*/*"))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (config.brirPreset == BundledBrirPreset.CUSTOM) {
+                        OutlinedButton(
+                            onClick = { brirPicker.launch(arrayOf("audio/*", "*/*")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (config.customBrirPath == null) "Chọn tệp BRIR (.wav/.irs)" else "Đổi tệp BRIR (.wav/.irs)")
+                        }
+                    }
+                    CompactDropdown(
                         label = "Độ chính xác phòng",
                         values = HoaOrder.entries.map { it.label },
                         selectedIndex = HoaOrder.entries.indexOf(config.hoaOrder).coerceAtLeast(0),
@@ -441,7 +491,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             val keepSofa = config.customSofaPath
-                            updateConfig(SoundstageConfig(customSofaPath = keepSofa))
+                            val keepBrir = config.customBrirPath
+                            updateConfig(SoundstageConfig(customSofaPath = keepSofa, customBrirPath = keepBrir))
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {

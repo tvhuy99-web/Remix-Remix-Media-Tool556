@@ -2,6 +2,8 @@
 #include <android/log.h>
 #include <phonon.h>
 
+#include "headphone_eq.h"
+
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -761,8 +763,14 @@ public:
         }
     }
 
+    void setHeadphoneEq(float preampDb, const int* types, const float* freqs, const float* gains, const float* qs, int count) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        headphoneEq_.configure(static_cast<float>(sampleRate_), preampDb, types, freqs, gains, qs, count);
+    }
+
     void reset() {
         std::lock_guard<std::mutex> lock(audioMutex_);
+        headphoneEq_.reset();
         crossoverL_.reset();
         crossoverR_.reset();
         bassDelayL_.reset();
@@ -1010,8 +1018,9 @@ private:
                     spL += bassL_[static_cast<size_t>(i)];
                     spR += bassR_[static_cast<size_t>(i)];
                 }
-                const float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
-                const float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+                float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
+                float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+                headphoneEq_.processStereo(outL, outR);
                 outInterleaved[i * 2] = softLimitSample(outL);
                 outInterleaved[i * 2 + 1] = softLimitSample(outR);
             }
@@ -1075,8 +1084,9 @@ private:
                 spR += bassR_[static_cast<size_t>(i)];
             }
 
-            const float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
-            const float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+            float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
+            float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+            headphoneEq_.processStereo(outL, outR);
             outInterleaved[i * 2] = softLimitSample(outL);
             outInterleaved[i * 2 + 1] = softLimitSample(outR);
         }
@@ -1154,6 +1164,7 @@ private:
     SoundstageParams params_{};
     LR4Crossover crossoverL_{};
     LR4Crossover crossoverR_{};
+    mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
     FixedDelayLine bassDelayL_{};
     FixedDelayLine bassDelayR_{};
     std::vector<float> bassL_;
@@ -1380,4 +1391,37 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
 
     outFile.flush();
     return outFile.good() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetHeadphoneEq(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jfloat preampDb,
+    jintArray typesJ,
+    jfloatArray freqsJ,
+    jfloatArray gainsJ,
+    jfloatArray qsJ
+) {
+    if (handle == 0L) return;
+    auto* session = reinterpret_cast<RealtimeSpatialSession*>(handle);
+    const int count = typesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(typesJ)) : 0;
+    if (count <= 0 || !freqsJ || !gainsJ || !qsJ) {
+        session->setHeadphoneEq(0.0f, nullptr, nullptr, nullptr, nullptr, 0);
+        return;
+    }
+    jint* t = env->GetIntArrayElements(typesJ, nullptr);
+    jfloat* f = env->GetFloatArrayElements(freqsJ, nullptr);
+    jfloat* g = env->GetFloatArrayElements(gainsJ, nullptr);
+    jfloat* q = env->GetFloatArrayElements(qsJ, nullptr);
+    if (t && f && g && q) {
+        int tb[mediatool_spatial::kMaxEqBands];
+        for (int i = 0; i < count; ++i) tb[i] = static_cast<int>(t[i]);
+        session->setHeadphoneEq(preampDb, tb, f, g, q, count);
+    }
+    if (t) env->ReleaseIntArrayElements(typesJ, t, JNI_ABORT);
+    if (f) env->ReleaseFloatArrayElements(freqsJ, f, JNI_ABORT);
+    if (g) env->ReleaseFloatArrayElements(gainsJ, g, JNI_ABORT);
+    if (q) env->ReleaseFloatArrayElements(qsJ, q, JNI_ABORT);
 }

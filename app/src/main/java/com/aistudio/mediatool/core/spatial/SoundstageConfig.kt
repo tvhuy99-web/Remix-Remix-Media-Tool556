@@ -3,6 +3,17 @@ package com.aistudio.mediatool.core.spatial
 import android.content.Context
 import java.io.File
 
+enum class SoundstageMode(val label: String) {
+    FULL_MIX("Toàn bản nhạc"),
+    MULTI_LAYER("Đa lớp"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): SoundstageMode =
+            entries.firstOrNull { it.name == value } ?: FULL_MIX
+    }
+}
+
 enum class AcousticRoomPreset(val label: String) {
     OFF("Tắt"),
     STUDIO("Phòng thu"),
@@ -41,12 +52,10 @@ enum class BundledBrirPreset(val assetFileName: String?, val label: String) {
     }
 }
 
-/**
- * Extensible layer identifiers for Phase 2 multi-stem object-based 3D mixing.
- */
 enum class SoundstageLayer(val label: String) {
     FULL_MIX("Toàn bản nhạc"),
     VOCALS("Giọng hát"),
+    MUSIC("Nhạc nền"),
     DRUMS("Trống"),
     BASS("Bass"),
     OTHER("Phần khác"),
@@ -59,6 +68,7 @@ data class LayerSpatialPose(
     val distanceM: Float = 1.5f,
     val gainDb: Float = 0f,
     val muted: Boolean = false,
+    val solo: Boolean = false,
 ) {
     fun normalized(): LayerSpatialPose {
         fun finite(v: Float, fallback: Float): Float = if (v.isFinite()) v else fallback
@@ -67,12 +77,13 @@ data class LayerSpatialPose(
             elevationDeg = finite(elevationDeg, 0f).coerceIn(-45f, 45f),
             azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-90f, 90f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
-            gainDb = finite(gainDb, 0f).coerceIn(-24f, 12f),
+            gainDb = finite(gainDb, 0f).coerceIn(-12f, 6f),
         )
     }
 }
 
 data class SoundstageConfig(
+    val mode: SoundstageMode = SoundstageMode.FULL_MIX,
     val enabled: Boolean = true,
     val widthPercent: Float = 100f,
     val elevationDeg: Float = 0f,
@@ -85,6 +96,8 @@ data class SoundstageConfig(
     val customSofaPath: String? = null,
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
     val customBrirPath: String? = null,
+    val headphoneEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF,
+    val customEqPath: String? = null,
     val layerPoses: Map<SoundstageLayer, LayerSpatialPose> = emptyMap(),
 ) {
     fun normalized(): SoundstageConfig {
@@ -97,14 +110,22 @@ data class SoundstageConfig(
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
+            customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
             layerPoses = layerPoses.mapValues { (_, pose) -> pose.normalized() },
         )
     }
+
+    fun poseFor(layer: SoundstageLayer): LayerSpatialPose =
+        (layerPoses[layer] ?: defaultLayerPose(layer)).normalized()
+
+    fun withLayerPose(layer: SoundstageLayer, pose: LayerSpatialPose): SoundstageConfig =
+        copy(layerPoses = layerPoses + (layer to pose.normalized())).normalized()
 
     fun virtualSpeakerHalfAngleDeg(): Float = 35f * (normalized().widthPercent / 100f)
 
     fun diagnosticFields(): Map<String, Any?> = normalized().let { v ->
         mapOf(
+            "mode" to v.mode.name,
             "enabled" to v.enabled,
             "width_percent" to v.widthPercent,
             "elevation_deg" to v.elevationDeg,
@@ -116,7 +137,19 @@ data class SoundstageConfig(
             "hoa_order" to v.hoaOrder.order,
             "hrtf_type" to if (v.customSofaPath == null) "built_in" else "custom_sofa",
             "brir_preset" to v.brirPreset.name,
+            "headphone_eq" to v.headphoneEqPreset.name,
         )
+    }
+
+    companion object {
+        fun defaultLayerPose(layer: SoundstageLayer): LayerSpatialPose = when (layer) {
+            SoundstageLayer.VOCALS -> LayerSpatialPose(widthPercent = 40f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.3f)
+            SoundstageLayer.DRUMS -> LayerSpatialPose(widthPercent = 90f, elevationDeg = -5f, azimuthDeg = 0f, distanceM = 2.0f)
+            SoundstageLayer.BASS -> LayerSpatialPose(widthPercent = 50f, elevationDeg = -10f, azimuthDeg = 0f, distanceM = 1.7f)
+            SoundstageLayer.OTHER -> LayerSpatialPose(widthPercent = 120f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.8f)
+            SoundstageLayer.MUSIC -> LayerSpatialPose(widthPercent = 115f, elevationDeg = 0f, azimuthDeg = 0f, distanceM = 1.8f)
+            SoundstageLayer.FULL_MIX -> LayerSpatialPose()
+        }
     }
 }
 
@@ -151,6 +184,7 @@ object SoundstagePreferences {
     fun load(context: Context): SoundstageConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return SoundstageConfig(
+            mode = SoundstageMode.fromName(prefs.getString("mode", null)),
             enabled = prefs.getBoolean("enabled", true),
             widthPercent = prefs.getFloat("width_percent", 100f),
             elevationDeg = prefs.getFloat("elevation_deg", 0f),
@@ -163,6 +197,8 @@ object SoundstagePreferences {
             customSofaPath = prefs.getString("custom_sofa_path", null),
             brirPreset = BundledBrirPreset.fromName(prefs.getString("brir_preset", null)),
             customBrirPath = prefs.getString("custom_brir_path", null),
+            headphoneEqPreset = HeadphoneEqPreset.fromName(prefs.getString("headphone_eq_preset", null)),
+            customEqPath = prefs.getString("custom_eq_path", null),
         ).normalized()
     }
 
@@ -170,6 +206,7 @@ object SoundstagePreferences {
         val v = config.normalized()
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
+            .putString("mode", v.mode.name)
             .putBoolean("enabled", v.enabled)
             .putFloat("width_percent", v.widthPercent)
             .putFloat("elevation_deg", v.elevationDeg)
@@ -180,11 +217,14 @@ object SoundstagePreferences {
             .putBoolean("preserve_bass", v.preserveBass)
             .putInt("hoa_order", v.hoaOrder.order)
             .putString("brir_preset", v.brirPreset.name)
+            .putString("headphone_eq_preset", v.headphoneEqPreset.name)
             .apply {
                 if (v.customSofaPath == null) remove("custom_sofa_path")
                 else putString("custom_sofa_path", v.customSofaPath)
                 if (v.customBrirPath == null) remove("custom_brir_path")
                 else putString("custom_brir_path", v.customBrirPath)
+                if (v.customEqPath == null) remove("custom_eq_path")
+                else putString("custom_eq_path", v.customEqPath)
             }
             .apply()
     }

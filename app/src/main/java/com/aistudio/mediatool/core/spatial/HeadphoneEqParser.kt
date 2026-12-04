@@ -1,0 +1,101 @@
+package com.aistudio.mediatool.core.spatial
+
+import java.io.File
+
+enum class EqFilterType(val nativeCode: Int) {
+    PEAKING(0),
+    LOW_SHELF(1),
+    HIGH_SHELF(2),
+}
+
+data class EqBand(
+    val type: EqFilterType,
+    val freqHz: Float,
+    val gainDb: Float,
+    val q: Float,
+)
+
+data class HeadphoneEqProfile(
+    val preampDb: Float = 0f,
+    val bands: List<EqBand> = emptyList(),
+) {
+    val isActive: Boolean
+        get() = bands.isNotEmpty() || preampDb != 0f
+}
+
+enum class HeadphoneEqPreset(val label: String) {
+    OFF("Tắt"),
+    STUDIO_NEUTRAL("Trung tính Studio"),
+    HARMAN_BALANCED("Harman cân bằng"),
+    CUSTOM_AUTOEQ("Tệp AutoEQ (.txt)"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): HeadphoneEqPreset =
+            entries.firstOrNull { it.name == value } ?: OFF
+    }
+}
+
+/**
+ * Parses standard AutoEQ Parametric EQ `.txt` files (Preamp + up to 10 ON PK/LSC/HSC filters).
+ */
+object HeadphoneEqParser {
+    const val MAX_BANDS = 10
+
+    private val preampRegex = Regex("""(?i)^\s*Preamp:\s*([+-]?\d+(?:\.\d+)?)\s*dB""")
+    private val filterRegex = Regex(
+        """(?i)^\s*Filter\s+\d+:\s*ON\s+(PK|LSC|LS|HSC|HS)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(\d+(?:\.\d+)?))?""",
+    )
+
+    fun parse(text: String): HeadphoneEqProfile {
+        var preampDb = 0f
+        val bands = mutableListOf<EqBand>()
+        for (line in text.lineSequence()) {
+            preampRegex.find(line)?.let { match ->
+                preampDb = match.groupValues[1].toFloatOrNull()?.coerceIn(-18f, 12f) ?: 0f
+                continue
+            }
+            if (bands.size >= MAX_BANDS) continue
+            filterRegex.find(line)?.let { match ->
+                val type = when (match.groupValues[1].uppercase()) {
+                    "LSC", "LS" -> EqFilterType.LOW_SHELF
+                    "HSC", "HS" -> EqFilterType.HIGH_SHELF
+                    else -> EqFilterType.PEAKING
+                }
+                val freq = match.groupValues[2].toFloatOrNull()?.coerceIn(20f, 20_000f) ?: return@let
+                val gain = match.groupValues[3].toFloatOrNull()?.coerceIn(-18f, 18f) ?: return@let
+                val q = match.groupValues[4].toFloatOrNull()?.coerceIn(0.1f, 18f) ?: 0.707f
+                bands += EqBand(type = type, freqHz = freq, gainDb = gain, q = q)
+            }
+        }
+        return HeadphoneEqProfile(preampDb = preampDb, bands = bands)
+    }
+
+    fun resolve(preset: HeadphoneEqPreset, customPath: String?): HeadphoneEqProfile = when (preset) {
+        HeadphoneEqPreset.OFF -> HeadphoneEqProfile()
+        HeadphoneEqPreset.STUDIO_NEUTRAL -> HeadphoneEqProfile(
+            preampDb = -1.5f,
+            bands = listOf(
+                EqBand(EqFilterType.LOW_SHELF, 90f, 1.0f, 0.71f),
+                EqBand(EqFilterType.PEAKING, 3_200f, -1.5f, 1.8f),
+                EqBand(EqFilterType.PEAKING, 7_500f, -2.0f, 2.5f),
+                EqBand(EqFilterType.HIGH_SHELF, 11_000f, 1.0f, 0.71f),
+            ),
+        )
+        HeadphoneEqPreset.HARMAN_BALANCED -> HeadphoneEqProfile(
+            preampDb = -3.0f,
+            bands = listOf(
+                EqBand(EqFilterType.LOW_SHELF, 105f, 3.0f, 0.71f),
+                EqBand(EqFilterType.PEAKING, 220f, -1.2f, 1.2f),
+                EqBand(EqFilterType.PEAKING, 2_800f, 1.5f, 1.4f),
+                EqBand(EqFilterType.PEAKING, 6_500f, -1.8f, 2.2f),
+                EqBand(EqFilterType.HIGH_SHELF, 10_000f, -0.8f, 0.71f),
+            ),
+        )
+        HeadphoneEqPreset.CUSTOM_AUTOEQ -> {
+            val file = customPath?.let(::File)?.takeIf { it.isFile && it.length() in 1L..262_144L }
+            if (file != null) runCatching { parse(file.readText()) }.getOrDefault(HeadphoneEqProfile())
+            else HeadphoneEqProfile()
+        }
+    }
+}

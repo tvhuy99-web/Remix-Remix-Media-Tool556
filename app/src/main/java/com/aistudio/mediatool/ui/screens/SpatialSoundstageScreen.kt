@@ -19,8 +19,10 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -45,6 +47,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -55,11 +58,20 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.media.MediaEngine
+import com.aistudio.mediatool.core.ml.ModelDownloader
+import com.aistudio.mediatool.core.ml.SeparationState
+import com.aistudio.mediatool.core.ml.StemEngineRouter
+import com.aistudio.mediatool.core.ml.StemModelRegistry
+import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BundledBrirPreset
+import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.HoaOrder
+import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
 import com.aistudio.mediatool.core.spatial.SoundstageExporter
+import com.aistudio.mediatool.core.spatial.SoundstageLayer
+import com.aistudio.mediatool.core.spatial.SoundstageMode
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
 import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
@@ -72,6 +84,7 @@ import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.ToolSectionCard
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +103,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
     var config by remember { mutableStateOf(SoundstagePreferences.load(context)) }
     val spatialProcessor = remember { SpatialAudioProcessor(context, config) }
+    val multiPlayer = remember { MultiLayerAudioPlayer(context, config) }
+
+    val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
+    val multiPosMs by multiPlayer.positionMs.collectAsStateWithLifecycle()
+    val multiDurMs by multiPlayer.durationMs.collectAsStateWithLifecycle()
+    val latestStemServiceState by StemService.separationState.collectAsStateWithLifecycle()
 
     var sourceUriText by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -97,21 +116,32 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     var exportedPath by rememberSaveable { mutableStateOf<String?>(null) }
     val exportedFile = exportedPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
 
-    var isPlaying by remember { mutableStateOf(false) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
+    var exoPlaying by remember { mutableStateOf(false) }
+    var exoPosMs by remember { mutableLongStateOf(0L) }
+    var exoDurMs by remember { mutableLongStateOf(0L) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
+
+    var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
+    var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
+    var isSeparating by remember { mutableStateOf(false) }
+    var separationProgress by remember { mutableFloatStateOf(0f) }
+    var separationJob by remember { mutableStateOf<Job?>(null) }
+    var activeSeparator by remember { mutableStateOf<StemEngineRouter?>(null) }
 
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportJob by remember { mutableStateOf<Job?>(null) }
 
     val sourceUri = sourceUriText?.let(Uri::parse)
+    val isMultiMode = config.mode == SoundstageMode.MULTI_LAYER
+    val isMultiReady = isMultiMode && loadedLayers.isNotEmpty()
+    val isBrirActive = !isMultiMode && config.brirPreset != BundledBrirPreset.NONE
 
     fun updateConfig(next: SoundstageConfig) {
         val normalized = next.normalized()
         config = normalized
         spatialProcessor.updateConfig(normalized)
+        multiPlayer.updateConfig(normalized)
         SoundstagePreferences.save(context, normalized)
     }
 
@@ -130,14 +160,14 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         ExoPlayer.Builder(context, renderersFactory).build().apply {
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
-                    isPlaying = playing
+                    exoPlaying = playing
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) {
-                        durationMs = duration.coerceAtLeast(0L)
+                        exoDurMs = duration.coerceAtLeast(0L)
                     } else if (playbackState == Player.STATE_ENDED) {
-                        isPlaying = false
+                        exoPlaying = false
                         seekTo(0L)
                         pause()
                     }
@@ -148,8 +178,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
     DisposableEffect(Unit) {
         onDispose {
+            activeSeparator?.cancel()
+            separationJob?.cancel()
             exportJob?.cancel()
             exporter.cancel()
+            multiPlayer.release()
             player.release()
         }
     }
@@ -158,8 +191,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         val uri = sourceUri ?: return@LaunchedEffect
         player.setMediaItem(MediaItem.fromUri(uri))
         player.prepare()
-        positionMs = 0L
-        durationMs = 0L
+        exoPosMs = 0L
+        exoDurMs = 0L
         sourceHasVideo = withContext(Dispatchers.IO) {
             runCatching {
                 val retriever = MediaMetadataRetriever()
@@ -174,11 +207,90 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            positionMs = player.currentPosition.coerceAtLeast(0L)
-            durationMs = player.duration.coerceAtLeast(0L)
+    LaunchedEffect(exoPlaying) {
+        while (exoPlaying) {
+            exoPosMs = player.currentPosition.coerceAtLeast(0L)
+            exoDurMs = player.duration.coerceAtLeast(0L)
             delay(200L)
+        }
+    }
+
+    fun loadStemSuccess(success: SeparationState.Success) {
+        val pairs = buildList {
+            add(SoundstageLayer.VOCALS to success.vocalsFile)
+            val hasFour = success.drumsFile != null && success.bassFile != null && success.otherFile != null
+            if (hasFour) {
+                add(SoundstageLayer.DRUMS to success.drumsFile!!)
+                add(SoundstageLayer.BASS to success.bassFile!!)
+                add(SoundstageLayer.OTHER to success.otherFile!!)
+            } else {
+                add(SoundstageLayer.MUSIC to success.musicFile)
+            }
+        }
+        player.pause()
+        isSeparating = true
+        separationProgress = 0.9f
+        scope.launch {
+            val ok = multiPlayer.loadStems(pairs)
+            isSeparating = false
+            separationProgress = 0f
+            if (ok) {
+                loadedLayers = pairs.map { it.first }
+                selectedLayer = loadedLayers.first()
+                exportedPath = null
+            } else {
+                Toast.makeText(context, "Không thể nạp các lớp âm thanh", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun startAutoSeparate() {
+        val uri = sourceUri ?: return
+        if (isSeparating) return
+        player.pause()
+        multiPlayer.pause()
+        isSeparating = true
+        separationProgress = 0.02f
+        separationJob = scope.launch(Dispatchers.IO) {
+            try {
+                val downloader = ModelDownloader(context)
+                // Prefer downloaded 4-stem (SCNet Small -> Demucs), then 2-stem (Mel-Band RoFormer -> UVR MDX-Net).
+                val preferredOrder = listOf(
+                    StemModelRegistry.scnetSmallFourStem,
+                    StemModelRegistry.demucsFourStem,
+                    StemModelRegistry.melBandRoFormerInt8,
+                    StemModelRegistry.uvrMdxVocFtLiteRt,
+                )
+                val readyModel = preferredOrder.firstOrNull { downloader.isModelDownloaded(it.modelSpec) }
+                    ?: error("Hãy tải trước một mô hình trong mục Tách nhạc")
+                val modelFile = downloader.modelFile(readyModel.modelSpec)
+                val router = StemEngineRouter(context, modelFile, readyModel, UUID.randomUUID().toString())
+                activeSeparator = router
+                router.separate(uri).collect { state ->
+                    when (state) {
+                        is SeparationState.Progress -> withContext(Dispatchers.Main) {
+                            separationProgress = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                        }
+                        is SeparationState.Success -> withContext(Dispatchers.Main) {
+                            activeSeparator = null
+                            loadStemSuccess(state)
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                withContext(Dispatchers.Main) {
+                    activeSeparator = null
+                    isSeparating = false
+                    separationProgress = 0f
+                }
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) {
+                    activeSeparator = null
+                    isSeparating = false
+                    separationProgress = 0f
+                    Toast.makeText(context, error.message ?: "Không thể tách lớp", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -188,6 +300,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         sourceUriText = uri.toString()
         sourceName = DocumentUtils.displayName(context, uri)
         exportedPath = null
+        multiPlayer.pause()
+        loadedLayers = emptyList()
     }
 
     val brirPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
@@ -218,6 +332,34 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
 
+    val eqPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(context.filesDir, "autoeq").apply { mkdirs() }
+                val target = File(dir, "autoeq_${System.currentTimeMillis()}.txt")
+                context.contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Không thể mở tệp AutoEQ" }
+                    target.outputStream().use(input::copyTo)
+                }
+                require(target.length() in 1L..262_144L) { "Tệp AutoEQ không hợp lệ" }
+                withContext(Dispatchers.Main) {
+                    config.customEqPath?.let(::File)?.delete()
+                    updateConfig(
+                        config.copy(
+                            headphoneEqPreset = HeadphoneEqPreset.CUSTOM_AUTOEQ,
+                            customEqPath = target.absolutePath,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Tệp AutoEQ không hợp lệ", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     val sofaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
@@ -242,15 +384,21 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     }
 
     fun startExport() {
-        val uri = sourceUri ?: return
         if (isExporting) return
         player.pause()
+        multiPlayer.pause()
         exportedPath = null
         isExporting = true
         exportProgress = 0f
         exportJob = scope.launch {
             try {
-                exporter.export(uri, config, sourceHasVideo).collect { state ->
+                val flow = if (isMultiReady) {
+                    exporter.exportMultiLayer(multiPlayer.currentTracks(), config)
+                } else {
+                    val uri = sourceUri ?: return@launch
+                    exporter.export(uri, config, sourceHasVideo)
+                }
+                flow.collect { state ->
                     when (state) {
                         is SoundstageExporter.ExportState.Progress -> {
                             exportProgress = state.fraction.coerceIn(0f, 1f)
@@ -268,14 +416,16 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             } catch (error: Exception) {
                 isExporting = false
                 exportProgress = 0f
-                Toast.makeText(
-                    context,
-                    error.message ?: "Không thể xuất tệp",
-                    Toast.LENGTH_LONG,
-                ).show()
+                Toast.makeText(context, error.message ?: "Không thể xuất tệp", Toast.LENGTH_LONG).show()
             }
         }
     }
+
+    val activePlaying = if (isMultiReady) multiPlaying else exoPlaying
+    val activePosMs = if (isMultiReady) multiPosMs else exoPosMs
+    val activeDurMs = if (isMultiReady) multiDurMs else exoDurMs
+    val canPlay = if (isMultiMode) isMultiReady else sourceUri != null
+    val canExport = if (isMultiMode) isMultiReady else sourceUri != null
 
     ToolScaffold(
         title = "Không gian 3D",
@@ -283,7 +433,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         bottomBar = {
             StickyProcessBar(
                 label = "Xuất tệp",
-                enabled = sourceUri != null,
+                enabled = canExport && !isSeparating,
                 processing = isExporting,
                 progress = exportProgress,
                 phase = "Đang xuất",
@@ -309,7 +459,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 onChoose = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
             )
 
-            if (sourceUri != null) {
+            if (canPlay) {
                 ToolSectionCard(title = "Nghe trực tiếp") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -319,16 +469,20 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
                                 onClick = {
-                                    if (player.isPlaying) player.pause() else player.play()
+                                    if (isMultiReady) {
+                                        if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
+                                    } else {
+                                        if (player.isPlaying) player.pause() else player.play()
+                                    }
                                 },
                             ) {
                                 Icon(
-                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = if (isPlaying) "Tạm dừng" else "Phát",
+                                    imageVector = if (activePlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (activePlaying) "Tạm dừng" else "Phát",
                                 )
                             }
                             Text(
-                                text = "${formatTimeMs(positionMs)} / ${formatTimeMs(durationMs)}",
+                                text = "${formatTimeMs(activePosMs)} / ${formatTimeMs(activeDurMs)}",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }
@@ -347,12 +501,16 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         }
                     }
                     Slider(
-                        value = if (durationMs > 0L) positionMs.toFloat() else 0f,
+                        value = if (activeDurMs > 0L) activePosMs.toFloat() else 0f,
                         onValueChange = { target ->
-                            positionMs = target.toLong()
-                            player.seekTo(positionMs)
+                            if (isMultiReady) {
+                                multiPlayer.seekTo(target.toLong())
+                            } else {
+                                exoPosMs = target.toLong()
+                                player.seekTo(exoPosMs)
+                            }
                         },
-                        valueRange = 0f..(durationMs.coerceAtLeast(1L).toFloat()),
+                        valueRange = 0f..(activeDurMs.coerceAtLeast(1L).toFloat()),
                         modifier = Modifier.fillMaxWidth().semantics {
                             contentDescription = "Vị trí phát"
                         },
@@ -360,36 +518,144 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }
 
-            val isBrirActive = config.brirPreset != BundledBrirPreset.NONE
-
             // 2. Sân khấu
             ToolSectionCard(title = "Sân khấu") {
-                AccessibleSliderColumn(
-                    label = "Độ rộng: ${config.widthPercent.roundToInt()}%",
-                    value = config.widthPercent,
-                    onValueChange = { updateConfig(config.copy(widthPercent = it)) },
-                    valueRange = 0f..150f,
+                CompactDropdown(
+                    label = "Chế độ",
+                    values = SoundstageMode.entries.map { it.label },
+                    selectedIndex = config.mode.ordinal,
+                    onSelected = { idx ->
+                        val nextMode = SoundstageMode.entries[idx]
+                        if (nextMode != config.mode) {
+                            player.pause()
+                            multiPlayer.pause()
+                            updateConfig(config.copy(mode = nextMode))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                if (!isBrirActive) {
+
+                if (isMultiMode) {
+                    if (isSeparating) {
+                        LinearProgressIndicator(
+                            progress = { separationProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                activeSeparator?.cancel()
+                                separationJob?.cancel()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Hủy tách lớp")
+                        }
+                    } else if (!isMultiReady) {
+                        val stemSuccess = latestStemServiceState as? SeparationState.Success
+                        if (stemSuccess != null) {
+                            Button(
+                                onClick = { loadStemSuccess(stemSuccess) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Dùng kết quả vừa tách")
+                            }
+                        }
+                        if (sourceUri != null) {
+                            OutlinedButton(
+                                onClick = ::startAutoSeparate,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Tách lớp từ tệp đang chọn")
+                            }
+                        }
+                    } else {
+                        val layerIdx = loadedLayers.indexOf(selectedLayer).coerceAtLeast(0)
+                        val activeLayer = loadedLayers[layerIdx]
+                        val pose = config.poseFor(activeLayer)
+
+                        CompactDropdown(
+                            label = "Lớp đang chỉnh",
+                            values = loadedLayers.map { it.label },
+                            selectedIndex = layerIdx,
+                            onSelected = { idx -> selectedLayer = loadedLayers[idx] },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AccessibleSliderColumn(
+                            label = "Độ rộng: ${pose.widthPercent.roundToInt()}%",
+                            value = pose.widthPercent,
+                            onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(widthPercent = it))) },
+                            valueRange = 0f..150f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Chiều cao: ${formatSignedDeg(pose.elevationDeg)}",
+                            value = pose.elevationDeg,
+                            onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(elevationDeg = it))) },
+                            valueRange = -45f..45f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Trái / Phải: ${formatSignedDeg(pose.azimuthDeg)}",
+                            value = pose.azimuthDeg,
+                            onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(azimuthDeg = it))) },
+                            valueRange = -90f..90f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Khoảng cách: ${String.format(Locale.US, "%.1f", pose.distanceM)} m",
+                            value = pose.distanceM,
+                            onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(distanceM = it))) },
+                            valueRange = 0.8f..5.0f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Âm lượng: ${formatSignedDb(pose.gainDb)}",
+                            value = pose.gainDb,
+                            onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(gainDb = it))) },
+                            valueRange = -12f..6f,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AccessibleSwitchRow(
+                                checked = pose.muted,
+                                onCheckedChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(muted = it))) },
+                                text = "Tắt tiếng",
+                                modifier = Modifier.weight(1f),
+                            )
+                            AccessibleSwitchRow(
+                                checked = pose.solo,
+                                onCheckedChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(solo = it))) },
+                                text = "Nghe riêng",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                } else {
                     AccessibleSliderColumn(
-                        label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
-                        value = config.elevationDeg,
-                        onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
-                        valueRange = -45f..45f,
+                        label = "Độ rộng: ${config.widthPercent.roundToInt()}%",
+                        value = config.widthPercent,
+                        onValueChange = { updateConfig(config.copy(widthPercent = it)) },
+                        valueRange = 0f..150f,
+                    )
+                    if (!isBrirActive) {
+                        AccessibleSliderColumn(
+                            label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
+                            value = config.elevationDeg,
+                            onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
+                            valueRange = -45f..45f,
+                        )
+                    }
+                    AccessibleSliderColumn(
+                        label = "Trái / Phải: ${formatSignedDeg(config.azimuthDeg)}",
+                        value = config.azimuthDeg,
+                        onValueChange = { updateConfig(config.copy(azimuthDeg = it)) },
+                        valueRange = -90f..90f,
+                    )
+                    AccessibleSliderColumn(
+                        label = "Khoảng cách: ${String.format(Locale.US, "%.1f", config.distanceM)} m",
+                        value = config.distanceM,
+                        onValueChange = { updateConfig(config.copy(distanceM = it)) },
+                        valueRange = 0.8f..5.0f,
                     )
                 }
-                AccessibleSliderColumn(
-                    label = "Trái / Phải: ${formatSignedDeg(config.azimuthDeg)}",
-                    value = config.azimuthDeg,
-                    onValueChange = { updateConfig(config.copy(azimuthDeg = it)) },
-                    valueRange = -90f..90f,
-                )
-                AccessibleSliderColumn(
-                    label = "Khoảng cách: ${String.format(Locale.US, "%.1f", config.distanceM)} m",
-                    value = config.distanceM,
-                    onValueChange = { updateConfig(config.copy(distanceM = it)) },
-                    valueRange = 0.8f..5.0f,
-                )
             }
 
             // 3. Phòng nghe
@@ -433,25 +699,48 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 },
             ) {
                 if (showAdvanced) {
+                    if (!isMultiMode) {
+                        CompactDropdown(
+                            label = "BRIR phòng thật",
+                            values = BundledBrirPreset.entries.map { it.label },
+                            selectedIndex = config.brirPreset.ordinal,
+                            onSelected = { idx ->
+                                val selected = BundledBrirPreset.entries[idx]
+                                updateConfig(config.copy(brirPreset = selected))
+                                if (selected == BundledBrirPreset.CUSTOM && config.customBrirPath == null) {
+                                    brirPicker.launch(arrayOf("audio/*", "*/*"))
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (config.brirPreset == BundledBrirPreset.CUSTOM) {
+                            OutlinedButton(
+                                onClick = { brirPicker.launch(arrayOf("audio/*", "*/*")) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (config.customBrirPath == null) "Chọn tệp BRIR (.wav/.irs)" else "Đổi tệp BRIR (.wav/.irs)")
+                            }
+                        }
+                    }
                     CompactDropdown(
-                        label = "BRIR phòng thật",
-                        values = BundledBrirPreset.entries.map { it.label },
-                        selectedIndex = config.brirPreset.ordinal,
+                        label = "Bù tai nghe (EQ)",
+                        values = HeadphoneEqPreset.entries.map { it.label },
+                        selectedIndex = config.headphoneEqPreset.ordinal,
                         onSelected = { idx ->
-                            val selected = BundledBrirPreset.entries[idx]
-                            updateConfig(config.copy(brirPreset = selected))
-                            if (selected == BundledBrirPreset.CUSTOM && config.customBrirPath == null) {
-                                brirPicker.launch(arrayOf("audio/*", "*/*"))
+                            val selected = HeadphoneEqPreset.entries[idx]
+                            updateConfig(config.copy(headphoneEqPreset = selected))
+                            if (selected == HeadphoneEqPreset.CUSTOM_AUTOEQ && config.customEqPath == null) {
+                                eqPicker.launch(arrayOf("text/*", "*/*"))
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (config.brirPreset == BundledBrirPreset.CUSTOM) {
+                    if (config.headphoneEqPreset == HeadphoneEqPreset.CUSTOM_AUTOEQ) {
                         OutlinedButton(
-                            onClick = { brirPicker.launch(arrayOf("audio/*", "*/*")) },
+                            onClick = { eqPicker.launch(arrayOf("text/*", "*/*")) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(if (config.customBrirPath == null) "Chọn tệp BRIR (.wav/.irs)" else "Đổi tệp BRIR (.wav/.irs)")
+                            Text(if (config.customEqPath == null) "Chọn tệp AutoEQ (.txt)" else "Đổi tệp AutoEQ (.txt)")
                         }
                     }
                     if (!isBrirActive) {
@@ -489,9 +778,14 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     }
                     OutlinedButton(
                         onClick = {
-                            val keepSofa = config.customSofaPath
-                            val keepBrir = config.customBrirPath
-                            updateConfig(SoundstageConfig(customSofaPath = keepSofa, customBrirPath = keepBrir))
+                            updateConfig(
+                                SoundstageConfig(
+                                    mode = config.mode,
+                                    customSofaPath = config.customSofaPath,
+                                    customBrirPath = config.customBrirPath,
+                                    customEqPath = config.customEqPath,
+                                ),
+                            )
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -511,10 +805,13 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
 private fun formatSignedDeg(deg: Float): String {
     val rounded = deg.roundToInt()
-    return when {
-        rounded > 0 -> "+${rounded}°"
-        else -> "${rounded}°"
-    }
+    return if (rounded > 0) "+${rounded}°" else "${rounded}°"
+}
+
+private fun formatSignedDb(db: Float): String {
+    val rounded = (db * 2f).roundToInt() / 2f
+    return if (rounded > 0f) String.format(Locale.US, "+%.1f dB", rounded)
+    else String.format(Locale.US, "%.1f dB", rounded)
 }
 
 private fun formatTimeMs(ms: Long): String {

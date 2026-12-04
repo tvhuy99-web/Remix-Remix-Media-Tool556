@@ -14,10 +14,7 @@ import kotlin.math.roundToInt
 
 /**
  * Media3 ExoPlayer real-time AudioProcessor backed by Steam Audio 4.8.1 (splayed-wall dual-source
- * HOA room + LR4 bass management + optional True-Stereo BRIR convolution).
- *
- * Accumulates arbitrary codec packet sizes (e.g., MP3 1152, Opus 960, FLAC 4608) into exact
- * 512-frame blocks before invoking native DSP so overlap-add and filter states stay bit-continuous.
+ * HOA room + LR4 bass management + optional True-Stereo BRIR convolution + AutoEQ Parametric EQ).
  */
 @OptIn(UnstableApi::class)
 class SpatialAudioProcessor(
@@ -30,6 +27,8 @@ class SpatialAudioProcessor(
     private var appliedConfig: SoundstageConfig = initialConfig.normalized()
     private var activeSofaPath: String? = null
     private var activeBrirPath: String? = null
+    private var activeEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF
+    private var activeEqPath: String? = null
     private var session: RealtimeSpatialSessionHandle? = null
 
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
@@ -177,10 +176,13 @@ class SpatialAudioProcessor(
                 brirPath = resolvedBrir,
             )
             created.updateParams(target)
+            created.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
             session = created
             appliedConfig = target
             activeSofaPath = target.customSofaPath
             activeBrirPath = resolvedBrir
+            activeEqPreset = target.headphoneEqPreset
+            activeEqPath = target.customEqPath
         }
     }
 
@@ -193,6 +195,11 @@ class SpatialAudioProcessor(
             return
         }
         session?.updateParams(target)
+        if (target.headphoneEqPreset != activeEqPreset || target.customEqPath != activeEqPath) {
+            session?.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
+            activeEqPreset = target.headphoneEqPreset
+            activeEqPath = target.customEqPath
+        }
         appliedConfig = target
     }
 

@@ -23,8 +23,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.coroutineContext
 
 /**
- * Offline exporter for the real-time 3D soundstage screen.
- * Uses the exact same C++ HOA + LR4 bass-management + True-Stereo BRIR engine as live playback.
+ * Offline exporter for both single-mix and multi-layer 3D soundstage modes.
+ * Uses the exact same C++ HOA + LR4 bass-management + AutoEQ engine as live playback.
  */
 class SoundstageExporter(
     private val context: Context,
@@ -105,6 +105,58 @@ class SoundstageExporter(
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
                 "Không thể mã hóa tệp đầu ra"
+            }
+
+            committed = true
+            emit(ExportState.Progress(1f))
+            emit(ExportState.Success(outputFile))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } finally {
+            workDir.deleteRecursively()
+            if (!committed) runCatching { outputFile.delete() }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun exportMultiLayer(
+        tracks: List<MultiLayerAudioPlayer.LoadedStemTrack>,
+        config: SoundstageConfig,
+    ): Flow<ExportState> = flow {
+        require(tracks.isNotEmpty()) { "Chưa có lớp âm thanh để xuất" }
+        val taskId = UUID.randomUUID().toString()
+        val workDir = File(context.cacheDir, "soundstage_multi_export_${System.currentTimeMillis()}_${taskId.take(6)}")
+            .apply { mkdirs() }
+        val renderedPcm = File(workDir, "rendered_multi_48k.f32")
+        val ext = SettingsManager.getAudioFormatExt(context)
+        val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_da_lop", ext)
+        var committed = false
+
+        DiagnosticLogger.info(
+            component = TAG,
+            event = "soundstage_multi_export_start",
+            sessionId = taskId,
+            fields = config.diagnosticFields() + mapOf("layer_count" to tracks.size, "ext" to ext),
+        )
+
+        try {
+            emit(ExportState.Progress(0.15f))
+            RealtimeSpatialBridge.renderMultiFiles(
+                inputPcmFiles = tracks.map { it.pcmFile },
+                layers = tracks.map { it.layer },
+                outputPcm = renderedPcm,
+                config = config,
+                sampleRate = 48_000,
+                frameSize = 1_024,
+                flushTail = true,
+            )
+            coroutineContext.ensureActive()
+
+            emit(ExportState.Progress(0.75f))
+            val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+            val encodeResult = runFfmpeg(encodeCmd)
+            require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
+                "Không thể mã hóa tệp đầu ra đa lớp"
             }
 
             committed = true

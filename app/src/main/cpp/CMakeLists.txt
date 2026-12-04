@@ -17,6 +17,7 @@ add_library(
     SHARED
     spatial_audio_jni.cpp
     realtime_spatial_jni.cpp
+    multi_object_spatial_jni.cpp
 )
 
 target_include_directories(

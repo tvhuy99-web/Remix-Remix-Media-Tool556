@@ -41,7 +41,7 @@ class SoundstageConfigTest {
     }
 
     @Test
-    fun layerPosesAreNormalizedForPhase2Extensibility() {
+    fun layerPosesAreNormalizedAndProvideAcousticDefaults() {
         val cfg = SoundstageConfig(
             layerPoses = mapOf(
                 SoundstageLayer.VOCALS to LayerSpatialPose(
@@ -52,11 +52,12 @@ class SoundstageConfigTest {
                 ),
             ),
         ).normalized()
-        val vocal = requireNotNull(cfg.layerPoses[SoundstageLayer.VOCALS])
+        val vocal = cfg.poseFor(SoundstageLayer.VOCALS)
         assertEquals(45f, vocal.elevationDeg, 0f)
         assertEquals(-90f, vocal.azimuthDeg, 0f)
         assertEquals(5.0f, vocal.distanceM, 0f)
-        assertEquals(12f, vocal.gainDb, 0f)
+        assertEquals(6f, vocal.gainDb, 0f)
+        assertEquals(2.0f, cfg.poseFor(SoundstageLayer.DRUMS).distanceM, 0f)
         assertTrue(cfg.diagnosticFields()["hoa_order"] == 2)
     }
 

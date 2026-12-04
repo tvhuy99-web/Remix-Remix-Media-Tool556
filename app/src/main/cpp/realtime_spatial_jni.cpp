@@ -363,7 +363,8 @@ public:
             float* yRRe = accumRe_[1].data();
             float* yRIm = accumIm_[1].data();
 
-            for (int k = 0; k < fftSize_; ++k) {
+            const int halfBins = (fftSize_ / 2) + 1;
+            for (int k = 0; k < halfBins; ++k) {
                 const float xlR = xLRe[k], xlI = xLIm[k];
                 const float xrR = xRRe[k], xrI = xRIm[k];
                 yLRe[k] += (xlR * hLLRe[k] - xlI * hLLIm[k]) + (xrR * hRLRe[k] - xrI * hRLIm[k]);
@@ -371,6 +372,15 @@ public:
                 yRRe[k] += (xlR * hLRRe[k] - xlI * hLRIm[k]) + (xrR * hRRRe[k] - xrI * hRRIm[k]);
                 yRIm[k] += (xlR * hLRIm[k] + xlI * hLRRe[k]) + (xrR * hRRIm[k] + xrI * hRRRe[k]);
             }
+        }
+
+        // Reconstruct upper Hermitian-symmetric half for purely real signals (~50% fewer MACs).
+        for (int k = 1; k < fftSize_ / 2; ++k) {
+            const int mirror = fftSize_ - k;
+            accumRe_[0][static_cast<size_t>(mirror)] = accumRe_[0][static_cast<size_t>(k)];
+            accumIm_[0][static_cast<size_t>(mirror)] = -accumIm_[0][static_cast<size_t>(k)];
+            accumRe_[1][static_cast<size_t>(mirror)] = accumRe_[1][static_cast<size_t>(k)];
+            accumIm_[1][static_cast<size_t>(mirror)] = -accumIm_[1][static_cast<size_t>(k)];
         }
 
         fft_.transform(accumRe_[0].data(), accumIm_[0].data(), true);
@@ -511,18 +521,24 @@ public:
         brirOutL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         brirOutR_.assign(static_cast<size_t>(frameSize_), 0.0f);
 
+        bool brirLoaded = false;
         if (!brirPath_.empty()) {
             if (brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_)) {
                 bassDelayL_.configure(brirConvolver_.directDelaySamples());
                 bassDelayR_.configure(brirConvolver_.directDelaySamples());
+                brirLoaded = true;
             } else {
                 __android_log_print(ANDROID_LOG_WARN, kTag, "BRIR load failed, falling back to OpenAL Soft 3D");
-                bassDelayL_.configure(mediatool_openal::kCallbackLookaheadFrames);
-                bassDelayR_.configure(mediatool_openal::kCallbackLookaheadFrames);
             }
-        } else {
-            bassDelayL_.configure(mediatool_openal::kCallbackLookaheadFrames);
-            bassDelayR_.configure(mediatool_openal::kCallbackLookaheadFrames);
+        }
+        if (!brirLoaded) {
+            const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringL_);
+            __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated OpenAL Soft direct delay: %d samples", calibratedDelay);
+            bassDelayL_.configure(calibratedDelay);
+            bassDelayR_.configure(calibratedDelay);
+            alSourcef(sources_[0], AL_GAIN, 0.78f);
+            ringL_.resetWithLookahead();
+            ringR_.resetWithLookahead();
         }
 
         applyOpenAlParamsLocked();
@@ -981,6 +997,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     std::vector<float> outBuf(static_cast<size_t>(blockFrames) * 2u, 0.0f);
 
     while (inFile.good()) {
+        if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
         inFile.read(
             reinterpret_cast<char*>(inBuf.data()),
             static_cast<std::streamsize>(inBuf.size() * sizeof(float))
@@ -1007,6 +1024,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
         const int fadeStart = std::max(0, totalTailFrames - fadeFrames);
         int writtenTail = 0;
         while (writtenTail < totalTailFrames) {
+            if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
             const int step = std::min(blockFrames, totalTailFrames - writtenTail);
             session.processInterleaved(inBuf.data(), outBuf.data(), blockFrames);
             for (int i = 0; i < step; ++i) {
@@ -1061,4 +1079,13 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetHeadphon
     if (f) env->ReleaseFloatArrayElements(freqsJ, f, JNI_ABORT);
     if (g) env->ReleaseFloatArrayElements(gainsJ, g, JNI_ABORT);
     if (q) env->ReleaseFloatArrayElements(qsJ, q, JNI_ABORT);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetRenderCancelled(
+    JNIEnv*,
+    jobject,
+    jboolean cancelled
+) {
+    mediatool_openal::setRenderCancelled(cancelled == JNI_TRUE);
 }

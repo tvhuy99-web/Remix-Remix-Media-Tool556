@@ -38,7 +38,7 @@ enum class HoaOrder(val order: Int, val label: String) {
 }
 
 enum class BundledBrirPreset(val assetFileName: String?, val label: String) {
-    NONE(null, "Mô phỏng 3D (Steam Audio)"),
+    NONE(null, "Mô phỏng 3D (OpenAL Soft)"),
     WDR_CONTROL_ROOM("wdr_control_room_ku100.wav", "Phòng thu WDR (KU100)"),
     BINAURAL_LISTENING_ROOM("binaural_listening_room.wav", "Phòng nghe Binaural"),
     KU100_STUDIO("ku100_anechoic_stereo.wav", "Loa kiểm âm KU100"),

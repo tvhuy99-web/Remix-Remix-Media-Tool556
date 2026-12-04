@@ -74,6 +74,53 @@ struct EqBiquad {
     }
 };
 
+struct EqBank {
+    bool active = false;
+    int bandCount = 0;
+    float preampLinear = 1.0f;
+    EqBiquad bandsL[kMaxEqBands]{};
+    EqBiquad bandsR[kMaxEqBands]{};
+
+    void configure(
+        float sampleRate,
+        float preampDb,
+        const int* types,
+        const float* freqs,
+        const float* gains,
+        const float* qs,
+        int count
+    ) {
+        const int safeCount = std::max(0, std::min(kMaxEqBands, count));
+        bandCount = safeCount;
+        const float safePreamp = std::isfinite(preampDb) ? std::max(-18.0f, std::min(12.0f, preampDb)) : 0.0f;
+        preampLinear = std::pow(10.0f, safePreamp / 20.0f);
+        active = (bandCount > 0 || std::fabs(safePreamp) > 0.01f);
+        for (int i = 0; i < bandCount; ++i) {
+            bandsL[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
+            bandsR[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
+            bandsL[i].reset();
+            bandsR[i].reset();
+        }
+    }
+
+    void reset() {
+        for (int i = 0; i < kMaxEqBands; ++i) {
+            bandsL[i].reset();
+            bandsR[i].reset();
+        }
+    }
+
+    inline void processStereo(float& l, float& r) {
+        if (!active) return;
+        l *= preampLinear;
+        r *= preampLinear;
+        for (int i = 0; i < bandCount; ++i) {
+            l = bandsL[i].process(l);
+            r = bandsR[i].process(r);
+        }
+    }
+};
+
 class HeadphoneParametricEq {
 public:
     void configure(
@@ -85,42 +132,46 @@ public:
         const float* qs,
         int count
     ) {
-        const int safeCount = std::max(0, std::min(kMaxEqBands, count));
-        bandCount_ = safeCount;
-        const float safePreamp = std::isfinite(preampDb) ? std::max(-18.0f, std::min(12.0f, preampDb)) : 0.0f;
-        preampLinear_ = std::pow(10.0f, safePreamp / 20.0f);
-        active_ = (bandCount_ > 0 || std::fabs(safePreamp) > 0.01f);
-        for (int i = 0; i < bandCount_; ++i) {
-            bandsL_[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
-            bandsR_[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
-            bandsL_[i].reset();
-            bandsR_[i].reset();
+        if (configured_) {
+            prev_ = curr_;
+            fadeTotal_ = std::max(1, static_cast<int>(std::max(8000.0f, sampleRate) * 0.015f));
+            fadeRemaining_ = fadeTotal_;
         }
+        curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count);
+        configured_ = true;
     }
 
     void reset() {
-        for (int i = 0; i < kMaxEqBands; ++i) {
-            bandsL_[i].reset();
-            bandsR_[i].reset();
-        }
+        curr_.reset();
+        prev_.reset();
+        fadeRemaining_ = 0;
     }
 
     inline void processStereo(float& l, float& r) {
-        if (!active_) return;
-        l *= preampLinear_;
-        r *= preampLinear_;
-        for (int i = 0; i < bandCount_; ++i) {
-            l = bandsL_[i].process(l);
-            r = bandsR_[i].process(r);
+        if (fadeRemaining_ <= 0) {
+            curr_.processStereo(l, r);
+            return;
         }
+        float pL = l;
+        float pR = r;
+        prev_.processStereo(pL, pR);
+
+        float cL = l;
+        float cR = r;
+        curr_.processStereo(cL, cR);
+
+        const float alpha = 1.0f - static_cast<float>(fadeRemaining_) / static_cast<float>(fadeTotal_);
+        l = pL * (1.0f - alpha) + cL * alpha;
+        r = pR * (1.0f - alpha) + cR * alpha;
+        --fadeRemaining_;
     }
 
 private:
-    bool active_ = false;
-    int bandCount_ = 0;
-    float preampLinear_ = 1.0f;
-    EqBiquad bandsL_[kMaxEqBands]{};
-    EqBiquad bandsR_[kMaxEqBands]{};
+    bool configured_ = false;
+    int fadeTotal_ = 0;
+    int fadeRemaining_ = 0;
+    EqBank curr_{};
+    EqBank prev_{};
 };
 
 } // namespace mediatool_spatial

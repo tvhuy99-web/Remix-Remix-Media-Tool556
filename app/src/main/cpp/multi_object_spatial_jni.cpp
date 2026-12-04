@@ -53,7 +53,7 @@ struct MultiGlobalParams {
 };
 
 /**
- * Sample-accurate multi-object 3D spatial engine (2 or 4 stems) powered by OpenAL Soft 1.25.2
+ * Sample-accurate multi-object 3D spatial engine (2 or 4 stems) powered by OpenAL Soft 1.23.1
  * (embedded HRTF + EFX EAX Reverb + per-object stereo virtual speakers + 120 Hz bass management + AutoEQ).
  */
 class MultiObjectSpatialSession {
@@ -136,8 +136,15 @@ public:
             }
         }
 
-        bassDelayL_.configure(mediatool_openal::kCallbackLookaheadFrames);
-        bassDelayR_.configure(mediatool_openal::kCallbackLookaheadFrames);
+        const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringsL_[0]);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated multi-object OpenAL Soft direct delay: %d samples", calibratedDelay);
+        bassDelayL_.configure(calibratedDelay);
+        bassDelayR_.configure(calibratedDelay);
+        alSourcef(sources_[0], AL_GAIN, 0.72f);
+        for (int obj = 0; obj < numObjects_; ++obj) {
+            ringsL_[obj].resetWithLookahead();
+            ringsR_[obj].resetWithLookahead();
+        }
         sumDryL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumDryR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumBassL_.assign(static_cast<size_t>(frameSize_), 0.0f);
@@ -683,6 +690,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     std::vector<float> outBuf(static_cast<size_t>(blockFrames) * 2u, 0.0f);
 
     while (true) {
+        if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
         int maxFramesRead = 0;
         std::fill(flatIn.begin(), flatIn.end(), 0.0f);
         for (int obj = 0; obj < numObjects; ++obj) {
@@ -710,6 +718,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         const int fadeStart = std::max(0, totalTail - fadeFrames);
         int written = 0;
         while (written < totalTail) {
+            if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
             const int step = std::min(blockFrames, totalTail - written);
             session.processMultiInterleaved(flatIn.data(), outBuf.data(), blockFrames);
             for (int i = 0; i < step; ++i) {

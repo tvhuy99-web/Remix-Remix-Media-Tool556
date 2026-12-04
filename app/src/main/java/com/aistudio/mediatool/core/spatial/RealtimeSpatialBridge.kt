@@ -25,7 +25,7 @@ object RealtimeSpatialBridge {
             sofaPath = sofaPath.orEmpty(),
             brirPath = brirPath.orEmpty(),
         )
-        check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Steam Audio" }
+        check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
         return RealtimeSpatialSessionHandle(handle)
     }
 
@@ -46,6 +46,12 @@ object RealtimeSpatialBridge {
         return MultiSpatialSessionHandle(handle)
     }
 
+    fun cancelActiveRender() {
+        if (loadResult.isSuccess) {
+            nativeSetRenderCancelled(true)
+        }
+    }
+
     fun renderFile(
         inputPcm: File,
         outputPcm: File,
@@ -56,6 +62,7 @@ object RealtimeSpatialBridge {
         flushTail: Boolean = true,
     ) {
         loadResult.getOrThrow()
+        nativeSetRenderCancelled(false)
         require(inputPcm.isFile && inputPcm.length() >= 8L) { "PCM stereo đầu vào không hợp lệ" }
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
@@ -99,6 +106,7 @@ object RealtimeSpatialBridge {
         flushTail: Boolean = true,
     ) {
         loadResult.getOrThrow()
+        nativeSetRenderCancelled(false)
         require(inputPcmFiles.isNotEmpty() && inputPcmFiles.size == layers.size) {
             "Danh sách tệp lớp đầu vào không hợp lệ"
         }
@@ -218,6 +226,7 @@ object RealtimeSpatialBridge {
 
     const val DEFAULT_FRAME_SIZE = 512
 
+    private external fun nativeSetRenderCancelled(cancelled: Boolean)
     private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, sofaPath: String, brirPath: String): Long
     private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)

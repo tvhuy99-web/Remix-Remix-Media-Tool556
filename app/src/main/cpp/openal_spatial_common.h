@@ -7,6 +7,7 @@
 #include <AL/efx-presets.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -269,5 +270,59 @@ private:
     ALCcontext* prev_ = nullptr;
     bool changed_ = false;
 };
+
+
+inline std::atomic<bool>& renderCancelFlag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+inline void setRenderCancelled(bool cancelled) {
+    renderCancelFlag().store(cancelled, std::memory_order_release);
+}
+
+inline bool isRenderCancelled() {
+    return renderCancelFlag().load(std::memory_order_acquire);
+}
+
+// Measure the actual direct-sound peak delay (in samples) through OpenAL Soft's
+// loopback + resampler + HRTF FIR pipeline so preserved 120 Hz bass is phase-aligned.
+inline int measureOpenAlDirectDelaySamples(
+    ALCdevice* device,
+    ALuint probeSource,
+    MonoRingBuffer& probeRing,
+    int probeFrames = 512
+) {
+    if (!device || !probeSource || probeFrames < 128) return kCallbackLookaheadFrames;
+    alSourceStop(probeSource);
+    alSource3i(probeSource, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+    alSource3f(probeSource, AL_POSITION, 0.0f, 0.0f, -1.0f);
+    alSourcef(probeSource, AL_GAIN, 1.0f);
+
+    probeRing.resetWithLookahead();
+    probeRing.pushSample(1.0f);
+    for (int i = 1; i < probeFrames; ++i) {
+        probeRing.pushSample(0.0f);
+    }
+
+    std::vector<float> probeOut(static_cast<size_t>(probeFrames) * 2u, 0.0f);
+    alSourcePlay(probeSource);
+    alcRenderSamplesSOFT(device, probeOut.data(), probeFrames);
+    alSourceStop(probeSource);
+    probeRing.resetWithLookahead();
+
+    int peakIdx = kCallbackLookaheadFrames;
+    float peakVal = 0.0f;
+    for (int i = 0; i < probeFrames; ++i) {
+        const float mag = 0.5f * (std::fabs(probeOut[static_cast<size_t>(i * 2)]) +
+                                  std::fabs(probeOut[static_cast<size_t>(i * 2 + 1)]));
+        if (mag > peakVal) {
+            peakVal = mag;
+            peakIdx = i;
+        }
+    }
+    if (peakVal < 0.01f) return kCallbackLookaheadFrames;
+    return std::max(0, std::min(probeFrames - 1, peakIdx));
+}
 
 } // namespace mediatool_openal

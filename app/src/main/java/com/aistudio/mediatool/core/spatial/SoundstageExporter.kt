@@ -36,8 +36,11 @@ class SoundstageExporter(
     }
 
     private val activeSessionId = AtomicLong(-1L)
+    private val cancelled = AtomicBoolean(false)
 
     fun cancel() {
+        cancelled.set(true)
+        RealtimeSpatialBridge.cancelActiveRender()
         val id = activeSessionId.getAndSet(-1L)
         if (id >= 0L) FFmpegKit.cancel(id)
     }
@@ -47,6 +50,7 @@ class SoundstageExporter(
         config: SoundstageConfig,
         hasVideo: Boolean,
     ): Flow<ExportState> = flow {
+        cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs() }
@@ -82,15 +86,20 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.45f))
             val brirPath = BrirAssetStore.resolveBrirPath(context, config)
-            RealtimeSpatialBridge.renderFile(
-                inputPcm = decodedPcm,
-                outputPcm = renderedPcm,
-                config = config,
-                brirPath = brirPath,
-                sampleRate = 48_000,
-                frameSize = 1_024,
-                flushTail = !hasVideo,
-            )
+            try {
+                RealtimeSpatialBridge.renderFile(
+                    inputPcm = decodedPcm,
+                    outputPcm = renderedPcm,
+                    config = config,
+                    brirPath = brirPath,
+                    sampleRate = 48_000,
+                    frameSize = 1_024,
+                    flushTail = !hasVideo,
+                )
+            } catch (err: IllegalStateException) {
+                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                throw err
+            }
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.80f))
@@ -125,6 +134,7 @@ class SoundstageExporter(
     ): Flow<ExportState> = flow {
         require(tracks.isNotEmpty()) { "Chưa có lớp âm thanh để xuất" }
         val hasVideo = sourceVideoUri != null
+        cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_multi_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs() }
@@ -151,15 +161,20 @@ class SoundstageExporter(
             }
 
             emit(ExportState.Progress(0.25f))
-            RealtimeSpatialBridge.renderMultiFiles(
-                inputPcmFiles = tracks.map { it.pcmFile },
-                layers = tracks.map { it.layer },
-                outputPcm = renderedPcm,
-                config = config,
-                sampleRate = 48_000,
-                frameSize = 1_024,
-                flushTail = !hasVideo,
-            )
+            try {
+                RealtimeSpatialBridge.renderMultiFiles(
+                    inputPcmFiles = tracks.map { it.pcmFile },
+                    layers = tracks.map { it.layer },
+                    outputPcm = renderedPcm,
+                    config = config,
+                    sampleRate = 48_000,
+                    frameSize = 1_024,
+                    flushTail = !hasVideo,
+                )
+            } catch (err: IllegalStateException) {
+                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                throw err
+            }
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.75f))

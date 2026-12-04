@@ -28,7 +28,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,7 +65,6 @@ import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BundledBrirPreset
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
-import com.aistudio.mediatool.core.spatial.HoaOrder
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
 import com.aistudio.mediatool.core.spatial.SoundstageExporter
@@ -361,29 +359,6 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     Toast.makeText(context, err.message ?: "Tệp AutoEQ không hợp lệ", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    val sofaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val dir = File(context.filesDir, "hrtf").apply { mkdirs() }
-                val target = File(dir, "soundstage_${System.currentTimeMillis()}.sofa")
-                context.contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "Không thể mở tệp SOFA" }
-                    target.outputStream().use(input::copyTo)
-                }
-                require(target.length() > 0L) { "Tệp SOFA rỗng" }
-                withContext(Dispatchers.Main) {
-                    config.customSofaPath?.let(::File)?.delete()
-                    updateConfig(config.copy(customSofaPath = target.absolutePath))
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, err.message ?: "Tệp SOFA không hợp lệ", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -751,39 +726,6 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(if (config.customEqPath == null) "Chọn tệp AutoEQ (.txt)" else "Đổi tệp AutoEQ (.txt)")
-                        }
-                    }
-                    if (!isBrirActive) {
-                        CompactDropdown(
-                            label = "Độ chính xác phòng",
-                            values = HoaOrder.entries.map { it.label },
-                            selectedIndex = HoaOrder.entries.indexOf(config.hoaOrder).coerceAtLeast(0),
-                            onSelected = { idx ->
-                                updateConfig(config.copy(hoaOrder = HoaOrder.entries[idx]))
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(
-                            onClick = { sofaPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(if (config.customSofaPath == null) "Chọn HRTF (.sofa)" else "Đổi HRTF (.sofa)")
-                        }
-                        if (config.customSofaPath != null) {
-                            TextButton(
-                                onClick = {
-                                    config.customSofaPath?.let(::File)?.delete()
-                                    updateConfig(config.copy(customSofaPath = null))
-                                },
-                            ) {
-                                Text("Mặc định")
-                            }
                         }
                     }
                     OutlinedButton(

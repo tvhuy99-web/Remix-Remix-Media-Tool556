@@ -14,8 +14,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Media3 ExoPlayer real-time AudioProcessor backed by Steam Audio 4.8.1 (splayed-wall dual-source
- * HOA room + LR4 bass management + optional True-Stereo BRIR convolution + AutoEQ Parametric EQ).
+ * Media3 ExoPlayer real-time AudioProcessor backed by OpenAL Soft (HRTF + EFX EAX Reverb +
+ * phase-aligned LR4 bass management + optional True-Stereo BRIR convolution + AutoEQ Parametric EQ).
  */
 @OptIn(UnstableApi::class)
 class SpatialAudioProcessor(
@@ -186,7 +186,7 @@ class SpatialAudioProcessor(
             activeEqPreset = target.headphoneEqPreset
             activeEqPath = target.customEqPath
         }.onFailure { err ->
-            val msg = err.message ?: "Lỗi khởi tạo Steam Audio 3D"
+            val msg = err.message ?: "Lỗi khởi tạo OpenAL Soft 3D"
             DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "ensure_session_failed", message = msg, fields = mapOf("sampleRate" to sampleRate), error = err)
             onInitError?.invoke(msg)
         }

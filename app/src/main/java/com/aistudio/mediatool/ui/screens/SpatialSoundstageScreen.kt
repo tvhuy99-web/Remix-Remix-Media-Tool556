@@ -393,7 +393,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         exportJob = scope.launch {
             try {
                 val flow = if (isMultiReady) {
-                    exporter.exportMultiLayer(multiPlayer.currentTracks(), config)
+                    exporter.exportMultiLayer(
+                        tracks = multiPlayer.currentTracks(),
+                        config = config,
+                        sourceVideoUri = if (sourceHasVideo) sourceUri else null,
+                    )
                 } else {
                     val uri = sourceUri ?: return@launch
                     exporter.export(uri, config, sourceHasVideo)

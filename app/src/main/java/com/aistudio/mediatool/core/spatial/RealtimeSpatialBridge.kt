@@ -60,6 +60,7 @@ object RealtimeSpatialBridge {
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
         val v = config.normalized()
+        val eq = HeadphoneEqParser.resolve(v.headphoneEqPreset, v.customEqPath)
         val ok = nativeRenderFile(
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
@@ -76,6 +77,11 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            eqPreampDb = eq.preampDb,
+            eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
+            eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
+            eqGains = eq.bands.map { it.gainDb }.toFloatArray(),
+            eqQs = eq.bands.map { it.q }.toFloatArray(),
             flushTail = flushTail,
         )
         check(ok && outputPcm.isFile && outputPcm.length() > 0L) {
@@ -218,7 +224,7 @@ object RealtimeSpatialBridge {
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
     private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
     private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int)

@@ -121,13 +121,16 @@ class SoundstageExporter(
     fun exportMultiLayer(
         tracks: List<MultiLayerAudioPlayer.LoadedStemTrack>,
         config: SoundstageConfig,
+        sourceVideoUri: Uri? = null,
     ): Flow<ExportState> = flow {
         require(tracks.isNotEmpty()) { "Chưa có lớp âm thanh để xuất" }
+        val hasVideo = sourceVideoUri != null
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_multi_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs() }
+        val localVideo = File(workDir, "source_video.bin")
         val renderedPcm = File(workDir, "rendered_multi_48k.f32")
-        val ext = SettingsManager.getAudioFormatExt(context)
+        val ext = if (hasVideo) "mp4" else SettingsManager.getAudioFormatExt(context)
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_da_lop", ext)
         var committed = false
 
@@ -135,11 +138,19 @@ class SoundstageExporter(
             component = TAG,
             event = "soundstage_multi_export_start",
             sessionId = taskId,
-            fields = config.diagnosticFields() + mapOf("layer_count" to tracks.size, "ext" to ext),
+            fields = config.diagnosticFields() + mapOf("layer_count" to tracks.size, "has_video" to hasVideo, "ext" to ext),
         )
 
         try {
-            emit(ExportState.Progress(0.15f))
+            emit(ExportState.Progress(0.10f))
+            if (sourceVideoUri != null) {
+                val inputSaf = FFmpegKitConfig.getSafParameterForRead(context, sourceVideoUri)
+                    ?: error("Không thể mở video nguồn")
+                mediaEngine.materializeInput(inputSaf, localVideo)
+                coroutineContext.ensureActive()
+            }
+
+            emit(ExportState.Progress(0.25f))
             RealtimeSpatialBridge.renderMultiFiles(
                 inputPcmFiles = tracks.map { it.pcmFile },
                 layers = tracks.map { it.layer },
@@ -147,13 +158,19 @@ class SoundstageExporter(
                 config = config,
                 sampleRate = 48_000,
                 frameSize = 1_024,
-                flushTail = true,
+                flushTail = !hasVideo,
             )
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.75f))
-            val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+            val encodeCmd = if (hasVideo) {
+                "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                    "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
+            } else {
+                "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                    "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+            }
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
                 "Không thể mã hóa tệp đầu ra đa lớp"

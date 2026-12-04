@@ -1311,6 +1311,11 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jfloat roomWet,
     jboolean preserveBass,
     jint hoaOrder,
+    jfloat eqPreampDb,
+    jintArray eqTypesJ,
+    jfloatArray eqFreqsJ,
+    jfloatArray eqGainsJ,
+    jfloatArray eqQsJ,
     jboolean flushTail
 ) {
     const std::string inputPath = fromJString(env, inputPathJ);
@@ -1333,6 +1338,22 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     params.preserveBass = (preserveBass == JNI_TRUE);
     params.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
     session.updateParams(params);
+    const int eqCount = eqTypesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(eqTypesJ)) : 0;
+    if (eqCount > 0 && eqFreqsJ && eqGainsJ && eqQsJ) {
+        jint* et = env->GetIntArrayElements(eqTypesJ, nullptr);
+        jfloat* ef = env->GetFloatArrayElements(eqFreqsJ, nullptr);
+        jfloat* eg = env->GetFloatArrayElements(eqGainsJ, nullptr);
+        jfloat* eq = env->GetFloatArrayElements(eqQsJ, nullptr);
+        if (et && ef && eg && eq) {
+            int tb[mediatool_spatial::kMaxEqBands];
+            for (int i = 0; i < eqCount; ++i) tb[i] = static_cast<int>(et[i]);
+            session.setHeadphoneEq(eqPreampDb, tb, ef, eg, eq, eqCount);
+        }
+        if (et) env->ReleaseIntArrayElements(eqTypesJ, et, JNI_ABORT);
+        if (ef) env->ReleaseFloatArrayElements(eqFreqsJ, ef, JNI_ABORT);
+        if (eg) env->ReleaseFloatArrayElements(eqGainsJ, eg, JNI_ABORT);
+        if (eq) env->ReleaseFloatArrayElements(eqQsJ, eq, JNI_ABORT);
+    }
     session.reset();
 
     std::ifstream inFile(inputPath, std::ios::binary);

@@ -221,7 +221,10 @@ class MultiLayerAudioPlayer(
                     val pendingSeek = seekTargetFrame.getAndSet(-1L)
                     if (pendingSeek >= 0L) {
                         currentFrame = pendingSeek.coerceIn(0L, totalFrames)
+                        audioTrack.pause()
+                        audioTrack.flush()
                         nativeSession.reset()
+                        if (playing.get()) audioTrack.play()
                     }
 
                     if (currentFrame >= totalFrames) {

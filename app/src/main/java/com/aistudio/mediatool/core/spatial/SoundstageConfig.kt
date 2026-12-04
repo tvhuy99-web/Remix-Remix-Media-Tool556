@@ -199,13 +199,54 @@ object SoundstagePreferences {
             customBrirPath = prefs.getString("custom_brir_path", null),
             headphoneEqPreset = HeadphoneEqPreset.fromName(prefs.getString("headphone_eq_preset", null)),
             customEqPath = prefs.getString("custom_eq_path", null),
+            layerPoses = buildMap {
+                for (layer in SoundstageLayer.entries) {
+                    val keyPrefix = "layer_${layer.name}_"
+                    if (prefs.contains("${keyPrefix}width")) {
+                        val def = SoundstageConfig.defaultLayerPose(layer)
+                        put(
+                            layer,
+                            LayerSpatialPose(
+                                widthPercent = prefs.getFloat("${keyPrefix}width", def.widthPercent),
+                                elevationDeg = prefs.getFloat("${keyPrefix}el", def.elevationDeg),
+                                azimuthDeg = prefs.getFloat("${keyPrefix}az", def.azimuthDeg),
+                                distanceM = prefs.getFloat("${keyPrefix}dist", def.distanceM),
+                                gainDb = prefs.getFloat("${keyPrefix}gain", def.gainDb),
+                                muted = prefs.getBoolean("${keyPrefix}mute", def.muted),
+                                solo = prefs.getBoolean("${keyPrefix}solo", def.solo),
+                            ),
+                        )
+                    }
+                }
+            },
         ).normalized()
     }
 
     fun save(context: Context, config: SoundstageConfig) {
         val v = config.normalized()
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        for (layer in SoundstageLayer.entries) {
+            val keyPrefix = "layer_${layer.name}_"
+            val pose = v.layerPoses[layer]
+            if (pose != null) {
+                editor.putFloat("${keyPrefix}width", pose.widthPercent)
+                editor.putFloat("${keyPrefix}el", pose.elevationDeg)
+                editor.putFloat("${keyPrefix}az", pose.azimuthDeg)
+                editor.putFloat("${keyPrefix}dist", pose.distanceM)
+                editor.putFloat("${keyPrefix}gain", pose.gainDb)
+                editor.putBoolean("${keyPrefix}mute", pose.muted)
+                editor.putBoolean("${keyPrefix}solo", pose.solo)
+            } else {
+                editor.remove("${keyPrefix}width")
+                editor.remove("${keyPrefix}el")
+                editor.remove("${keyPrefix}az")
+                editor.remove("${keyPrefix}dist")
+                editor.remove("${keyPrefix}gain")
+                editor.remove("${keyPrefix}mute")
+                editor.remove("${keyPrefix}solo")
+            }
+        }
+        editor
             .putString("mode", v.mode.name)
             .putBoolean("enabled", v.enabled)
             .putFloat("width_percent", v.widthPercent)

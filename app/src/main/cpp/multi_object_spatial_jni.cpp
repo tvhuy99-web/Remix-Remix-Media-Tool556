@@ -389,6 +389,15 @@ public:
         if (ambiBinaural_) iplAmbisonicsBinauralEffectReset(ambiBinaural_);
         headphoneEq_.reset();
         wetMixEnvelope_ = global_.enabled ? 1.0f : 0.0f;
+        bool anySolo = false;
+        for (int obj = 0; obj < numObjects_; ++obj) {
+            if (objects_[obj].solo) { anySolo = true; break; }
+        }
+        for (int obj = 0; obj < numObjects_; ++obj) {
+            const auto& op = objects_[obj];
+            const bool audible = anySolo ? op.solo : !op.muted;
+            smoothedGain_[obj] = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
+        }
     }
 
     // objectInputsFlat layout: [obj0: numFrames*2 floats, obj1: numFrames*2 floats, ...]
@@ -569,10 +578,11 @@ private:
         }
 
         const float directScale = 0.72f;
+        const float gainSmoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
             const bool audible = anySolo ? op.solo : !op.muted;
-            const float gainLin = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
+            const float targetGain = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
             const float distAtten = 1.0f / (1.0f + 0.12f * std::max(0.0f, op.distanceM - 1.2f));
             const float* srcBase = objectInputsFlat +
@@ -580,8 +590,12 @@ private:
 
             for (int i = 0; i < frameSize_; ++i) {
                 if (i < count) {
-                    const float rawL = (std::isfinite(srcBase[i * 2]) ? srcBase[i * 2] : 0.0f) * gainLin;
-                    const float rawR = (std::isfinite(srcBase[i * 2 + 1]) ? srcBase[i * 2 + 1] : 0.0f) * gainLin;
+                    float curGain = smoothedGain_[obj];
+                    if (curGain < targetGain) curGain = std::min(targetGain, curGain + gainSmoothStep);
+                    else if (curGain > targetGain) curGain = std::max(targetGain, curGain - gainSmoothStep);
+                    smoothedGain_[obj] = curGain;
+                    const float rawL = (std::isfinite(srcBase[i * 2]) ? srcBase[i * 2] : 0.0f) * curGain;
+                    const float rawR = (std::isfinite(srcBase[i * 2 + 1]) ? srcBase[i * 2 + 1] : 0.0f) * curGain;
                     sumDryL_[static_cast<size_t>(i)] += rawL;
                     sumDryR_[static_cast<size_t>(i)] += rawR;
 
@@ -725,6 +739,7 @@ private:
     bool hasValidRoomIr_ = false;
     int lastHoaOrder_ = 2;
     float wetMixEnvelope_ = 1.0f;
+    float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f};
 
     MultiGlobalParams global_{};
     ObjectPoseParams objects_[kMaxObjects]{};

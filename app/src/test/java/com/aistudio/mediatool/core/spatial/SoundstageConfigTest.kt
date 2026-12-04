@@ -28,8 +28,8 @@ class SoundstageConfigTest {
     @Test
     fun virtualSpeakerHalfAngleScalesWithWidthPercent() {
         assertEquals(0f, SoundstageConfig(widthPercent = 0f).virtualSpeakerHalfAngleDeg(), 1e-4f)
-        assertEquals(35f, SoundstageConfig(widthPercent = 100f).virtualSpeakerHalfAngleDeg(), 1e-4f)
-        assertEquals(52.5f, SoundstageConfig(widthPercent = 150f).virtualSpeakerHalfAngleDeg(), 1e-4f)
+        assertEquals(48f, SoundstageConfig(widthPercent = 100f).virtualSpeakerHalfAngleDeg(), 1e-4f)
+        assertEquals(72f, SoundstageConfig(widthPercent = 150f).virtualSpeakerHalfAngleDeg(), 1e-4f)
     }
 
     @Test

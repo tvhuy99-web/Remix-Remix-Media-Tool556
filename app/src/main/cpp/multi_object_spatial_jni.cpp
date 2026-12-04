@@ -211,6 +211,7 @@ public:
         IPLContextSettings ctxSettings{};
         ctxSettings.version = STEAMAUDIO_VERSION;
         ctxSettings.logCallback = multiLogCb;
+        ctxSettings.simdLevel = IPL_SIMDLEVEL_NEON;
         if (iplContextCreate(&ctxSettings, &context_) != IPL_STATUS_SUCCESS) {
             errorOut = "Không khởi tạo được Steam Audio context";
             return false;
@@ -221,7 +222,7 @@ public:
 
         IPLHRTFSettings hrtfSettings{};
         hrtfSettings.volume = 1.0f;
-        hrtfSettings.normType = IPL_HRTFNORMTYPE_NONE;
+        hrtfSettings.normType = IPL_HRTFNORMTYPE_RMS;
         bool hrtfOk = false;
         if (!sofaPath_.empty()) {
             hrtfSettings.type = IPL_HRTFTYPE_SOFA;
@@ -251,23 +252,13 @@ public:
 
         for (int obj = 0; obj < numObjects_; ++obj) {
             if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &binL_[obj]) != IPL_STATUS_SUCCESS ||
-                iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &binR_[obj]) != IPL_STATUS_SUCCESS ||
-                iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &refl_[obj]) != IPL_STATUS_SUCCESS) {
+                iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &binR_[obj]) != IPL_STATUS_SUCCESS) {
                 errorOut = "Không tạo được effect cho đối tượng 3D";
                 destroy();
                 return false;
             }
             crossL_[obj].configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
             crossR_[obj].configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
-        }
-
-        IPLAmbisonicsBinauralEffectSettings ambiSettings{};
-        ambiSettings.hrtf = hrtf_;
-        ambiSettings.maxOrder = maxOrder;
-        if (iplAmbisonicsBinauralEffectCreate(context_, &audioSettings_, &ambiSettings, &ambiBinaural_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được Ambisonics binaural effect";
-            destroy();
-            return false;
         }
 
         if (iplAudioBufferAllocate(context_, 1, frameSize_, &tmpMonoL_) != IPL_STATUS_SUCCESS ||
@@ -284,43 +275,9 @@ public:
         }
         buffersAllocated_ = true;
 
-        IPLSceneSettings sceneSettings{};
-        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
-        if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLScene";
-            destroy();
-            return false;
-        }
-
-        IPLSimulationSettings simSettings{};
-        simSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
-        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        simSettings.maxNumOcclusionSamples = 1;
-        simSettings.maxNumRays = 2048;
-        simSettings.numDiffuseSamples = 32;
-        simSettings.maxDuration = 2.0f;
-        simSettings.maxOrder = maxOrder;
-        simSettings.maxNumSources = kMaxObjects;
-        simSettings.numThreads = 2;
-        simSettings.rayBatchSize = 1;
-        simSettings.samplingRate = sampleRate_;
-        simSettings.frameSize = frameSize_;
-        if (iplSimulatorCreate(context_, &simSettings, &simulator_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLSimulator";
-            destroy();
-            return false;
-        }
-
-        IPLSourceSettings srcSettings{};
-        srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        for (int obj = 0; obj < numObjects_; ++obj) {
-            if (iplSourceCreate(simulator_, &srcSettings, &roomSources_[obj]) != IPL_STATUS_SUCCESS) {
-                errorOut = "Không tạo được IPLSource cho đối tượng";
-                destroy();
-                return false;
-            }
-            iplSourceAdd(roomSources_[obj], simulator_);
+        roomSimAvailable_ = initMultiRoomSim(maxOrder, reflSettings);
+        if (!roomSimAvailable_) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "Multi-object HOA room unavailable; continuing with direct binaural");
         }
 
         sumDryL_.assign(static_cast<size_t>(frameSize_), 0.0f);
@@ -328,13 +285,14 @@ public:
         sumSpL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumSpR_.assign(static_cast<size_t>(frameSize_), 0.0f);
 
-        MultiSimSnapshot snap{};
-        snap.global = global_;
-        for (int i = 0; i < numObjects_; ++i) snap.objects[i] = objects_[i];
-        runSimulationAndSwap(snap);
-
-        if (asyncSim_) {
-            simThread_ = std::thread(&MultiObjectSpatialSession::simLoop, this);
+        if (roomSimAvailable_) {
+            MultiSimSnapshot snap{};
+            snap.global = global_;
+            for (int i = 0; i < numObjects_; ++i) snap.objects[i] = objects_[i];
+            runSimulationAndSwap(snap);
+            if (asyncSim_) {
+                simThread_ = std::thread(&MultiObjectSpatialSession::simLoop, this);
+            }
         }
 
         initialized_ = true;
@@ -351,7 +309,7 @@ public:
             snap.global = global_;
             for (int i = 0; i < numObjects_; ++i) snap.objects[i] = objects_[i];
         }
-        if (initialized_ && changed && next.roomPreset > 0) scheduleSim(snap);
+        if (initialized_ && roomSimAvailable_ && changed && next.roomPreset > 0) scheduleSim(snap);
     }
 
     void updateObject(int index, const ObjectPoseParams& next) {
@@ -382,6 +340,8 @@ public:
         for (int obj = 0; obj < numObjects_; ++obj) {
             crossL_[obj].reset();
             crossR_[obj].reset();
+            airL_[obj] = 0.0f;
+            airR_[obj] = 0.0f;
             if (binL_[obj]) iplBinauralEffectReset(binL_[obj]);
             if (binR_[obj]) iplBinauralEffectReset(binR_[obj]);
             if (refl_[obj]) iplReflectionEffectReset(refl_[obj]);
@@ -417,7 +377,53 @@ public:
     bool hasTail() const { return global_.roomPreset > 0; }
 
 private:
+    bool initMultiRoomSim(int maxOrder, IPLReflectionEffectSettings reflSettings) {
+        for (int obj = 0; obj < numObjects_; ++obj) {
+            if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &refl_[obj]) != IPL_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        IPLAmbisonicsBinauralEffectSettings ambiSettings{};
+        ambiSettings.hrtf = hrtf_;
+        ambiSettings.maxOrder = maxOrder;
+        if (iplAmbisonicsBinauralEffectCreate(context_, &audioSettings_, &ambiSettings, &ambiBinaural_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+        IPLSceneSettings sceneSettings{};
+        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
+        if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+        IPLSimulationSettings simSettings{};
+        simSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
+        simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
+        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        simSettings.maxNumOcclusionSamples = 1;
+        simSettings.maxNumRays = 2048;
+        simSettings.numDiffuseSamples = 32;
+        simSettings.maxDuration = 2.0f;
+        simSettings.maxOrder = maxOrder;
+        simSettings.maxNumSources = kMaxObjects;
+        simSettings.numThreads = 2;
+        simSettings.rayBatchSize = 1;
+        simSettings.samplingRate = sampleRate_;
+        simSettings.frameSize = frameSize_;
+        if (iplSimulatorCreate(context_, &simSettings, &simulator_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+        IPLSourceSettings srcSettings{};
+        srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
+        for (int obj = 0; obj < numObjects_; ++obj) {
+            if (iplSourceCreate(simulator_, &srcSettings, &roomSources_[obj]) != IPL_STATUS_SUCCESS) {
+                return false;
+            }
+            iplSourceAdd(roomSources_[obj], simulator_);
+        }
+        return true;
+    }
+
     void scheduleSim(const MultiSimSnapshot& snap) {
+        if (!roomSimAvailable_) return;
         if (asyncSim_) {
             {
                 std::lock_guard<std::mutex> lock(simMutex_);
@@ -518,7 +524,7 @@ private:
             srcInputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
             srcInputs.source.right = IPLVector3{1.0f, 0.0f, 0.0f};
             srcInputs.source.up = IPLVector3{0.0f, 1.0f, 0.0f};
-            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, 1.0f};
+            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, -1.0f};
             srcInputs.source.origin = IPLVector3{
                 dir.x * dist,
                 std::max(floorY + 0.2f, std::min(maxCeilY, dir.y * dist)),
@@ -564,7 +570,7 @@ private:
         std::fill(sumSpL_.begin(), sumSpL_.begin() + count, 0.0f);
         std::fill(sumSpR_.begin(), sumSpR_.begin() + count, 0.0f);
 
-        const bool applyRoom = global_.roomPreset > 0 && global_.roomWet > 0.001f && hasValidRoomIr_;
+        const bool applyRoom = roomSimAvailable_ && global_.roomPreset > 0 && global_.roomWet > 0.001f && hasValidRoomIr_;
         const int hoaCh = (lastHoaOrder_ + 1) * (lastHoaOrder_ + 1);
         if (applyRoom) {
             for (int c = 0; c < hoaCh; ++c) {
@@ -577,14 +583,18 @@ private:
             if (objects_[obj].solo) { anySolo = true; break; }
         }
 
-        const float directScale = 0.72f;
+        const float directScale = 0.85f;
         const float gainSmoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
             const bool audible = anySolo ? op.solo : !op.muted;
             const float targetGain = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-            const float distAtten = 1.0f / (1.0f + 0.12f * std::max(0.0f, op.distanceM - 1.2f));
+            const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.6f);
+            const float distExcess = std::max(0.0f, clampF(op.distanceM, 0.5f, 4.0f, 1.5f) - 1.0f);
+            const float distAtten = 1.0f / (1.0f + 0.28f * distExcess);
+            const float airCutoffHz = std::max(4500.0f, 18000.0f - distExcess * 4500.0f);
+            const float airAlpha = 1.0f - std::exp(-2.0f * kPi * airCutoffHz / static_cast<float>(sampleRate_));
             const float* srcBase = objectInputsFlat +
                 (static_cast<size_t>(obj) * static_cast<size_t>(totalFramesPerObj) + static_cast<size_t>(frameOffset)) * 2u;
 
@@ -607,13 +617,15 @@ private:
                         sumSpL_[static_cast<size_t>(i)] += bL;
                         sumSpR_[static_cast<size_t>(i)] += bR;
                     }
-                    const float mid = 0.5f * (procL + procR);
-                    const float side = 0.5f * (procL - procR) * widthNorm;
-                    const float wL = (mid + side) * distAtten;
-                    const float wR = (mid - side) * distAtten;
-                    tmpMonoL_.data[0][i] = wL;
-                    tmpMonoR_.data[0][i] = wR;
-                    tmpRoomIn_.data[0][i] = 0.5f * (wL + wR);
+                    airL_[obj] += airAlpha * (procL - airL_[obj]);
+                    airR_[obj] += airAlpha * (procR - airR_[obj]);
+                    const float fL = distExcess > 0.05f ? airL_[obj] : procL;
+                    const float fR = distExcess > 0.05f ? airR_[obj] : procR;
+                    const float mid = 0.5f * (fL + fR);
+                    const float side = 0.5f * (fL - fR) * sideGain;
+                    tmpMonoL_.data[0][i] = (mid + side) * distAtten;
+                    tmpMonoR_.data[0][i] = (mid - side) * distAtten;
+                    tmpRoomIn_.data[0][i] = 0.70710678f * (fL + fR);
                 } else {
                     tmpMonoL_.data[0][i] = 0.0f;
                     tmpMonoR_.data[0][i] = 0.0f;
@@ -621,7 +633,7 @@ private:
                 }
             }
 
-            const float halfAngle = 35.0f * widthNorm;
+            const float halfAngle = std::min(85.0f, 48.0f * widthNorm);
             IPLBinauralEffectParams pL{};
             pL.direction = dirFromAngles(op.azimuthDeg - halfAngle, op.elevationDeg);
             pL.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
@@ -655,7 +667,7 @@ private:
             iplAmbisonicsBinauralEffectApply(ambiBinaural_, &ambiParams, &hoaSum_, &roomOut_);
         }
 
-        const float wetRoomGain = applyRoom ? clampF(global_.roomWet, 0.0f, 1.0f, 0.25f) * 0.70f : 0.0f;
+        const float wetRoomGain = applyRoom ? clampF(global_.roomWet, 0.0f, 1.0f, 0.25f) * 3.8f : 0.0f;
         const float targetWet = global_.enabled ? 1.0f : 0.0f;
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
 
@@ -736,7 +748,10 @@ private:
 
     bool initialized_ = false;
     bool buffersAllocated_ = false;
+    bool roomSimAvailable_ = false;
     bool hasValidRoomIr_ = false;
+    float airL_[kMaxObjects]{};
+    float airR_[kMaxObjects]{};
     int lastHoaOrder_ = 2;
     float wetMixEnvelope_ = 1.0f;
     float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f};

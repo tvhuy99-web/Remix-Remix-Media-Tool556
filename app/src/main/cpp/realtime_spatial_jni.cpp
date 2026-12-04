@@ -605,6 +605,7 @@ public:
         IPLContextSettings ctxSettings{};
         ctxSettings.version = STEAMAUDIO_VERSION;
         ctxSettings.logCallback = steamLogCallback;
+        ctxSettings.simdLevel = IPL_SIMDLEVEL_NEON;
         if (iplContextCreate(&ctxSettings, &context_) != IPL_STATUS_SUCCESS) {
             errorOut = "Không khởi tạo được Steam Audio context";
             return false;
@@ -631,26 +632,6 @@ public:
         const int maxHoaChannels = (maxOrder + 1) * (maxOrder + 1);
         const int maxIrSize = static_cast<int>(std::ceil(2.0f * static_cast<float>(sampleRate_)));
 
-        IPLReflectionEffectSettings reflSettings{};
-        reflSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        reflSettings.irSize = maxIrSize;
-        reflSettings.numChannels = maxHoaChannels;
-        if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectL_) != IPL_STATUS_SUCCESS ||
-            iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectR_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLReflectionEffect (Dual Hybrid HOA)";
-            destroy();
-            return false;
-        }
-
-        IPLAmbisonicsBinauralEffectSettings ambiSettings{};
-        ambiSettings.hrtf = hrtf_;
-        ambiSettings.maxOrder = maxOrder;
-        if (iplAmbisonicsBinauralEffectCreate(context_, &audioSettings_, &ambiSettings, &ambiBinaural_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLAmbisonicsBinauralEffect";
-            destroy();
-            return false;
-        }
-
         if (iplAudioBufferAllocate(context_, 1, frameSize_, &leftMonoIn_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 1, frameSize_, &rightMonoIn_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &leftBinauralOut_) != IPL_STATUS_SUCCESS ||
@@ -665,44 +646,11 @@ public:
         }
         buffersAllocated_ = true;
 
-        IPLSceneSettings sceneSettings{};
-        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
-        if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLScene";
-            destroy();
-            return false;
+        // HOA room simulation is non-fatal so direct binaural + BRIR + AutoEQ never silently bypass.
+        roomSimAvailable_ = initRoomSimulation(maxOrder, maxHoaChannels, maxIrSize);
+        if (!roomSimAvailable_) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "HOA room simulation unavailable; continuing with direct binaural/BRIR");
         }
-
-        IPLSimulationSettings simSettings{};
-        simSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
-        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        simSettings.maxNumOcclusionSamples = 1;
-        simSettings.maxNumRays = 2048;
-        simSettings.numDiffuseSamples = 32;
-        simSettings.maxDuration = 2.0f;
-        simSettings.maxOrder = maxOrder;
-        simSettings.maxNumSources = 4;
-        simSettings.numThreads = 2;
-        simSettings.rayBatchSize = 1;
-        simSettings.samplingRate = sampleRate_;
-        simSettings.frameSize = frameSize_;
-        if (iplSimulatorCreate(context_, &simSettings, &simulator_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLSimulator";
-            destroy();
-            return false;
-        }
-
-        IPLSourceSettings srcSettings{};
-        srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        if (iplSourceCreate(simulator_, &srcSettings, &roomSourceL_) != IPL_STATUS_SUCCESS ||
-            iplSourceCreate(simulator_, &srcSettings, &roomSourceR_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được Dual IPLSource";
-            destroy();
-            return false;
-        }
-        iplSourceAdd(roomSourceL_, simulator_);
-        iplSourceAdd(roomSourceR_, simulator_);
 
         // Pre-allocate all audio-thread scratch buffers (zero heap allocation in callback).
         crossoverL_.configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
@@ -726,10 +674,11 @@ public:
             bassDelayR_.configure(0);
         }
 
-        runRoomSimulationAndSwap(params_);
-
-        if (asyncSimulation_) {
-            simThread_ = std::thread(&RealtimeSpatialSession::simulationWorkerLoop, this);
+        if (roomSimAvailable_) {
+            runRoomSimulationAndSwap(params_);
+            if (asyncSimulation_) {
+                simThread_ = std::thread(&RealtimeSpatialSession::simulationWorkerLoop, this);
+            }
         }
 
         initialized_ = true;
@@ -749,7 +698,7 @@ public:
                 std::fabs(next.elevationDeg - params_.elevationDeg) > 2.0f;
             params_ = next;
         }
-        if (initialized_ && roomChanged && next.roomPreset > 0 && !brirConvolver_.isLoaded()) {
+        if (initialized_ && roomSimAvailable_ && roomChanged && next.roomPreset > 0 && !brirConvolver_.isLoaded()) {
             if (asyncSimulation_) {
                 {
                     std::lock_guard<std::mutex> simLock(simMutex_);
@@ -775,6 +724,8 @@ public:
         crossoverR_.reset();
         bassDelayL_.reset();
         bassDelayR_.reset();
+        airStateL_ = 0.0f;
+        airStateR_ = 0.0f;
         brirConvolver_.reset();
         if (leftBinaural_) iplBinauralEffectReset(leftBinaural_);
         if (rightBinaural_) iplBinauralEffectReset(rightBinaural_);
@@ -825,10 +776,62 @@ private:
         }
     }
 
+    bool initRoomSimulation(int maxOrder, int maxHoaChannels, int maxIrSize) {
+        IPLReflectionEffectSettings reflSettings{};
+        reflSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        reflSettings.irSize = maxIrSize;
+        reflSettings.numChannels = maxHoaChannels;
+        if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectL_) != IPL_STATUS_SUCCESS ||
+            iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectR_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+
+        IPLAmbisonicsBinauralEffectSettings ambiSettings{};
+        ambiSettings.hrtf = hrtf_;
+        ambiSettings.maxOrder = maxOrder;
+        if (iplAmbisonicsBinauralEffectCreate(context_, &audioSettings_, &ambiSettings, &ambiBinaural_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+
+        IPLSceneSettings sceneSettings{};
+        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
+        if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+
+        IPLSimulationSettings simSettings{};
+        simSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
+        simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
+        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        simSettings.maxNumOcclusionSamples = 1;
+        simSettings.maxNumRays = 2048;
+        simSettings.numDiffuseSamples = 32;
+        simSettings.maxDuration = 2.0f;
+        simSettings.maxOrder = maxOrder;
+        simSettings.maxNumSources = 4;
+        simSettings.numThreads = 2;
+        simSettings.rayBatchSize = 1;
+        simSettings.samplingRate = sampleRate_;
+        simSettings.frameSize = frameSize_;
+        if (iplSimulatorCreate(context_, &simSettings, &simulator_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+
+        IPLSourceSettings srcSettings{};
+        srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
+        if (iplSourceCreate(simulator_, &srcSettings, &roomSourceL_) != IPL_STATUS_SUCCESS ||
+            iplSourceCreate(simulator_, &srcSettings, &roomSourceR_) != IPL_STATUS_SUCCESS) {
+            return false;
+        }
+        iplSourceAdd(roomSourceL_, simulator_);
+        iplSourceAdd(roomSourceR_, simulator_);
+        return true;
+    }
+
     bool createHrtf(const std::string& sofaPath, std::string& errorOut) {
         IPLHRTFSettings hrtfSettings{};
         hrtfSettings.volume = 1.0f;
-        hrtfSettings.normType = IPL_HRTFNORMTYPE_NONE;
+        hrtfSettings.normType = IPL_HRTFNORMTYPE_RMS;
         if (!sofaPath.empty()) {
             hrtfSettings.type = IPL_HRTFTYPE_SOFA;
             hrtfSettings.sofaFileName = sofaPath.c_str();
@@ -910,7 +913,7 @@ private:
         iplSimulatorSetSharedInputs(simulator_, IPL_SIMULATIONFLAGS_REFLECTIONS, &shared);
 
         const float widthNorm = clampFinite(p.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        const float halfAngleDeg = 35.0f * widthNorm;
+        const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
         const float clampedDist = std::min(p.distanceM, std::min(hfx, hz) * 0.85f);
         const float maxCeilY = std::min(frontCeilY, rearCeilY) - 0.2f;
 
@@ -920,7 +923,7 @@ private:
             srcInputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
             srcInputs.source.right = IPLVector3{1.0f, 0.0f, 0.0f};
             srcInputs.source.up = IPLVector3{0.0f, 1.0f, 0.0f};
-            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, 1.0f};
+            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, -1.0f};
             srcInputs.source.origin = IPLVector3{
                 dir.x * clampedDist,
                 std::max(floorY + 0.2f, std::min(maxCeilY, dir.y * clampedDist)),
@@ -964,8 +967,13 @@ private:
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
 
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        const float sideGain = widthNorm;
-        const float distAtten = 1.0f / (1.0f + 0.12f * std::max(0.0f, params_.distanceM - 1.2f));
+        const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.6f);
+        const float distM = clampFinite(params_.distanceM, 0.5f, 4.0f, 1.5f);
+        const float distExcess = std::max(0.0f, distM - 1.0f);
+        const float distAtten = 1.0f / (1.0f + 0.28f * distExcess);
+        // 1-pole high-frequency air-absorption low-pass: 18 kHz near -> ~4.5 kHz at 4.0 m.
+        const float airCutoffHz = std::max(4500.0f, 18000.0f - distExcess * 4500.0f);
+        const float airAlpha = 1.0f - std::exp(-2.0f * kPi * airCutoffHz / static_cast<float>(sampleRate_));
         const bool useBrir = brirConvolver_.isLoaded();
 
         // Smooth equal-power stereo balance for BRIR mode when user nudges Left/Right slider.
@@ -987,8 +995,12 @@ private:
                     bassL_[static_cast<size_t>(i)] = useBrir ? bassDelayL_.process(bL) : bL;
                     bassR_[static_cast<size_t>(i)] = useBrir ? bassDelayR_.process(bR) : bR;
                 }
-                const float mid = 0.5f * (procL + procR);
-                const float side = 0.5f * (procL - procR) * sideGain;
+                airStateL_ += airAlpha * (procL - airStateL_);
+                airStateR_ += airAlpha * (procR - airStateR_);
+                const float filtL = distExcess > 0.05f ? airStateL_ : procL;
+                const float filtR = distExcess > 0.05f ? airStateR_ : procR;
+                const float mid = 0.5f * (filtL + filtR);
+                const float side = 0.5f * (filtL - filtR) * sideGain;
                 leftMonoIn_.data[0][i] = (mid + side) * distAtten * brirGainL;
                 rightMonoIn_.data[0][i] = (mid - side) * distAtten * brirGainR;
             } else {
@@ -1027,7 +1039,7 @@ private:
             return;
         }
 
-        const float halfAngleDeg = 35.0f * widthNorm;
+        const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
         IPLBinauralEffectParams leftParams{};
         leftParams.direction = directionFromAngles(params_.azimuthDeg - halfAngleDeg, params_.elevationDeg);
         leftParams.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
@@ -1041,7 +1053,7 @@ private:
         iplBinauralEffectApply(leftBinaural_, &leftParams, &leftMonoIn_, &leftBinauralOut_);
         iplBinauralEffectApply(rightBinaural_, &rightParams, &rightMonoIn_, &rightBinauralOut_);
 
-        const bool applyRoom = params_.roomPreset > 0 && params_.roomWet > 0.001f && hasValidRoomIr_;
+        const bool applyRoom = roomSimAvailable_ && params_.roomPreset > 0 && params_.roomWet > 0.001f && hasValidRoomIr_;
         if (applyRoom) {
             iplReflectionEffectApply(reflectionEffectL_, &lastReflectionParamsL_, &leftMonoIn_, &hoaBufferL_, nullptr);
             iplReflectionEffectApply(reflectionEffectR_, &lastReflectionParamsR_, &rightMonoIn_, &hoaBufferR_, nullptr);
@@ -1051,7 +1063,7 @@ private:
                 const float* srcL = hoaBufferL_.data[c];
                 const float* srcR = hoaBufferR_.data[c];
                 for (int i = 0; i < frameSize_; ++i) {
-                    dst[i] = 0.5f * (srcL[i] + srcR[i]);
+                    dst[i] = 0.70710678f * (srcL[i] + srcR[i]);
                 }
             }
             IPLAmbisonicsBinauralEffectParams ambiParams{};
@@ -1060,8 +1072,11 @@ private:
             iplAmbisonicsBinauralEffectApply(ambiBinaural_, &ambiParams, &hoaSumBuffer_, &roomBinauralOut_);
         }
 
-        const float wetRoomGain = applyRoom ? clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f) * 0.85f : 0.0f;
-        const float directScale = 0.72f;
+        // Physical ray-traced 1/r^2 IRs sit ~18-24 dB below direct sound; apply makeup gain and
+        // inverse distance compensation so moving farther away lowers direct-to-reverberant ratio.
+        const float distWetBoost = (1.0f / std::max(0.35f, distAtten)) * (1.0f + 0.35f * distExcess);
+        const float wetRoomGain = applyRoom ? clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f) * 4.2f * distWetBoost : 0.0f;
+        const float directScale = 0.85f;
 
         for (int i = 0; i < count; ++i) {
             if (wetMixEnvelope_ < targetWet) {
@@ -1157,9 +1172,12 @@ private:
 
     bool initialized_ = false;
     bool buffersAllocated_ = false;
+    bool roomSimAvailable_ = false;
     bool hasValidRoomIr_ = false;
     int lastHoaOrder_ = 2;
     float wetMixEnvelope_ = 1.0f;
+    float airStateL_ = 0.0f;
+    float airStateR_ = 0.0f;
 
     SoundstageParams params_{};
     LR4Crossover crossoverL_{};

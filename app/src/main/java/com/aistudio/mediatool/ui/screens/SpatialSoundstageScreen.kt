@@ -102,7 +102,13 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val exporter = remember { SoundstageExporter(context, mediaEngine) }
 
     var config by remember { mutableStateOf(SoundstagePreferences.load(context)) }
-    val spatialProcessor = remember { SpatialAudioProcessor(context, config) }
+    val spatialProcessor = remember {
+        SpatialAudioProcessor(context, config) { errMsg ->
+            scope.launch(Dispatchers.Main) {
+                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     val multiPlayer = remember { MultiLayerAudioPlayer(context, config) }
 
     val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
@@ -152,7 +158,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(true)
+                .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(spatialProcessor))
                 .build()

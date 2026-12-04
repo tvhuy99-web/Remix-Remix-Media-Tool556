@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import java.nio.ByteBuffer
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicReference
@@ -20,6 +21,7 @@ import kotlin.math.roundToInt
 class SpatialAudioProcessor(
     context: Context,
     initialConfig: SoundstageConfig = SoundstageConfig(),
+    private val onInitError: ((String) -> Unit)? = null,
 ) : BaseAudioProcessor() {
 
     private val appContext = context.applicationContext
@@ -183,6 +185,10 @@ class SpatialAudioProcessor(
             activeBrirPath = resolvedBrir
             activeEqPreset = target.headphoneEqPreset
             activeEqPath = target.customEqPath
+        }.onFailure { err ->
+            val msg = err.message ?: "Lỗi khởi tạo Steam Audio 3D"
+            DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "ensure_session_failed", message = msg, fields = mapOf("sampleRate" to sampleRate), error = err)
+            onInitError?.invoke(msg)
         }
     }
 

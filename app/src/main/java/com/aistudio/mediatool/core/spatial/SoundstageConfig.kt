@@ -121,7 +121,7 @@ data class SoundstageConfig(
     fun withLayerPose(layer: SoundstageLayer, pose: LayerSpatialPose): SoundstageConfig =
         copy(layerPoses = layerPoses + (layer to pose.normalized())).normalized()
 
-    fun virtualSpeakerHalfAngleDeg(): Float = 35f * (normalized().widthPercent / 100f)
+    fun virtualSpeakerHalfAngleDeg(): Float = (48f * (normalized().widthPercent / 100f)).coerceAtMost(85f)
 
     fun diagnosticFields(): Map<String, Any?> = normalized().let { v ->
         mapOf(

@@ -140,4 +140,20 @@ class SoundstageConfigTest {
         assertEquals(-180f, clamped.azimuthDeg, 0f)
         assertTrue(clamped.loop)
     }
+
+    @Test
+    fun presetExportAndImportRoundTripPreservesAllSettings() {
+        val original = SavedSoundstagePreset(
+            id = "user_test",
+            name = "Phòng riêng của tôi",
+            config = SoundstageQuickPreset.SLOWED_REVERB.applyTo(SoundstageConfig()),
+        )
+        val json = SoundstagePresetStore.exportToJson(original)
+        val imported = SoundstagePresetStore.importFromJson(json)
+        assertEquals("Phòng riêng của tôi", imported.name)
+        assertEquals(0.85f, imported.config.playbackSpeed, 1e-4f)
+        assertEquals(-2.0f, imported.config.pitchSemitones, 1e-4f)
+        assertEquals(2.5f, imported.config.bassBoostDb, 1e-4f)
+        assertEquals(AcousticRoomPreset.CONCERT_HALL, imported.config.roomPreset)
+    }
 }

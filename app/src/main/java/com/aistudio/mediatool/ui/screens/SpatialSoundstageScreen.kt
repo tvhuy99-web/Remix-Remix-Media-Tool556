@@ -19,6 +19,16 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import com.aistudio.mediatool.core.spatial.SavedSoundstagePreset
+import com.aistudio.mediatool.core.spatial.SoundstagePresetStore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,7 +112,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(UnstableApi::class)
+@OptIn(UnstableApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val context = LocalContext.current
@@ -141,7 +151,15 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     var exoPosMs by remember { mutableLongStateOf(0L) }
     var exoDurMs by remember { mutableLongStateOf(0L) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var activeQuickPreset by rememberSaveable { mutableStateOf(SoundstageQuickPreset.CUSTOM) }
+    var presets by remember { mutableStateOf(SoundstagePresetStore.loadAll(context)) }
+    var selectedPresetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPresetPickerDialog by remember { mutableStateOf(false) }
+    var showAddPresetDialog by remember { mutableStateOf(false) }
+    var newPresetNameInput by remember { mutableStateOf("") }
+    var actionTargetPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
+    var renameTargetPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
+    var renamePresetInput by remember { mutableStateOf("") }
+    var pendingExportPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
 
     var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
     var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
@@ -481,6 +499,52 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             }
         }
     }
+    val exportPresetLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val preset = pendingExportPreset
+        pendingExportPreset = null
+        if (uri == null || preset == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val json = SoundstagePresetStore.exportToJson(preset)
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Không thể ghi tệp preset")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Đã xuất preset ${preset.name}", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Không thể xuất preset", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val importPresetLauncher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("Không thể đọc tệp preset")
+                SoundstagePresetStore.importPreset(context, raw)
+            }.onSuccess { (imported, updatedList) ->
+                withContext(Dispatchers.Main) {
+                    presets = updatedList
+                    selectedPresetId = imported.id
+                    updateConfig(imported.applyTo(config))
+                    Toast.makeText(context, "Đã nhập preset ${imported.name}", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Tệp preset không hợp lệ", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
 
     fun startExport() {
         if (isExporting) return
@@ -651,19 +715,13 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!isBrirActive) {
-                    CompactDropdown(
-                        label = "Cấu hình nhanh",
-                        values = SoundstageQuickPreset.entries.map { it.label },
-                        selectedIndex = activeQuickPreset.ordinal,
-                        onSelected = { idx ->
-                            val preset = SoundstageQuickPreset.entries[idx]
-                            activeQuickPreset = preset
-                            if (preset != SoundstageQuickPreset.CUSTOM) {
-                                updateConfig(preset.applyTo(config))
-                            }
-                        },
+                    val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
+                    OutlinedButton(
+                        onClick = { showPresetPickerDialog = true },
                         modifier = Modifier.fillMaxWidth(),
-                    )
+                    ) {
+                        Text("Cấu hình nhanh (Preset): $activePresetLabel")
+                    }
                 }
 
                 if (isSpeakerRoomMode) {
@@ -1119,7 +1177,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     }
                     OutlinedButton(
                         onClick = {
-                            activeQuickPreset = SoundstageQuickPreset.CUSTOM
+                            selectedPresetId = null
                             updateConfig(
                                 SoundstageConfig(
                                     mode = config.mode,
@@ -1142,6 +1200,204 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (showPresetPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showPresetPickerDialog = false },
+            title = { Text("Chọn Preset") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Chạm để áp dụng · Nhấn giữ vào tên để đổi tên, xóa, xuất hoặc nhập",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    presets.forEach { preset ->
+                        val isSelected = preset.id == selectedPresetId
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClickLabel = "Áp dụng preset ${preset.name}",
+                                    onLongClickLabel = "Tùy chọn đổi tên, xóa, xuất, nhập cho ${preset.name}",
+                                    onClick = {
+                                        selectedPresetId = preset.id
+                                        updateConfig(preset.applyTo(config))
+                                        showPresetPickerDialog = false
+                                    },
+                                    onLongClick = {
+                                        actionTargetPreset = preset
+                                    },
+                                ),
+                        ) {
+                            Text(
+                                text = preset.name,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            )
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            newPresetNameInput = ""
+                            showAddPresetDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("+ Thêm mới")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showPresetPickerDialog = false }) {
+                    Text("Đóng")
+                }
+            },
+        )
+    }
+
+    if (showAddPresetDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddPresetDialog = false },
+            title = { Text("Thêm Preset mới") },
+            text = {
+                OutlinedTextField(
+                    value = newPresetNameInput,
+                    onValueChange = { newPresetNameInput = it },
+                    label = { Text("Tên Preset") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        runCatching { SoundstagePresetStore.addPreset(context, newPresetNameInput, config) }
+                            .onSuccess { (created, updatedList) ->
+                                presets = updatedList
+                                selectedPresetId = created.id
+                                showAddPresetDialog = false
+                                showPresetPickerDialog = false
+                                Toast.makeText(context, "Đã lưu preset ${created.name}", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                            }
+                    },
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddPresetDialog = false }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    actionTargetPreset?.let { target ->
+        AlertDialog(
+            onDismissRequest = { actionTargetPreset = null },
+            title = { Text(target.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetPreset = null
+                            renameTargetPreset = target
+                            renamePresetInput = target.name
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Đổi tên")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetPreset = null
+                            presets = SoundstagePresetStore.deletePreset(context, target.id)
+                            if (selectedPresetId == target.id) selectedPresetId = null
+                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Xóa")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetPreset = null
+                            pendingExportPreset = target
+                            val safeName = target.name.replace(Regex("[^\p{L}\p{N}_-]+"), "_").trim('_').ifBlank { "preset_3d" }
+                            exportPresetLauncher.launch("$safeName.json")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Xuất")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetPreset = null
+                            showPresetPickerDialog = false
+                            importPresetLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Nhập")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { actionTargetPreset = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    renameTargetPreset?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTargetPreset = null },
+            title = { Text("Đổi tên Preset") },
+            text = {
+                OutlinedTextField(
+                    value = renamePresetInput,
+                    onValueChange = { renamePresetInput = it },
+                    label = { Text("Tên mới") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        runCatching { SoundstagePresetStore.renamePreset(context, target.id, renamePresetInput) }
+                            .onSuccess { updatedList ->
+                                presets = updatedList
+                                renameTargetPreset = null
+                                Toast.makeText(context, "Đã đổi tên preset", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                            }
+                    },
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTargetPreset = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
     }
 }
 

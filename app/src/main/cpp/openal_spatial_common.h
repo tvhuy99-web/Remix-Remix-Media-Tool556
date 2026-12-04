@@ -1,0 +1,273 @@
+#pragma once
+
+#include <AL/al.h>
+#include <AL/alc.h>
+#include <AL/alext.h>
+#include <AL/efx.h>
+#include <AL/efx-presets.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace mediatool_openal {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kBassCrossoverHz = 120.0f;
+constexpr float kSoftKneeThreshold = 0.92f;
+constexpr float kTargetPeak = 0.985f;
+constexpr int kCallbackLookaheadFrames = 64;
+
+inline float clampFinite(float v, float lo, float hi, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    return std::max(lo, std::min(hi, v));
+}
+
+inline float softLimitSample(float s) {
+    if (!std::isfinite(s)) return 0.0f;
+    const float absS = std::fabs(s);
+    if (absS <= kSoftKneeThreshold) return s;
+    const float headroom = kTargetPeak - kSoftKneeThreshold;
+    const float excess = (absS - kSoftKneeThreshold) / headroom;
+    const float limited = kSoftKneeThreshold + headroom * std::tanh(excess);
+    return std::copysign(limited, s);
+}
+
+struct Vec3 {
+    float x;
+    float y;
+    float z;
+};
+
+inline Vec3 directionFromAngles(float azimuthDeg, float elevationDeg) {
+    const float az = azimuthDeg * kPi / 180.0f;
+    const float el = elevationDeg * kPi / 180.0f;
+    const float h = std::cos(el);
+    const float x = h * std::sin(az);
+    const float y = std::sin(el);
+    const float z = -h * std::cos(az);
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (!std::isfinite(len) || len < 1e-6f) return Vec3{0.0f, 0.0f, -1.0f};
+    return Vec3{x / len, y / len, z / len};
+}
+
+struct BiquadFilter {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    float z1 = 0.0f, z2 = 0.0f;
+
+    void reset() {
+        z1 = 0.0f;
+        z2 = 0.0f;
+    }
+
+    void configureLowpass(float sr, float fc) {
+        const float w0 = 2.0f * kPi * fc / sr;
+        const float c = std::cos(w0);
+        const float a = std::sin(w0) / std::sqrt(2.0f);
+        const float a0 = 1.0f + a;
+        b0 = ((1.0f - c) * 0.5f) / a0;
+        b1 = (1.0f - c) / a0;
+        b2 = ((1.0f - c) * 0.5f) / a0;
+        a1 = (-2.0f * c) / a0;
+        a2 = (1.0f - a) / a0;
+    }
+
+    void configureHighpass(float sr, float fc) {
+        const float w0 = 2.0f * kPi * fc / sr;
+        const float c = std::cos(w0);
+        const float a = std::sin(w0) / std::sqrt(2.0f);
+        const float a0 = 1.0f + a;
+        b0 = ((1.0f + c) * 0.5f) / a0;
+        b1 = -(1.0f + c) / a0;
+        b2 = ((1.0f + c) * 0.5f) / a0;
+        a1 = (-2.0f * c) / a0;
+        a2 = (1.0f - a) / a0;
+    }
+
+    inline float process(float x) {
+        const float y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+struct LR4Crossover {
+    BiquadFilter lp1, lp2, hp1, hp2;
+
+    void configure(float sr, float fc) {
+        lp1.configureLowpass(sr, fc);
+        lp2.configureLowpass(sr, fc);
+        hp1.configureHighpass(sr, fc);
+        hp2.configureHighpass(sr, fc);
+        reset();
+    }
+
+    void reset() {
+        lp1.reset();
+        lp2.reset();
+        hp1.reset();
+        hp2.reset();
+    }
+
+    inline void split(float x, float& lo, float& hi) {
+        lo = lp2.process(lp1.process(x));
+        hi = hp2.process(hp1.process(x));
+    }
+};
+
+class FixedDelayLine {
+public:
+    void configure(int delaySamples) {
+        delay_ = std::max(0, std::min(8192, delaySamples));
+        buf_.assign(static_cast<size_t>(std::max(1, delay_ + 1)), 0.0f);
+        writePos_ = 0;
+    }
+
+    void reset() {
+        std::fill(buf_.begin(), buf_.end(), 0.0f);
+        writePos_ = 0;
+    }
+
+    inline float process(float x) {
+        if (delay_ <= 0 || buf_.empty()) return x;
+        const size_t cap = buf_.size();
+        const size_t readPos = (writePos_ + cap - static_cast<size_t>(delay_)) % cap;
+        const float out = buf_[readPos];
+        buf_[writePos_] = x;
+        writePos_ = (writePos_ + 1) % cap;
+        return out;
+    }
+
+private:
+    int delay_ = 0;
+    size_t writePos_ = 0;
+    std::vector<float> buf_{1, 0.0f};
+};
+
+class MonoRingBuffer {
+public:
+    static constexpr size_t kMask = 16383u; // 16384 frames (~340 ms at 48 kHz)
+    static constexpr size_t kCapacity = kMask + 1u;
+
+    MonoRingBuffer() : data_(kCapacity, 0.0f) {
+        resetWithLookahead();
+    }
+
+    void resetWithLookahead() {
+        std::fill(data_.begin(), data_.end(), 0.0f);
+        readPos_ = 0;
+        writePos_ = static_cast<size_t>(kCallbackLookaheadFrames);
+    }
+
+    inline void pushSample(float sample) {
+        const size_t next = (writePos_ + 1u) & kMask;
+        if (next == readPos_) {
+            readPos_ = (readPos_ + 1u) & kMask;
+        }
+        data_[writePos_] = sample;
+        writePos_ = next;
+    }
+
+    inline size_t available() const {
+        return (writePos_ - readPos_) & kMask;
+    }
+
+    ALsizei readCallbackBytes(void* dstBytes, ALsizei numBytes) {
+        const size_t wantFrames = static_cast<size_t>(std::max<ALsizei>(0, numBytes)) / sizeof(float);
+        auto* dst = static_cast<float*>(dstBytes);
+        const size_t avail = available();
+        const size_t giveFrames = std::min(wantFrames, avail);
+        for (size_t i = 0; i < giveFrames; ++i) {
+            dst[i] = data_[readPos_];
+            readPos_ = (readPos_ + 1u) & kMask;
+        }
+        // Never return less than requested bytes during active streaming so OpenAL
+        // never triggers VoiceFlag::CallbackStopped on resampler lookahead boundaries.
+        for (size_t i = giveFrames; i < wantFrames; ++i) {
+            dst[i] = 0.0f;
+        }
+        return static_cast<ALsizei>(wantFrames * sizeof(float));
+    }
+
+    static ALsizei AL_APIENTRY alCallback(ALvoid* userptr, ALvoid* sampledata, ALsizei numbytes) noexcept {
+        auto* self = static_cast<MonoRingBuffer*>(userptr);
+        if (!self || !sampledata || numbytes <= 0) return 0;
+        return self->readCallbackBytes(sampledata, numbytes);
+    }
+
+private:
+    std::vector<float> data_;
+    size_t readPos_ = 0;
+    size_t writePos_ = 0;
+};
+
+inline void applyEaxReverbPreset(ALuint effect, int roomPreset) {
+    EFXEAXREVERBPROPERTIES props = EFX_REVERB_PRESET_ROOM;
+    switch (roomPreset) {
+        case 1: // STUDIO
+            props = EFX_REVERB_PRESET_ROOM;
+            break;
+        case 2: // LIVING_ROOM
+            props = EFX_REVERB_PRESET_WOODEN_MEDIUMROOM;
+            break;
+        case 3: // CONCERT_HALL
+            props = EFX_REVERB_PRESET_CONCERTHALL;
+            break;
+        default:
+            props = EFX_REVERB_PRESET_ROOM;
+            break;
+    }
+
+    alEffecti(effect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+    alEffectf(effect, AL_EAXREVERB_DENSITY, props.flDensity);
+    alEffectf(effect, AL_EAXREVERB_DIFFUSION, props.flDiffusion);
+    alEffectf(effect, AL_EAXREVERB_GAIN, props.flGain);
+    alEffectf(effect, AL_EAXREVERB_GAINHF, props.flGainHF);
+    alEffectf(effect, AL_EAXREVERB_GAINLF, props.flGainLF);
+    alEffectf(effect, AL_EAXREVERB_DECAY_TIME, props.flDecayTime);
+    alEffectf(effect, AL_EAXREVERB_DECAY_HFRATIO, props.flDecayHFRatio);
+    alEffectf(effect, AL_EAXREVERB_DECAY_LFRATIO, props.flDecayLFRatio);
+    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_GAIN, props.flReflectionsGain);
+    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_DELAY, props.flReflectionsDelay);
+    alEffectfv(effect, AL_EAXREVERB_REFLECTIONS_PAN, props.flReflectionsPan);
+    alEffectf(effect, AL_EAXREVERB_LATE_REVERB_GAIN, props.flLateReverbGain);
+    alEffectf(effect, AL_EAXREVERB_LATE_REVERB_DELAY, props.flLateReverbDelay);
+    alEffectfv(effect, AL_EAXREVERB_LATE_REVERB_PAN, props.flLateReverbPan);
+    alEffectf(effect, AL_EAXREVERB_ECHO_TIME, props.flEchoTime);
+    alEffectf(effect, AL_EAXREVERB_ECHO_DEPTH, props.flEchoDepth);
+    alEffectf(effect, AL_EAXREVERB_MODULATION_TIME, props.flModulationTime);
+    alEffectf(effect, AL_EAXREVERB_MODULATION_DEPTH, props.flModulationDepth);
+    alEffectf(effect, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, props.flAirAbsorptionGainHF);
+    alEffectf(effect, AL_EAXREVERB_HFREFERENCE, props.flHFReference);
+    alEffectf(effect, AL_EAXREVERB_LFREFERENCE, props.flLFReference);
+    alEffectf(effect, AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, props.flRoomRolloffFactor);
+    alEffecti(effect, AL_EAXREVERB_DECAY_HFLIMIT, props.iDecayHFLimit);
+}
+
+class ScopedThreadContext {
+public:
+    explicit ScopedThreadContext(ALCcontext* target)
+        : prev_(alcGetThreadContext()) {
+        if (target && target != prev_) {
+            alcSetThreadContext(target);
+            changed_ = true;
+        }
+    }
+    ~ScopedThreadContext() {
+        if (changed_) {
+            alcSetThreadContext(prev_);
+        }
+    }
+    ScopedThreadContext(const ScopedThreadContext&) = delete;
+    ScopedThreadContext& operator=(const ScopedThreadContext&) = delete;
+
+private:
+    ALCcontext* prev_ = nullptr;
+    bool changed_ = false;
+};
+
+} // namespace mediatool_openal

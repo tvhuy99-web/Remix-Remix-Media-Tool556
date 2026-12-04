@@ -1,6 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
-#include <phonon.h>
+#include "openal_spatial_common.h"
 
 #include "headphone_eq.h"
 
@@ -18,109 +18,14 @@
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kTargetPeak = 0.89125094f; // -1.0 dBFS ceiling
-constexpr float kSoftKneeThreshold = 0.80f;
-constexpr float kBassCrossoverHz = 120.0f;
+using mediatool_openal::kPi;
+using mediatool_openal::kBassCrossoverHz;
+using mediatool_openal::clampFinite;
+using mediatool_openal::softLimitSample;
+using mediatool_openal::directionFromAngles;
+
 constexpr const char* kTag = "MediaToolRealtimeSpatial";
 
-// 2nd-order biquad filter (cascaded in pairs for 4th-order Linkwitz-Riley crossover at 120 Hz).
-struct Biquad {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
-    float a1 = 0.0f, a2 = 0.0f;
-    float z1 = 0.0f, z2 = 0.0f;
-
-    void reset() {
-        z1 = 0.0f;
-        z2 = 0.0f;
-    }
-
-    void configureButterworthLowPass(float sampleRate, float cutoffHz) {
-        const float w0 = 2.0f * kPi * cutoffHz / sampleRate;
-        const float cosW0 = std::cos(w0);
-        const float alpha = std::sin(w0) / std::sqrt(2.0f);
-        const float a0 = 1.0f + alpha;
-        b0 = ((1.0f - cosW0) * 0.5f) / a0;
-        b1 = (1.0f - cosW0) / a0;
-        b2 = ((1.0f - cosW0) * 0.5f) / a0;
-        a1 = (-2.0f * cosW0) / a0;
-        a2 = (1.0f - alpha) / a0;
-    }
-
-    void configureButterworthHighPass(float sampleRate, float cutoffHz) {
-        const float w0 = 2.0f * kPi * cutoffHz / sampleRate;
-        const float cosW0 = std::cos(w0);
-        const float alpha = std::sin(w0) / std::sqrt(2.0f);
-        const float a0 = 1.0f + alpha;
-        b0 = ((1.0f + cosW0) * 0.5f) / a0;
-        b1 = -(1.0f + cosW0) / a0;
-        b2 = ((1.0f + cosW0) * 0.5f) / a0;
-        a1 = (-2.0f * cosW0) / a0;
-        a2 = (1.0f - alpha) / a0;
-    }
-
-    inline float process(float x) {
-        const float y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        return y;
-    }
-};
-
-struct LR4Crossover {
-    Biquad lp1, lp2;
-    Biquad hp1, hp2;
-
-    void configure(float sampleRate, float cutoffHz) {
-        lp1.configureButterworthLowPass(sampleRate, cutoffHz);
-        lp2.configureButterworthLowPass(sampleRate, cutoffHz);
-        hp1.configureButterworthHighPass(sampleRate, cutoffHz);
-        hp2.configureButterworthHighPass(sampleRate, cutoffHz);
-    }
-
-    void reset() {
-        lp1.reset();
-        lp2.reset();
-        hp1.reset();
-        hp2.reset();
-    }
-
-    inline void split(float x, float& lowOut, float& highOut) {
-        lowOut = lp2.process(lp1.process(x));
-        highOut = hp2.process(hp1.process(x));
-    }
-};
-
-// Zero-allocation fixed ring-buffer delay line to phase-align preserved bass with BRIR direct peak.
-class FixedDelayLine {
-public:
-    void configure(int delaySamples) {
-        delay_ = std::max(0, std::min(4096, delaySamples));
-        buffer_.assign(static_cast<size_t>(delay_ + 1), 0.0f);
-        writePos_ = 0;
-    }
-
-    void reset() {
-        std::fill(buffer_.begin(), buffer_.end(), 0.0f);
-        writePos_ = 0;
-    }
-
-    inline float process(float x) {
-        if (delay_ <= 0) return x;
-        const size_t size = buffer_.size();
-        buffer_[writePos_] = x;
-        const size_t readPos = (writePos_ + size - static_cast<size_t>(delay_)) % size;
-        writePos_ = (writePos_ + 1u) % size;
-        return buffer_[readPos];
-    }
-
-private:
-    int delay_ = 0;
-    size_t writePos_ = 0;
-    std::vector<float> buffer_;
-};
-
-// Lightweight power-of-2 radix-2 FFT for real-time partitioned BRIR convolution.
 class Radix2Fft {
 public:
     void configure(int n) {
@@ -317,6 +222,21 @@ public:
         const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 5u / 2u;
         const size_t irFrames = std::min(ch[0].size(), maxFrames);
 
+        // Energy-normalize True-Stereo BRIR so any external WAV has consistent 0 dB loudness without clipping.
+        double energyL = 0.0;
+        double energyR = 0.0;
+        for (size_t i = 0; i < irFrames; ++i) {
+            energyL += static_cast<double>(ch[0][i]) * ch[0][i] + static_cast<double>(ch[2][i]) * ch[2][i];
+            energyR += static_cast<double>(ch[1][i]) * ch[1][i] + static_cast<double>(ch[3][i]) * ch[3][i];
+        }
+        const double avgEnergy = std::max(1e-8, 0.5 * (energyL + energyR));
+        const float irScale = static_cast<float>(1.0 / std::sqrt(avgEnergy));
+        for (int c = 0; c < 4; ++c) {
+            for (size_t i = 0; i < irFrames; ++i) {
+                ch[c][i] *= irScale;
+            }
+        }
+
         // Measure direct-sound impulse peak delay (average of LL and RR) to phase-align preserved bass.
         size_t peakIdxL = 0, peakIdxR = 0;
         float peakValL = -1.0f, peakValR = -1.0f;
@@ -483,78 +403,6 @@ private:
     std::vector<float> accumIm_[2];
 };
 
-struct RoomGeometrySpec {
-    float frontWidthM;
-    float rearWidthM;
-    float lengthM;
-    float frontHeightM;
-    float rearHeightM;
-    float irDurationSec;
-    IPLMaterial wallMaterial;
-    IPLMaterial floorMaterial;
-    IPLMaterial ceilingMaterial;
-};
-
-RoomGeometrySpec roomPresetSpec(int preset) {
-    switch (preset) {
-        case 1: // STUDIO
-            return RoomGeometrySpec{
-                4.6f, 5.8f, 4.8f, 2.7f, 3.2f, 0.9f,
-                IPLMaterial{{0.24f, 0.36f, 0.50f}, 0.55f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.20f, 0.45f, 0.65f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.32f, 0.52f, 0.68f}, 0.60f, {0.0f, 0.0f, 0.0f}},
-            };
-        case 2: // LIVING_ROOM
-            return RoomGeometrySpec{
-                6.8f, 7.6f, 5.8f, 3.0f, 3.25f, 1.3f,
-                IPLMaterial{{0.14f, 0.22f, 0.30f}, 0.45f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.18f, 0.38f, 0.55f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.12f, 0.18f, 0.24f}, 0.38f, {0.0f, 0.0f, 0.0f}},
-            };
-        case 3: // CONCERT_HALL
-            return RoomGeometrySpec{
-                14.5f, 18.0f, 15.0f, 7.2f, 8.8f, 2.0f,
-                IPLMaterial{{0.10f, 0.12f, 0.18f}, 0.60f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.14f, 0.20f, 0.26f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.08f, 0.10f, 0.16f}, 0.60f, {0.0f, 0.0f, 0.0f}},
-            };
-        default: // OFF
-            return RoomGeometrySpec{
-                4.6f, 5.8f, 4.8f, 2.7f, 3.2f, 0.8f,
-                IPLMaterial{{0.25f, 0.35f, 0.45f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.25f, 0.45f, 0.60f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-                IPLMaterial{{0.25f, 0.45f, 0.60f}, 0.50f, {0.0f, 0.0f, 0.0f}},
-            };
-    }
-}
-
-inline float clampFinite(float v, float lo, float hi, float fallback) {
-    if (!std::isfinite(v)) return fallback;
-    return std::max(lo, std::min(hi, v));
-}
-
-inline IPLVector3 directionFromAngles(float azimuthDeg, float elevationDeg) {
-    const float az = azimuthDeg * kPi / 180.0f;
-    const float el = elevationDeg * kPi / 180.0f;
-    const float h = std::cos(el);
-    const float x = h * std::sin(az);
-    const float y = std::sin(el);
-    const float z = -h * std::cos(az);
-    const float len = std::sqrt(x * x + y * y + z * z);
-    if (!std::isfinite(len) || len < 1e-6f) return IPLVector3{0.0f, 0.0f, -1.0f};
-    return IPLVector3{x / len, y / len, z / len};
-}
-
-inline float softLimitSample(float s) {
-    if (!std::isfinite(s)) return 0.0f;
-    const float absS = std::fabs(s);
-    if (absS <= kSoftKneeThreshold) return s;
-    const float headroom = kTargetPeak - kSoftKneeThreshold;
-    const float excess = (absS - kSoftKneeThreshold) / headroom;
-    const float limited = kSoftKneeThreshold + headroom * std::tanh(excess);
-    return std::copysign(limited, s);
-}
-
 std::string fromJString(JNIEnv* env, jstring value) {
     if (!value) return {};
     const char* raw = env->GetStringUTFChars(value, nullptr);
@@ -562,14 +410,6 @@ std::string fromJString(JNIEnv* env, jstring value) {
     std::string out(raw);
     env->ReleaseStringUTFChars(value, raw);
     return out;
-}
-
-void steamLogCallback(IPLLogLevel level, const char* msg) {
-    int prio = ANDROID_LOG_INFO;
-    if (level == IPL_LOGLEVEL_WARNING) prio = ANDROID_LOG_WARN;
-    if (level == IPL_LOGLEVEL_ERROR) prio = ANDROID_LOG_ERROR;
-    if (level == IPL_LOGLEVEL_DEBUG) prio = ANDROID_LOG_DEBUG;
-    __android_log_print(prio, kTag, "%s", msg ? msg : "");
 }
 
 struct SoundstageParams {
@@ -591,72 +431,83 @@ public:
         int frameSize,
         const std::string& sofaPath,
         const std::string& brirPath,
-        bool asyncSimulation
+        bool /*asyncSimulation*/
     )
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
           sofaPath_(sofaPath),
-          brirPath_(brirPath),
-          asyncSimulation_(asyncSimulation) {}
+          brirPath_(brirPath) {}
 
     ~RealtimeSpatialSession() { destroy(); }
 
     bool init(std::string& errorOut) {
-        IPLContextSettings ctxSettings{};
-        ctxSettings.version = STEAMAUDIO_VERSION;
-        ctxSettings.logCallback = steamLogCallback;
-        ctxSettings.simdLevel = IPL_SIMDLEVEL_NEON;
-        if (iplContextCreate(&ctxSettings, &context_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không khởi tạo được Steam Audio context";
+        device_ = alcLoopbackOpenDeviceSOFT(nullptr);
+        if (!device_) {
+            errorOut = "Không mở được OpenAL Soft loopback device";
             return false;
         }
 
-        audioSettings_.samplingRate = sampleRate_;
-        audioSettings_.frameSize = frameSize_;
-
-        if (!createHrtf(sofaPath_, errorOut)) {
+        const ALCint attrs[] = {
+            ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
+            ALC_FORMAT_TYPE_SOFT, ALC_FLOAT_SOFT,
+            ALC_FREQUENCY, sampleRate_,
+            ALC_HRTF_SOFT, ALC_TRUE,
+            0
+        };
+        context_ = alcCreateContext(device_, attrs);
+        if (!context_) {
+            errorOut = "Không tạo được OpenAL Soft HRTF context";
             destroy();
             return false;
         }
 
-        IPLBinauralEffectSettings binSettings{};
-        binSettings.hrtf = hrtf_;
-        if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &leftBinaural_) != IPL_STATUS_SUCCESS ||
-            iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &rightBinaural_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không tạo được IPLBinauralEffect";
+        mediatool_openal::ScopedThreadContext ctxGuard(context_);
+        alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
+
+        alGenBuffers(2, buffers_);
+        alGenSources(2, sources_);
+        if (alGetError() != AL_NO_ERROR) {
+            errorOut = "Không cấp phát được OpenAL sources/buffers";
             destroy();
             return false;
         }
 
-        const int maxOrder = 3;
-        const int maxHoaChannels = (maxOrder + 1) * (maxOrder + 1);
-        const int maxIrSize = static_cast<int>(std::ceil(2.0f * static_cast<float>(sampleRate_)));
+        ringL_.resetWithLookahead();
+        ringR_.resetWithLookahead();
+        alBufferCallbackSOFT(buffers_[0], AL_FORMAT_MONO_FLOAT32, sampleRate_, &mediatool_openal::MonoRingBuffer::alCallback, &ringL_);
+        alBufferCallbackSOFT(buffers_[1], AL_FORMAT_MONO_FLOAT32, sampleRate_, &mediatool_openal::MonoRingBuffer::alCallback, &ringR_);
 
-        if (iplAudioBufferAllocate(context_, 1, frameSize_, &leftMonoIn_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 1, frameSize_, &rightMonoIn_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 2, frameSize_, &leftBinauralOut_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 2, frameSize_, &rightBinauralOut_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaBufferL_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaBufferR_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, maxHoaChannels, frameSize_, &hoaSumBuffer_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 2, frameSize_, &roomBinauralOut_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không cấp phát được bộ đệm âm thanh Steam Audio";
-            destroy();
-            return false;
-        }
-        buffersAllocated_ = true;
-
-        // HOA room simulation is non-fatal so direct binaural + BRIR + AutoEQ never silently bypass.
-        roomSimAvailable_ = initRoomSimulation(maxOrder, maxHoaChannels, maxIrSize);
-        if (!roomSimAvailable_) {
-            __android_log_print(ANDROID_LOG_WARN, kTag, "HOA room simulation unavailable; continuing with direct binaural/BRIR");
+        for (int i = 0; i < 2; ++i) {
+            alSourcei(sources_[i], AL_BUFFER, static_cast<ALint>(buffers_[i]));
+            alSourcei(sources_[i], AL_SOURCE_RELATIVE, AL_TRUE);
+            alSourcei(sources_[i], AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
+            alSourcei(sources_[i], AL_SOURCE_SPATIALIZE_SOFT, AL_TRUE);
+            alSourcef(sources_[i], AL_GAIN, 0.78f);
+            alSourcef(sources_[i], AL_REFERENCE_DISTANCE, 1.0f);
+            alSourcef(sources_[i], AL_MAX_DISTANCE, 12.0f);
+            alSourcef(sources_[i], AL_ROLLOFF_FACTOR, 0.85f);
+            alSourcef(sources_[i], AL_AIR_ABSORPTION_FACTOR, 1.5f);
         }
 
-        // Pre-allocate all audio-thread scratch buffers (zero heap allocation in callback).
+        // EFX EAX Reverb slot for physically calibrated room acoustics.
+        if (alcIsExtensionPresent(device_, "ALC_EXT_EFX") == ALC_TRUE) {
+            alGenAuxiliaryEffectSlots(1, &effectSlot_);
+            alGenEffects(1, &reverbEffect_);
+            if (alGetError() == AL_NO_ERROR && effectSlot_ && reverbEffect_) {
+                alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
+                efxAvailable_ = true;
+            } else {
+                __android_log_print(ANDROID_LOG_WARN, kTag, "OpenAL EFX Reverb unavailable");
+            }
+        }
+
         crossoverL_.configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
         crossoverR_.configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
         bassL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         bassR_.assign(static_cast<size_t>(frameSize_), 0.0f);
+        renderOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
+        brirInL_.assign(static_cast<size_t>(frameSize_), 0.0f);
+        brirInR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         brirOutL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         brirOutR_.assign(static_cast<size_t>(frameSize_), 0.0f);
 
@@ -665,50 +516,34 @@ public:
                 bassDelayL_.configure(brirConvolver_.directDelaySamples());
                 bassDelayR_.configure(brirConvolver_.directDelaySamples());
             } else {
-                __android_log_print(ANDROID_LOG_WARN, kTag, "BRIR load failed, falling back to HOA room");
-                bassDelayL_.configure(0);
-                bassDelayR_.configure(0);
+                __android_log_print(ANDROID_LOG_WARN, kTag, "BRIR load failed, falling back to OpenAL Soft 3D");
+                bassDelayL_.configure(mediatool_openal::kCallbackLookaheadFrames);
+                bassDelayR_.configure(mediatool_openal::kCallbackLookaheadFrames);
             }
         } else {
-            bassDelayL_.configure(0);
-            bassDelayR_.configure(0);
+            bassDelayL_.configure(mediatool_openal::kCallbackLookaheadFrames);
+            bassDelayR_.configure(mediatool_openal::kCallbackLookaheadFrames);
         }
 
-        if (roomSimAvailable_) {
-            runRoomSimulationAndSwap(params_);
-            if (asyncSimulation_) {
-                simThread_ = std::thread(&RealtimeSpatialSession::simulationWorkerLoop, this);
-            }
-        }
+        applyOpenAlParamsLocked();
+        alSourcePlayv(2, sources_);
 
         initialized_ = true;
         return true;
     }
 
     void updateParams(const SoundstageParams& next) {
-        bool roomChanged = false;
-        {
-            std::lock_guard<std::mutex> lock(audioMutex_);
-            roomChanged =
-                next.roomPreset != params_.roomPreset ||
-                next.hoaOrder != params_.hoaOrder ||
-                std::fabs(next.widthPercent - params_.widthPercent) > 3.0f ||
-                std::fabs(next.distanceM - params_.distanceM) > 0.08f ||
-                std::fabs(next.azimuthDeg - params_.azimuthDeg) > 2.0f ||
-                std::fabs(next.elevationDeg - params_.elevationDeg) > 2.0f;
-            params_ = next;
-        }
-        if (initialized_ && roomSimAvailable_ && roomChanged && next.roomPreset > 0 && !brirConvolver_.isLoaded()) {
-            if (asyncSimulation_) {
-                {
-                    std::lock_guard<std::mutex> simLock(simMutex_);
-                    pendingSimParams_ = next;
-                    simDirty_ = true;
-                }
-                simCv_.notify_one();
-            } else {
-                runRoomSimulationAndSwap(next);
-            }
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        const bool roomChanged = next.roomPreset != params_.roomPreset || std::fabs(next.roomWet - params_.roomWet) > 0.005f;
+        const bool poseChanged =
+            std::fabs(next.widthPercent - params_.widthPercent) > 0.25f ||
+            std::fabs(next.elevationDeg - params_.elevationDeg) > 0.25f ||
+            std::fabs(next.azimuthDeg - params_.azimuthDeg) > 0.25f ||
+            std::fabs(next.distanceM - params_.distanceM) > 0.01f;
+        params_ = next;
+        if (initialized_ && (roomChanged || poseChanged)) {
+            mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            applyOpenAlParamsLocked();
         }
     }
 
@@ -724,14 +559,18 @@ public:
         crossoverR_.reset();
         bassDelayL_.reset();
         bassDelayR_.reset();
-        airStateL_ = 0.0f;
-        airStateR_ = 0.0f;
         brirConvolver_.reset();
-        if (leftBinaural_) iplBinauralEffectReset(leftBinaural_);
-        if (rightBinaural_) iplBinauralEffectReset(rightBinaural_);
-        if (reflectionEffectL_) iplReflectionEffectReset(reflectionEffectL_);
-        if (reflectionEffectR_) iplReflectionEffectReset(reflectionEffectR_);
-        if (ambiBinaural_) iplAmbisonicsBinauralEffectReset(ambiBinaural_);
+        if (initialized_) {
+            mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            alSourceStopv(2, sources_);
+            ringL_.resetWithLookahead();
+            ringR_.resetWithLookahead();
+            if (efxAvailable_ && effectSlot_) {
+                alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
+                applyOpenAlParamsLocked();
+            }
+            alSourcePlayv(2, sources_);
+        }
         wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
     }
 
@@ -744,6 +583,7 @@ public:
             return;
         }
 
+        mediatool_openal::ScopedThreadContext ctxGuard(context_);
         int offset = 0;
         while (offset < numFrames) {
             const int chunk = std::min(frameSize_, numFrames - offset);
@@ -758,270 +598,79 @@ public:
 
     int sampleRate() const { return sampleRate_; }
     int frameSize() const { return frameSize_; }
-    bool hasTail() const { return brirConvolver_.isLoaded() || params_.roomPreset > 0; }
+    bool hasTail() const { return brirConvolver_.isLoaded() || (efxAvailable_ && params_.roomPreset > 0 && params_.roomWet > 0.001f); }
 
 private:
-    void simulationWorkerLoop() {
-        while (true) {
-            SoundstageParams jobParams{};
-            {
-                std::unique_lock<std::mutex> lock(simMutex_);
-                simCv_.wait(lock, [this]() { return simStop_ || simDirty_; });
-                if (simStop_) return;
-                jobParams = pendingSimParams_;
-                simDirty_ = false;
-            }
-            // Run heavy ray-tracing completely off the audio thread without holding audioMutex_.
-            runRoomSimulationAndSwap(jobParams);
-        }
-    }
-
-    bool initRoomSimulation(int maxOrder, int maxHoaChannels, int maxIrSize) {
-        IPLReflectionEffectSettings reflSettings{};
-        reflSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        reflSettings.irSize = maxIrSize;
-        reflSettings.numChannels = maxHoaChannels;
-        if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectL_) != IPL_STATUS_SUCCESS ||
-            iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &reflectionEffectR_) != IPL_STATUS_SUCCESS) {
-            return false;
-        }
-
-        IPLAmbisonicsBinauralEffectSettings ambiSettings{};
-        ambiSettings.hrtf = hrtf_;
-        ambiSettings.maxOrder = maxOrder;
-        if (iplAmbisonicsBinauralEffectCreate(context_, &audioSettings_, &ambiSettings, &ambiBinaural_) != IPL_STATUS_SUCCESS) {
-            return false;
-        }
-
-        IPLSceneSettings sceneSettings{};
-        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
-        if (iplSceneCreate(context_, &sceneSettings, &scene_) != IPL_STATUS_SUCCESS) {
-            return false;
-        }
-
-        IPLSimulationSettings simSettings{};
-        simSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
-        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        simSettings.maxNumOcclusionSamples = 1;
-        simSettings.maxNumRays = 2048;
-        simSettings.numDiffuseSamples = 32;
-        simSettings.maxDuration = 2.0f;
-        simSettings.maxOrder = maxOrder;
-        simSettings.maxNumSources = 4;
-        simSettings.numThreads = 2;
-        simSettings.rayBatchSize = 1;
-        simSettings.samplingRate = sampleRate_;
-        simSettings.frameSize = frameSize_;
-        if (iplSimulatorCreate(context_, &simSettings, &simulator_) != IPL_STATUS_SUCCESS) {
-            return false;
-        }
-
-        IPLSourceSettings srcSettings{};
-        srcSettings.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-        if (iplSourceCreate(simulator_, &srcSettings, &roomSourceL_) != IPL_STATUS_SUCCESS ||
-            iplSourceCreate(simulator_, &srcSettings, &roomSourceR_) != IPL_STATUS_SUCCESS) {
-            return false;
-        }
-        iplSourceAdd(roomSourceL_, simulator_);
-        iplSourceAdd(roomSourceR_, simulator_);
-        return true;
-    }
-
-    bool createHrtf(const std::string& sofaPath, std::string& errorOut) {
-        IPLHRTFSettings hrtfSettings{};
-        hrtfSettings.volume = 1.0f;
-        hrtfSettings.normType = IPL_HRTFNORMTYPE_RMS;
-        if (!sofaPath.empty()) {
-            hrtfSettings.type = IPL_HRTFTYPE_SOFA;
-            hrtfSettings.sofaFileName = sofaPath.c_str();
-            if (iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &hrtf_) == IPL_STATUS_SUCCESS) {
-                return true;
-            }
-            __android_log_print(ANDROID_LOG_WARN, kTag, "SOFA load failed, falling back to built-in HRTF");
-        }
-        hrtfSettings.type = IPL_HRTFTYPE_DEFAULT;
-        hrtfSettings.sofaFileName = nullptr;
-        if (iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &hrtf_) != IPL_STATUS_SUCCESS) {
-            errorOut = "Không khởi tạo được HRTF";
-            return false;
-        }
-        return true;
-    }
-
-    void runRoomSimulationAndSwap(const SoundstageParams& p) {
-        if (!scene_ || !simulator_ || !roomSourceL_ || !roomSourceR_) return;
-        const RoomGeometrySpec spec = roomPresetSpec(p.roomPreset);
-
-        if (roomMesh_) {
-            iplStaticMeshRemove(roomMesh_, scene_);
-            iplStaticMeshRelease(&roomMesh_);
-            roomMesh_ = nullptr;
-        }
-
-        const float hfx = spec.frontWidthM * 0.5f;
-        const float hrx = spec.rearWidthM * 0.5f;
-        const float hz = spec.lengthM * 0.5f;
-        const float floorY = -1.35f;
-        const float frontCeilY = floorY + spec.frontHeightM;
-        const float rearCeilY = floorY + spec.rearHeightM;
-
-        IPLVector3 vertices[8] = {
-            {-hfx, floorY, -hz}, {hfx, floorY, -hz}, {hrx, floorY, hz}, {-hrx, floorY, hz},
-            {-hfx, frontCeilY, -hz}, {hfx, frontCeilY, -hz}, {hrx, rearCeilY, hz}, {-hrx, rearCeilY, hz},
-        };
-        IPLTriangle triangles[12] = {
-            {{0, 1, 2}}, {{0, 2, 3}},
-            {{4, 6, 5}}, {{4, 7, 6}},
-            {{0, 5, 1}}, {{0, 4, 5}},
-            {{2, 7, 3}}, {{2, 6, 7}},
-            {{3, 4, 0}}, {{3, 7, 4}},
-            {{1, 6, 2}}, {{1, 5, 6}},
-        };
-        IPLint32 materialIndices[12] = {1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0};
-        IPLMaterial materials[3] = {spec.wallMaterial, spec.floorMaterial, spec.ceilingMaterial};
-
-        IPLStaticMeshSettings meshSettings{};
-        meshSettings.numVertices = 8;
-        meshSettings.numTriangles = 12;
-        meshSettings.numMaterials = 3;
-        meshSettings.vertices = vertices;
-        meshSettings.triangles = triangles;
-        meshSettings.materialIndices = materialIndices;
-        meshSettings.materials = materials;
-
-        if (iplStaticMeshCreate(scene_, &meshSettings, &roomMesh_) != IPL_STATUS_SUCCESS) {
-            std::lock_guard<std::mutex> lock(audioMutex_);
-            hasValidRoomIr_ = false;
-            return;
-        }
-        iplStaticMeshAdd(roomMesh_, scene_);
-        iplSceneCommit(scene_);
-        iplSimulatorSetScene(simulator_, scene_);
-
-        const int clampedOrder = std::max(1, std::min(3, p.hoaOrder));
-        IPLSimulationSharedInputs shared{};
-        shared.listener.right = IPLVector3{1.0f, 0.0f, 0.0f};
-        shared.listener.up = IPLVector3{0.0f, 1.0f, 0.0f};
-        shared.listener.ahead = IPLVector3{0.0f, 0.0f, -1.0f};
-        shared.listener.origin = IPLVector3{0.0f, 0.0f, 0.0f};
-        shared.numRays = clampedOrder >= 3 ? 2048 : 1024;
-        shared.numBounces = 8;
-        shared.duration = spec.irDurationSec;
-        shared.order = clampedOrder;
-        shared.irradianceMinDistance = 1.0f;
-        iplSimulatorSetSharedInputs(simulator_, IPL_SIMULATIONFLAGS_REFLECTIONS, &shared);
-
-        const float widthNorm = clampFinite(p.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
+    void applyOpenAlParamsLocked() {
+        if (!context_) return;
+        const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
-        const float clampedDist = std::min(p.distanceM, std::min(hfx, hz) * 0.85f);
-        const float maxCeilY = std::min(frontCeilY, rearCeilY) - 0.2f;
+        const float distM = clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f);
 
-        auto configureSpeakerSource = [&](IPLSource src, float azDeg) {
-            const IPLVector3 dir = directionFromAngles(azDeg, p.elevationDeg);
-            IPLSimulationInputs srcInputs{};
-            srcInputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-            srcInputs.source.right = IPLVector3{1.0f, 0.0f, 0.0f};
-            srcInputs.source.up = IPLVector3{0.0f, 1.0f, 0.0f};
-            srcInputs.source.ahead = IPLVector3{0.0f, 0.0f, -1.0f};
-            srcInputs.source.origin = IPLVector3{
-                dir.x * clampedDist,
-                std::max(floorY + 0.2f, std::min(maxCeilY, dir.y * clampedDist)),
-                dir.z * clampedDist,
-            };
-            srcInputs.reverbScale[0] = 1.0f;
-            srcInputs.reverbScale[1] = 1.0f;
-            srcInputs.reverbScale[2] = 0.88f;
-            srcInputs.hybridReverbTransitionTime = 0.5f;
-            srcInputs.hybridReverbOverlapPercent = 0.25f;
-            srcInputs.baked = IPL_FALSE;
-            iplSourceSetInputs(src, IPL_SIMULATIONFLAGS_REFLECTIONS, &srcInputs);
-        };
+        const auto posL = directionFromAngles(params_.azimuthDeg - halfAngleDeg, params_.elevationDeg);
+        const auto posR = directionFromAngles(params_.azimuthDeg + halfAngleDeg, params_.elevationDeg);
+        alSource3f(sources_[0], AL_POSITION, posL.x * distM, posL.y * distM, posL.z * distM);
+        alSource3f(sources_[1], AL_POSITION, posR.x * distM, posR.y * distM, posR.z * distM);
 
-        configureSpeakerSource(roomSourceL_, p.azimuthDeg - halfAngleDeg);
-        configureSpeakerSource(roomSourceR_, p.azimuthDeg + halfAngleDeg);
-        iplSimulatorCommit(simulator_);
-        iplSimulatorRunReflections(simulator_);
-
-        const int hoaChannels = (clampedOrder + 1) * (clampedOrder + 1);
-        IPLSimulationOutputs outL{};
-        IPLSimulationOutputs outR{};
-        iplSourceGetOutputs(roomSourceL_, IPL_SIMULATIONFLAGS_REFLECTIONS, &outL);
-        iplSourceGetOutputs(roomSourceR_, IPL_SIMULATIONFLAGS_REFLECTIONS, &outR);
-
-        outL.reflections.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        outL.reflections.numChannels = hoaChannels;
-        outR.reflections.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        outR.reflections.numChannels = hoaChannels;
-
-        // Brief microsecond swap into audio thread.
-        std::lock_guard<std::mutex> lock(audioMutex_);
-        lastReflectionParamsL_ = outL.reflections;
-        lastReflectionParamsR_ = outR.reflections;
-        lastHoaOrder_ = clampedOrder;
-        hasValidRoomIr_ = true;
+        if (efxAvailable_ && effectSlot_ && reverbEffect_) {
+            const bool wantRoom = params_.roomPreset > 0 && params_.roomWet > 0.001f;
+            if (wantRoom) {
+                if (lastAppliedRoomPreset_ != params_.roomPreset) {
+                    mediatool_openal::applyEaxReverbPreset(reverbEffect_, params_.roomPreset);
+                    alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(reverbEffect_));
+                    lastAppliedRoomPreset_ = params_.roomPreset;
+                }
+                const float wetGain = clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f);
+                alAuxiliaryEffectSlotf(effectSlot_, AL_EFFECTSLOT_GAIN, wetGain);
+                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
+                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
+            } else {
+                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+            }
+        }
     }
 
     void processBlockLocked(const float* inInterleaved, float* outInterleaved, int count) {
         const float targetWet = params_.enabled ? 1.0f : 0.0f;
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
-
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.6f);
-        const float distM = clampFinite(params_.distanceM, 0.5f, 4.0f, 1.5f);
-        const float distExcess = std::max(0.0f, distM - 1.0f);
-        const float distAtten = 1.0f / (1.0f + 0.28f * distExcess);
-        // 1-pole high-frequency air-absorption low-pass: 18 kHz near -> ~4.5 kHz at 4.0 m.
-        const float airCutoffHz = std::max(4500.0f, 18000.0f - distExcess * 4500.0f);
-        const float airAlpha = 1.0f - std::exp(-2.0f * kPi * airCutoffHz / static_cast<float>(sampleRate_));
+        const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
         const bool useBrir = brirConvolver_.isLoaded();
 
-        // Smooth equal-power stereo balance for BRIR mode when user nudges Left/Right slider.
-        const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
-        const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f); // 0..pi/2
-        const float brirGainL = useBrir ? std::cos(panAngle) * 1.41421356f : 1.0f;
-        const float brirGainR = useBrir ? std::sin(panAngle) * 1.41421356f : 1.0f;
-
-        for (int i = 0; i < frameSize_; ++i) {
-            if (i < count) {
-                const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
-                const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-                float procL = rawL;
-                float procR = rawR;
-                if (params_.preserveBass) {
-                    float bL = 0.0f, bR = 0.0f;
-                    crossoverL_.split(rawL, bL, procL);
-                    crossoverR_.split(rawR, bR, procR);
-                    bassL_[static_cast<size_t>(i)] = useBrir ? bassDelayL_.process(bL) : bL;
-                    bassR_[static_cast<size_t>(i)] = useBrir ? bassDelayR_.process(bR) : bR;
-                }
-                airStateL_ += airAlpha * (procL - airStateL_);
-                airStateR_ += airAlpha * (procR - airStateR_);
-                const float filtL = distExcess > 0.05f ? airStateL_ : procL;
-                const float filtR = distExcess > 0.05f ? airStateR_ : procR;
-                const float mid = 0.5f * (filtL + filtR);
-                const float side = 0.5f * (filtL - filtR) * sideGain;
-                leftMonoIn_.data[0][i] = (mid + side) * distAtten * brirGainL;
-                rightMonoIn_.data[0][i] = (mid - side) * distAtten * brirGainR;
-            } else {
-                leftMonoIn_.data[0][i] = 0.0f;
-                rightMonoIn_.data[0][i] = 0.0f;
-            }
-        }
-
         if (useBrir) {
-            brirConvolver_.processBlock(
-                leftMonoIn_.data[0],
-                rightMonoIn_.data[0],
-                brirOutL_.data(),
-                brirOutR_.data()
-            );
-            for (int i = 0; i < count; ++i) {
-                if (wetMixEnvelope_ < targetWet) {
-                    wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
-                } else if (wetMixEnvelope_ > targetWet) {
-                    wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
+            const float distExcess = std::max(0.0f, clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f) - 1.0f);
+            const float distAtten = 1.0f / (1.0f + 0.20f * distExcess);
+            const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
+            const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f);
+            const float brirGainL = std::cos(panAngle) * 1.41421356f;
+            const float brirGainR = std::sin(panAngle) * 1.41421356f;
+
+            for (int i = 0; i < frameSize_; ++i) {
+                if (i < count) {
+                    const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
+                    const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+                    float procL = rawL, procR = rawR;
+                    if (params_.preserveBass) {
+                        float bL = 0.0f, bR = 0.0f;
+                        crossoverL_.split(rawL, bL, procL);
+                        crossoverR_.split(rawR, bR, procR);
+                        bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL);
+                        bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR);
+                    }
+                    const float mid = 0.5f * (procL + procR);
+                    const float side = 0.5f * (procL - procR) * sideGain;
+                    brirInL_[static_cast<size_t>(i)] = (mid + side) * distAtten * brirGainL;
+                    brirInR_[static_cast<size_t>(i)] = (mid - side) * distAtten * brirGainR;
+                } else {
+                    brirInL_[static_cast<size_t>(i)] = 0.0f;
+                    brirInR_[static_cast<size_t>(i)] = 0.0f;
                 }
+            }
+            brirConvolver_.processBlock(brirInL_.data(), brirInR_.data(), brirOutL_.data(), brirOutR_.data());
+            for (int i = 0; i < count; ++i) {
+                if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
+                else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
                 const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
                 const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
                 float spL = brirOutL_[static_cast<size_t>(i)];
@@ -1039,66 +688,46 @@ private:
             return;
         }
 
-        const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
-        IPLBinauralEffectParams leftParams{};
-        leftParams.direction = directionFromAngles(params_.azimuthDeg - halfAngleDeg, params_.elevationDeg);
-        leftParams.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
-        leftParams.spatialBlend = 1.0f;
-        leftParams.hrtf = hrtf_;
-        leftParams.peakDelays = nullptr;
-
-        IPLBinauralEffectParams rightParams = leftParams;
-        rightParams.direction = directionFromAngles(params_.azimuthDeg + halfAngleDeg, params_.elevationDeg);
-
-        iplBinauralEffectApply(leftBinaural_, &leftParams, &leftMonoIn_, &leftBinauralOut_);
-        iplBinauralEffectApply(rightBinaural_, &rightParams, &rightMonoIn_, &rightBinauralOut_);
-
-        const bool applyRoom = roomSimAvailable_ && params_.roomPreset > 0 && params_.roomWet > 0.001f && hasValidRoomIr_;
-        if (applyRoom) {
-            iplReflectionEffectApply(reflectionEffectL_, &lastReflectionParamsL_, &leftMonoIn_, &hoaBufferL_, nullptr);
-            iplReflectionEffectApply(reflectionEffectR_, &lastReflectionParamsR_, &rightMonoIn_, &hoaBufferR_, nullptr);
-            const int hoaCh = (lastHoaOrder_ + 1) * (lastHoaOrder_ + 1);
-            for (int c = 0; c < hoaCh; ++c) {
-                float* dst = hoaSumBuffer_.data[c];
-                const float* srcL = hoaBufferL_.data[c];
-                const float* srcR = hoaBufferR_.data[c];
-                for (int i = 0; i < frameSize_; ++i) {
-                    dst[i] = 0.70710678f * (srcL[i] + srcR[i]);
-                }
+        // OpenAL Soft 3D Binaural + EFX EAX Reverb path
+        for (int i = 0; i < count; ++i) {
+            const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
+            const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+            float procL = rawL, procR = rawR;
+            if (params_.preserveBass) {
+                float bL = 0.0f, bR = 0.0f;
+                crossoverL_.split(rawL, bL, procL);
+                crossoverR_.split(rawR, bR, procR);
+                bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL);
+                bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR);
             }
-            IPLAmbisonicsBinauralEffectParams ambiParams{};
-            ambiParams.hrtf = hrtf_;
-            ambiParams.order = lastHoaOrder_;
-            iplAmbisonicsBinauralEffectApply(ambiBinaural_, &ambiParams, &hoaSumBuffer_, &roomBinauralOut_);
+            const float mid = 0.5f * (procL + procR);
+            const float side = 0.5f * (procL - procR) * sideGain;
+            ringL_.pushSample(mid + side);
+            ringR_.pushSample(mid - side);
         }
 
-        // Physical ray-traced 1/r^2 IRs sit ~18-24 dB below direct sound; apply makeup gain and
-        // inverse distance compensation so moving farther away lowers direct-to-reverberant ratio.
-        const float distWetBoost = (1.0f / std::max(0.35f, distAtten)) * (1.0f + 0.35f * distExcess);
-        const float wetRoomGain = applyRoom ? clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f) * 4.2f * distWetBoost : 0.0f;
-        const float directScale = 0.85f;
+        for (int s = 0; s < 2; ++s) {
+            ALint state = AL_INITIAL;
+            alGetSourcei(sources_[s], AL_SOURCE_STATE, &state);
+            if (state != AL_PLAYING) {
+                alSourcePlay(sources_[s]);
+            }
+        }
+
+        alcRenderSamplesSOFT(device_, renderOut_.data(), count);
 
         for (int i = 0; i < count; ++i) {
-            if (wetMixEnvelope_ < targetWet) {
-                wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
-            } else if (wetMixEnvelope_ > targetWet) {
-                wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
-            }
+            if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
+            else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
 
             const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
             const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-
-            float spL = directScale * (leftBinauralOut_.data[0][i] + rightBinauralOut_.data[0][i]);
-            float spR = directScale * (leftBinauralOut_.data[1][i] + rightBinauralOut_.data[1][i]);
-            if (applyRoom) {
-                spL += wetRoomGain * roomBinauralOut_.data[0][i];
-                spR += wetRoomGain * roomBinauralOut_.data[1][i];
-            }
+            float spL = renderOut_[static_cast<size_t>(i * 2)];
+            float spR = renderOut_[static_cast<size_t>(i * 2 + 1)];
             if (params_.preserveBass) {
                 spL += bassL_[static_cast<size_t>(i)];
                 spR += bassR_[static_cast<size_t>(i)];
             }
-
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
             float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
             headphoneEq_.processStereo(outL, outR);
@@ -1108,113 +737,82 @@ private:
     }
 
     void destroy() {
-        // Stop background simulation worker BEFORE releasing Steam Audio objects.
-        if (simThread_.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(simMutex_);
-                simStop_ = true;
-            }
-            simCv_.notify_one();
-            simThread_.join();
-        }
-
         std::lock_guard<std::mutex> lock(audioMutex_);
         initialized_ = false;
-        hasValidRoomIr_ = false;
         brirConvolver_.clear();
-        if (buffersAllocated_ && context_) {
-            iplAudioBufferFree(context_, &leftMonoIn_);
-            iplAudioBufferFree(context_, &rightMonoIn_);
-            iplAudioBufferFree(context_, &leftBinauralOut_);
-            iplAudioBufferFree(context_, &rightBinauralOut_);
-            iplAudioBufferFree(context_, &hoaBufferL_);
-            iplAudioBufferFree(context_, &hoaBufferR_);
-            iplAudioBufferFree(context_, &hoaSumBuffer_);
-            iplAudioBufferFree(context_, &roomBinauralOut_);
-            buffersAllocated_ = false;
+        if (context_) {
+            mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            if (sources_[0] || sources_[1]) {
+                alSourceStopv(2, sources_);
+                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+                alDeleteSources(2, sources_);
+                sources_[0] = 0;
+                sources_[1] = 0;
+            }
+            if (buffers_[0] || buffers_[1]) {
+                alDeleteBuffers(2, buffers_);
+                buffers_[0] = 0;
+                buffers_[1] = 0;
+            }
+            if (effectSlot_) {
+                alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
+                alDeleteAuxiliaryEffectSlots(1, &effectSlot_);
+                effectSlot_ = 0;
+            }
+            if (reverbEffect_) {
+                alDeleteEffects(1, &reverbEffect_);
+                reverbEffect_ = 0;
+            }
         }
-        if (roomSourceL_) {
-            if (simulator_) iplSourceRemove(roomSourceL_, simulator_);
-            iplSourceRelease(&roomSourceL_);
+        if (alcGetCurrentContext() == context_) {
+            alcMakeContextCurrent(nullptr);
         }
-        if (roomSourceR_) {
-            if (simulator_) iplSourceRemove(roomSourceR_, simulator_);
-            iplSourceRelease(&roomSourceR_);
+        if (context_) {
+            alcDestroyContext(context_);
+            context_ = nullptr;
         }
-        if (simulator_) iplSimulatorRelease(&simulator_);
-        if (roomMesh_) {
-            if (scene_) iplStaticMeshRemove(roomMesh_, scene_);
-            iplStaticMeshRelease(&roomMesh_);
+        if (device_) {
+            alcCloseDevice(device_);
+            device_ = nullptr;
         }
-        if (scene_) iplSceneRelease(&scene_);
-        if (ambiBinaural_) iplAmbisonicsBinauralEffectRelease(&ambiBinaural_);
-        if (reflectionEffectL_) iplReflectionEffectRelease(&reflectionEffectL_);
-        if (reflectionEffectR_) iplReflectionEffectRelease(&reflectionEffectR_);
-        if (rightBinaural_) iplBinauralEffectRelease(&rightBinaural_);
-        if (leftBinaural_) iplBinauralEffectRelease(&leftBinaural_);
-        if (hrtf_) iplHRTFRelease(&hrtf_);
-        if (context_) iplContextRelease(&context_);
     }
 
     int sampleRate_;
     int frameSize_;
     std::string sofaPath_;
     std::string brirPath_;
-    bool asyncSimulation_;
 
     std::mutex audioMutex_;
-    std::mutex simMutex_;
-    std::condition_variable simCv_;
-    std::thread simThread_;
-    bool simDirty_ = false;
-    bool simStop_ = false;
-    SoundstageParams pendingSimParams_{};
-
     bool initialized_ = false;
-    bool buffersAllocated_ = false;
-    bool roomSimAvailable_ = false;
-    bool hasValidRoomIr_ = false;
-    int lastHoaOrder_ = 2;
+    bool efxAvailable_ = false;
+    int lastAppliedRoomPreset_ = -1;
     float wetMixEnvelope_ = 1.0f;
-    float airStateL_ = 0.0f;
-    float airStateR_ = 0.0f;
 
     SoundstageParams params_{};
-    LR4Crossover crossoverL_{};
-    LR4Crossover crossoverR_{};
+    mediatool_openal::LR4Crossover crossoverL_{};
+    mediatool_openal::LR4Crossover crossoverR_{};
     mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
-    FixedDelayLine bassDelayL_{};
-    FixedDelayLine bassDelayR_{};
+    mediatool_openal::FixedDelayLine bassDelayL_{};
+    mediatool_openal::FixedDelayLine bassDelayR_{};
     std::vector<float> bassL_;
     std::vector<float> bassR_;
+    std::vector<float> renderOut_;
+
     TrueStereoBrirConvolver brirConvolver_{};
+    std::vector<float> brirInL_;
+    std::vector<float> brirInR_;
     std::vector<float> brirOutL_;
     std::vector<float> brirOutR_;
 
-    IPLContext context_ = nullptr;
-    IPLAudioSettings audioSettings_{};
-    IPLHRTF hrtf_ = nullptr;
-    IPLBinauralEffect leftBinaural_ = nullptr;
-    IPLBinauralEffect rightBinaural_ = nullptr;
-    IPLReflectionEffect reflectionEffectL_ = nullptr;
-    IPLReflectionEffect reflectionEffectR_ = nullptr;
-    IPLAmbisonicsBinauralEffect ambiBinaural_ = nullptr;
-    IPLScene scene_ = nullptr;
-    IPLStaticMesh roomMesh_ = nullptr;
-    IPLSimulator simulator_ = nullptr;
-    IPLSource roomSourceL_ = nullptr;
-    IPLSource roomSourceR_ = nullptr;
-    IPLReflectionEffectParams lastReflectionParamsL_{};
-    IPLReflectionEffectParams lastReflectionParamsR_{};
-
-    IPLAudioBuffer leftMonoIn_{};
-    IPLAudioBuffer rightMonoIn_{};
-    IPLAudioBuffer leftBinauralOut_{};
-    IPLAudioBuffer rightBinauralOut_{};
-    IPLAudioBuffer hoaBufferL_{};
-    IPLAudioBuffer hoaBufferR_{};
-    IPLAudioBuffer hoaSumBuffer_{};
-    IPLAudioBuffer roomBinauralOut_{};
+    ALCdevice* device_ = nullptr;
+    ALCcontext* context_ = nullptr;
+    ALuint buffers_[2]{0, 0};
+    ALuint sources_[2]{0, 0};
+    ALuint effectSlot_ = 0;
+    ALuint reverbEffect_ = 0;
+    mediatool_openal::MonoRingBuffer ringL_{};
+    mediatool_openal::MonoRingBuffer ringR_{};
 };
 
 } // namespace

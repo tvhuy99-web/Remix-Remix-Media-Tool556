@@ -168,28 +168,70 @@ class SpectrogramOnnxSeparator(
 
             val env = OrtEnvironment.getEnvironment()
             val requestedThreads = SettingsManager.getNumThreads(context)
-            val threading = OnnxThreadingPolicy.resolve(
-                hardwareAccelerationIndex = 0,
-                requestedThreads = requestedThreads,
-            )
-            val sessionOptions = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threading.ortIntraOpThreads)
-                setInterOpNumThreads(1)
-                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setMemoryPatternOptimization(false)
-                setCPUArenaAllocator(false)
-                addConfigEntry("session.intra_op.allow_spinning", "0")
+            val accelIndex = SettingsManager.getHardwareAccelerationIndex(context)
+            val useXnnpack = accelIndex == 2
+
+            fun buildOptions(enableXnnpack: Boolean): Pair<OrtSession.SessionOptions, OnnxThreadingConfig> {
+                val cfg = OnnxThreadingPolicy.resolve(
+                    hardwareAccelerationIndex = if (enableXnnpack) 2 else 0,
+                    requestedThreads = requestedThreads,
+                )
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(cfg.ortIntraOpThreads)
+                    setInterOpNumThreads(1)
+                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setMemoryPatternOptimization(false)
+                    setCPUArenaAllocator(false)
+                    addConfigEntry("session.intra_op.allow_spinning", "0")
+                    if (enableXnnpack && cfg.xnnpackThreads != null) {
+                        addXnnpack(hashMapOf("intra_op_num_threads" to cfg.xnnpackThreads.toString()))
+                    }
+                }
+                return opts to cfg
             }
 
             val sessionOpenStart = SystemClock.elapsedRealtime()
-            sessionOptions.use { opts ->
-                env.createSession(modelFile.absolutePath, opts).use { session ->
+            val (sessionOptions, threading, activeBackend) = if (useXnnpack) {
+                try {
+                    val (xOpts, xCfg) = buildOptions(true)
+                    Triple(xOpts, xCfg, "XNNPACK")
+                } catch (_: Throwable) {
+                    val (cOpts, cCfg) = buildOptions(false)
+                    Triple(cOpts, cCfg, "CPU")
+                }
+            } else {
+                val (cOpts, cCfg) = buildOptions(false)
+                Triple(cOpts, cCfg, "CPU")
+            }
+
+            fun openSessionSafe(): Pair<OrtSession, String> {
+                return try {
+                    env.createSession(modelFile.absolutePath, sessionOptions) to activeBackend
+                } catch (err: Throwable) {
+                    if (activeBackend == "XNNPACK") {
+                        sessionOptions.close()
+                        val (cOpts, _) = buildOptions(false)
+                        try {
+                            env.createSession(modelFile.absolutePath, cOpts) to "CPU"
+                        } finally {
+                            cOpts.close()
+                        }
+                    } else {
+                        throw err
+                    }
+                }
+            }
+
+            sessionOptions.use {
+                val (openedSession, resolvedEp) = openSessionSafe()
+                openedSession.use { session ->
                     logInfo(
                         event = "spec_onnx_session_opened",
                         fields = mapOf(
                             "model_id" to model.id,
-                            "threads" to threading.ortIntraOpThreads,
+                            "ep" to resolvedEp,
+                            "threads" to (threading.xnnpackThreads ?: threading.ortIntraOpThreads),
                             "elapsed_ms" to SystemClock.elapsedRealtime() - sessionOpenStart,
                             "chunk_count" to chunkCount,
                         ) + memoryFields(),
@@ -302,6 +344,7 @@ class SpectrogramOnnxSeparator(
                     } finally {
                         streams.forEach { runCatching { it.close() } }
                     }
+                }
                 }
             }
 

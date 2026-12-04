@@ -367,6 +367,8 @@ private fun StemDownloadSection(
 
 private fun shortModelName(model: StemModelDescriptor): String = when (model.id) {
     StemModelRegistry.UVR_MDX_VOC_FT_LITERT_ID -> "UVR MDX-Net"
+    StemModelRegistry.MEL_BAND_ROFORMER_INT8_ID -> "Mel-Band RoFormer"
+    StemModelRegistry.SCNET_SMALL_4_STEM_ID -> "SCNet Small"
     else -> "Demucs"
 }
 

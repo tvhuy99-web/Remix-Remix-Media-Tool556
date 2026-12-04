@@ -14,17 +14,26 @@ class StemEngineRouter(
 ) {
     private val onnxDelegate: AudioSeparator?
     private val mdxDelegate: MdxAudioSeparator?
+    private val spectrogramOnnxDelegate: SpectrogramOnnxSeparator?
 
     init {
         when (model.backend) {
             StemInferenceBackend.WAVEFORM_ONNX -> {
                 onnxDelegate = AudioSeparator(context, modelFile, model, taskId)
                 mdxDelegate = null
+                spectrogramOnnxDelegate = null
             }
 
             StemInferenceBackend.MDX_LITERT -> {
                 onnxDelegate = null
                 mdxDelegate = MdxAudioSeparator(context, modelFile, model, taskId)
+                spectrogramOnnxDelegate = null
+            }
+
+            StemInferenceBackend.SPECTROGRAM_ONNX -> {
+                onnxDelegate = null
+                mdxDelegate = null
+                spectrogramOnnxDelegate = SpectrogramOnnxSeparator(context, modelFile, model, taskId)
             }
         }
     }
@@ -32,8 +41,11 @@ class StemEngineRouter(
     fun cancel() {
         onnxDelegate?.cancel()
         mdxDelegate?.cancel()
+        spectrogramOnnxDelegate?.cancel()
     }
 
     suspend fun separate(inputUri: Uri): Flow<SeparationState> =
-        onnxDelegate?.separate(inputUri) ?: checkNotNull(mdxDelegate).separate(inputUri)
+        onnxDelegate?.separate(inputUri)
+            ?: mdxDelegate?.separate(inputUri)
+            ?: checkNotNull(spectrogramOnnxDelegate).separate(inputUri)
 }

@@ -27,6 +27,19 @@ enum class StemInferenceBackend {
 
     /** MDX-Net learned spectrogram core executed by LiteRT; STFT/iSTFT stay in host code. */
     MDX_LITERT,
+
+    /** Spectrogram-domain ONNX models (SCNet Small, Mel-Band RoFormer); STFT/iSTFT stay in host code. */
+    SPECTROGRAM_ONNX,
+}
+
+enum class SpectrogramWindowType {
+    PERIODIC_HANN,
+    RECTANGULAR,
+}
+
+enum class SpectrogramOutputType {
+    COMPLEX_VOCAL_MASK,
+    DIRECT_STEMS,
 }
 
 enum class TensorAudioLayout {
@@ -135,6 +148,38 @@ data class MdxSpectrogramContract(
     }
 }
 
+data class SpectrogramOnnxContract(
+    val nFft: Int,
+    val hopLength: Int,
+    val frequencyBins: Int,
+    val timeFrames: Int,
+    val chunkFrames: Int,
+    val rightPadFrames: Int = 0,
+    val windowType: SpectrogramWindowType,
+    val normalized: Boolean,
+    val zeroDcBin: Boolean = false,
+    val outputType: SpectrogramOutputType,
+    val outputStemCount: Int,
+) {
+    val paddedFrames: Int = Math.addExact(chunkFrames, rightPadFrames)
+    val inputTensorElements: Int = Math.multiplyExact(4, Math.multiplyExact(frequencyBins, timeFrames))
+    val outputTensorElements: Int = Math.multiplyExact(
+        Math.multiplyExact(4, outputStemCount),
+        Math.multiplyExact(frequencyBins, timeFrames),
+    )
+
+    init {
+        require(nFft >= 4 && nFft % 2 == 0)
+        require(hopLength in 1 until nFft)
+        require(frequencyBins == nFft / 2 + 1) {
+            "Spectrogram ONNX contract includes full Nyquist bin: frequencyBins must equal nFft/2 + 1"
+        }
+        require(timeFrames >= 2)
+        require(chunkFrames > 0 && rightPadFrames >= 0)
+        require(outputStemCount in 1..4)
+    }
+}
+
 data class SourceMix(val sourceIndices: List<Int>) {
     init {
         require(sourceIndices.isNotEmpty())
@@ -178,6 +223,7 @@ data class StemModelDescriptor(
     val projectUrl: String,
     val backend: StemInferenceBackend = StemInferenceBackend.WAVEFORM_ONNX,
     val mdx: MdxSpectrogramContract? = null,
+    val spectrogramOnnx: SpectrogramOnnxContract? = null,
 ) {
     init {
         require(id.isNotBlank())
@@ -189,17 +235,31 @@ data class StemModelDescriptor(
 
         when (backend) {
             StemInferenceBackend.WAVEFORM_ONNX -> {
-                require(mdx == null) { "Model ONNX waveform không được khai báo contract MDX" }
+                require(mdx == null && spectrogramOnnx == null) {
+                    "Model ONNX waveform không được khai báo contract spectrogram"
+                }
                 require(OnnxAcceleration.CPU in allowedAccelerators) { "Mọi model ONNX phải có fallback CPU" }
             }
 
             StemInferenceBackend.MDX_LITERT -> {
                 require(mode == StemMode.TWO_STEM) { "Pipeline MDX LiteRT hiện chỉ xuất vocals/instrumental" }
                 requireNotNull(mdx) { "Model MDX LiteRT phải có contract STFT" }
+                require(spectrogramOnnx == null)
                 require(mdx.chunkFrames == chunking.frames) {
                     "ChunkingSpec.frames phải khớp chunkFrames của MDX"
                 }
                 require(tensor.sourceCount == 2) { "Descriptor MDX biểu diễn hai đầu ra vocals/instrumental" }
+            }
+
+            StemInferenceBackend.SPECTROGRAM_ONNX -> {
+                require(mdx == null)
+                val spec = requireNotNull(spectrogramOnnx) {
+                    "Model ONNX spectrogram phải có contract STFT"
+                }
+                require(OnnxAcceleration.CPU in allowedAccelerators) { "Mọi model ONNX phải có fallback CPU" }
+                require(spec.chunkFrames == chunking.frames) {
+                    "ChunkingSpec.frames phải khớp chunkFrames của SpectrogramOnnxContract"
+                }
             }
         }
     }

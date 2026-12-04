@@ -318,8 +318,8 @@ class VideoTrimCoordinator(
                 },
             )
             val joinedOutput = if (fadeSec > 0.0) File(workDir, "joined.mp4") else outputFile
-            val concatCmd = "-y -f concat -safe 0 -i "${concatList.absolutePath}" " +
-                "-map 0:v:0 -map 0:a:0? -c copy -movflags +faststart "${joinedOutput.absolutePath}""
+            val concatCmd = "-y -f concat -safe 0 -i \"${concatList.absolutePath}\" " +
+                "-map 0:v:0 -map 0:a:0? -c copy -movflags +faststart \"${joinedOutput.absolutePath}\""
             var concatOk = false
             mediaEngine.executeFFmpegCommand(
                 concatCmd,

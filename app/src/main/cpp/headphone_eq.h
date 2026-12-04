@@ -6,7 +6,7 @@
 namespace mediatool_spatial {
 
 constexpr float kEqPi = 3.14159265358979323846f;
-constexpr int kMaxEqBands = 10;
+constexpr int kMaxEqBands = 12;
 
 struct EqBiquad {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;

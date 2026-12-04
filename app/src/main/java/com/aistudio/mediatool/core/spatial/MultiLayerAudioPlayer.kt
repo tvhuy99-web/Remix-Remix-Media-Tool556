@@ -198,6 +198,19 @@ class MultiLayerAudioPlayer(
             var activeSofa = appliedConfig.customSofaPath
             var activeEqPreset = appliedConfig.headphoneEqPreset
             var activeEqPath = appliedConfig.customEqPath
+            var activeBassBoostDb = appliedConfig.bassBoostDb
+            var activeTrebleBoostDb = appliedConfig.trebleBoostDb
+            var activeSpeed = appliedConfig.playbackSpeed
+            var activePitch = appliedConfig.pitchSemitones
+
+            fun applyAudioTrackPlaybackParams(cfg: SoundstageConfig) {
+                runCatching {
+                    val params = audioTrack.playbackParams
+                    params.speed = cfg.playbackSpeed
+                    params.pitch = cfg.pitchFactor()
+                    audioTrack.playbackParams = params
+                }
+            }
 
             var nativeSession = RealtimeSpatialBridge.createMultiSession(
                 sampleRate = SAMPLE_RATE,
@@ -211,7 +224,8 @@ class MultiLayerAudioPlayer(
                 tracks.forEachIndexed { idx, track ->
                     nativeSession.updateObject(idx, cfg.poseFor(track.layer))
                 }
-                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolve(cfg.headphoneEqPreset, cfg.customEqPath))
+                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb))
+                applyAudioTrackPlaybackParams(cfg)
             }
             pushAllParams(appliedConfig)
 
@@ -278,10 +292,23 @@ class MultiLayerAudioPlayer(
                             tracks.forEachIndexed { idx, track ->
                                 nativeSession.updateObject(idx, target.poseFor(track.layer))
                             }
-                            if (target.headphoneEqPreset != activeEqPreset || target.customEqPath != activeEqPath) {
-                                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
+                            if (target.headphoneEqPreset != activeEqPreset ||
+                                target.customEqPath != activeEqPath ||
+                                kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
+                                kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
+                            ) {
+                                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb))
                                 activeEqPreset = target.headphoneEqPreset
                                 activeEqPath = target.customEqPath
+                                activeBassBoostDb = target.bassBoostDb
+                                activeTrebleBoostDb = target.trebleBoostDb
+                            }
+                            if (kotlin.math.abs(target.playbackSpeed - activeSpeed) > 0.005f ||
+                                kotlin.math.abs(target.pitchSemitones - activePitch) > 0.05f
+                            ) {
+                                applyAudioTrackPlaybackParams(target)
+                                activeSpeed = target.playbackSpeed
+                                activePitch = target.pitchSemitones
                             }
                         }
                         appliedConfig = target

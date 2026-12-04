@@ -35,6 +35,8 @@ class SpatialAudioProcessor(
     private var activeBrirPath: String? = null
     private var activeEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF
     private var activeEqPath: String? = null
+    private var activeBassBoostDb: Float = 0f
+    private var activeTrebleBoostDb: Float = 0f
     private var session: RealtimeSpatialSessionHandle? = null
 
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
@@ -187,7 +189,7 @@ class SpatialAudioProcessor(
                 brirPath = resolvedBrir,
             )
             created.updateParams(target)
-            created.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
+            created.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb))
             session = created
             appliedConfig = target
             appliedYawDeg = 0f
@@ -196,6 +198,8 @@ class SpatialAudioProcessor(
             activeBrirPath = resolvedBrir
             activeEqPreset = target.headphoneEqPreset
             activeEqPath = target.customEqPath
+            activeBassBoostDb = target.bassBoostDb
+            activeTrebleBoostDb = target.trebleBoostDb
         }.onFailure { err ->
             val msg = err.message ?: "Lỗi khởi tạo OpenAL Soft 3D"
             DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "ensure_session_failed", message = msg, fields = mapOf("sampleRate" to sampleRate), error = err)
@@ -219,10 +223,16 @@ class SpatialAudioProcessor(
             return
         }
         session?.updateParams(target)
-        if (target.headphoneEqPreset != activeEqPreset || target.customEqPath != activeEqPath) {
-            session?.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
+        if (target.headphoneEqPreset != activeEqPreset ||
+            target.customEqPath != activeEqPath ||
+            kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
+            kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
+        ) {
+            session?.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb))
             activeEqPreset = target.headphoneEqPreset
             activeEqPath = target.customEqPath
+            activeBassBoostDb = target.bassBoostDb
+            activeTrebleBoostDb = target.trebleBoostDb
         }
         appliedConfig = target
     }

@@ -67,7 +67,7 @@ object RealtimeSpatialBridge {
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
         val v = config.normalized()
-        val eq = HeadphoneEqParser.resolve(v.headphoneEqPreset, v.customEqPath)
+        val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
         val ok = nativeRenderFile(
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
@@ -122,7 +122,7 @@ object RealtimeSpatialBridge {
         outputPcm.delete()
         val v = config.normalized()
         val poses = layers.map { v.poseFor(it) }
-        val eq = HeadphoneEqParser.resolve(v.headphoneEqPreset, v.customEqPath)
+        val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
         val ok = nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
             outputPath = outputPcm.absolutePath,

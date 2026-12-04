@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -236,6 +237,10 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }.getOrDefault(false)
         }
+    }
+
+    LaunchedEffect(config.playbackSpeed, config.pitchSemitones) {
+        player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
     }
 
     LaunchedEffect(exoPlaying) {
@@ -792,7 +797,37 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 )
             }
 
-            // 4. Nâng cao (thu gọn mặc định)
+            // 4. Tốc độ, tông & âm sắc (thời gian thực)
+            ToolSectionCard(title = "Tốc độ, tông & âm sắc") {
+                val semiRounded = config.pitchSemitones.roundToInt()
+                val semiText = if (semiRounded > 0) "+$semiRounded nửa cung" else "$semiRounded nửa cung"
+                AccessibleSliderColumn(
+                    label = "Tông nhạc: $semiText",
+                    value = config.pitchSemitones,
+                    onValueChange = { updateConfig(config.copy(pitchSemitones = it.roundToInt().toFloat())) },
+                    valueRange = -12f..12f,
+                )
+                AccessibleSliderColumn(
+                    label = "Tốc độ: ${String.format(Locale.US, "%.2fx", config.playbackSpeed)}",
+                    value = config.playbackSpeed,
+                    onValueChange = { updateConfig(config.copy(playbackSpeed = it)) },
+                    valueRange = 0.5f..2.0f,
+                )
+                AccessibleSliderColumn(
+                    label = "Tăng Bass: ${formatSignedDb(config.bassBoostDb)}",
+                    value = config.bassBoostDb,
+                    onValueChange = { updateConfig(config.copy(bassBoostDb = it)) },
+                    valueRange = -6f..9f,
+                )
+                AccessibleSliderColumn(
+                    label = "Độ sáng (Treble): ${formatSignedDb(config.trebleBoostDb)}",
+                    value = config.trebleBoostDb,
+                    onValueChange = { updateConfig(config.copy(trebleBoostDb = it)) },
+                    valueRange = -6f..6f,
+                )
+            }
+
+            // 5. Nâng cao (thu gọn mặc định)
             ToolSectionCard(
                 title = "Nâng cao",
                 trailing = {

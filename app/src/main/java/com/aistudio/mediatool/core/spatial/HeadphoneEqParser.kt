@@ -98,4 +98,31 @@ object HeadphoneEqParser {
             else HeadphoneEqProfile()
         }
     }
+
+    fun resolveWithTone(
+        preset: HeadphoneEqPreset,
+        customPath: String?,
+        bassBoostDb: Float,
+        trebleBoostDb: Float,
+    ): HeadphoneEqProfile {
+        val base = resolve(preset, customPath)
+        val safeBass = if (bassBoostDb.isFinite()) bassBoostDb.coerceIn(-6f, 9f) else 0f
+        val safeTreble = if (trebleBoostDb.isFinite()) trebleBoostDb.coerceIn(-6f, 6f) else 0f
+        if (kotlin.math.abs(safeBass) < 0.05f && kotlin.math.abs(safeTreble) < 0.05f) {
+            return base
+        }
+        val extra = mutableListOf<EqBand>()
+        if (kotlin.math.abs(safeBass) >= 0.05f) {
+            extra += EqBand(EqFilterType.LOW_SHELF, 95f, safeBass, 0.707f)
+        }
+        if (kotlin.math.abs(safeTreble) >= 0.05f) {
+            extra += EqBand(EqFilterType.HIGH_SHELF, 6_500f, safeTreble, 0.707f)
+        }
+        val maxPositiveBoost = maxOf(0f, safeBass, safeTreble)
+        val headroomTrim = maxPositiveBoost * 0.45f
+        return HeadphoneEqProfile(
+            preampDb = (base.preampDb - headroomTrim).coerceIn(-18f, 12f),
+            bands = base.bands + extra,
+        )
+    }
 }

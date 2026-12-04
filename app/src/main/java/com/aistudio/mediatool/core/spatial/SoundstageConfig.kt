@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
 import java.io.File
+import kotlin.math.pow
 
 enum class SoundstageMode(val label: String) {
     FULL_MIX("Toàn bản nhạc"),
@@ -61,11 +62,17 @@ enum class SoundstageQuickPreset(val label: String) {
     LIVE_STAGE("Sân khấu Live"),
     ORBIT_8D("8D Quay vòng"),
     CONCERT_HALL("Rạp hòa nhạc"),
+    SLOWED_REVERB("Slowed + Reverb"),
+    NIGHTCORE("Nightcore"),
     ;
 
     fun applyTo(base: SoundstageConfig): SoundstageConfig = when (this) {
         CUSTOM -> base
         STUDIO_NEAR -> base.copy(
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0.0f,
+            bassBoostDb = 0.0f,
+            trebleBoostDb = 0.0f,
             enabled = true,
             widthPercent = 100f,
             elevationDeg = 0f,
@@ -88,6 +95,10 @@ enum class SoundstageQuickPreset(val label: String) {
             ),
         )
         VOCAL_FOCUS -> base.copy(
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0.0f,
+            bassBoostDb = 0.0f,
+            trebleBoostDb = 0.0f,
             enabled = true,
             widthPercent = 110f,
             elevationDeg = 4f,
@@ -110,6 +121,10 @@ enum class SoundstageQuickPreset(val label: String) {
             ),
         )
         LIVE_STAGE -> base.copy(
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0.0f,
+            bassBoostDb = 0.0f,
+            trebleBoostDb = 0.0f,
             enabled = true,
             widthPercent = 120f,
             elevationDeg = 6f,
@@ -133,6 +148,10 @@ enum class SoundstageQuickPreset(val label: String) {
             ),
         )
         ORBIT_8D -> base.copy(
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0.0f,
+            bassBoostDb = 0.0f,
+            trebleBoostDb = 0.0f,
             enabled = true,
             widthPercent = 105f,
             elevationDeg = 4f,
@@ -149,6 +168,10 @@ enum class SoundstageQuickPreset(val label: String) {
             auxEffect = SpatialAuxEffect.OFF,
         )
         CONCERT_HALL -> base.copy(
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0.0f,
+            bassBoostDb = 0.0f,
+            trebleBoostDb = 0.0f,
             enabled = true,
             widthPercent = 130f,
             elevationDeg = 10f,
@@ -169,6 +192,44 @@ enum class SoundstageQuickPreset(val label: String) {
                 SoundstageLayer.OTHER to LayerSpatialPose(widthPercent = 140f, elevationDeg = 12f, distanceM = 2.6f, reverbSend = 1.0f),
                 SoundstageLayer.MUSIC to LayerSpatialPose(widthPercent = 135f, elevationDeg = 8f, distanceM = 2.5f, reverbSend = 1.0f),
             ),
+        )
+        SLOWED_REVERB -> base.copy(
+            enabled = true,
+            playbackSpeed = 0.85f,
+            pitchSemitones = -2.0f,
+            bassBoostDb = 2.5f,
+            trebleBoostDb = -1.5f,
+            widthPercent = 120f,
+            elevationDeg = 6f,
+            azimuthDeg = 0f,
+            distanceM = 2.0f,
+            roomPreset = AcousticRoomPreset.CONCERT_HALL,
+            roomWet = 0.44f,
+            reverbDecayScale = 1.35f,
+            reverbBrightness = 0.78f,
+            externalization = 0.80f,
+            sourceRadiusM = 0.55f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.OFF,
+        )
+        NIGHTCORE -> base.copy(
+            enabled = true,
+            playbackSpeed = 1.22f,
+            pitchSemitones = 3.0f,
+            bassBoostDb = 1.5f,
+            trebleBoostDb = 2.0f,
+            widthPercent = 110f,
+            elevationDeg = 2f,
+            azimuthDeg = 0f,
+            distanceM = 1.35f,
+            roomPreset = AcousticRoomPreset.STUDIO,
+            roomWet = 0.18f,
+            reverbDecayScale = 0.85f,
+            reverbBrightness = 1.15f,
+            externalization = 0.60f,
+            sourceRadiusM = 0.35f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.OFF,
         )
     }.normalized()
 }
@@ -254,6 +315,10 @@ data class SoundstageConfig(
     val externalization: Float = 0.50f,
     val auxEffect: SpatialAuxEffect = SpatialAuxEffect.OFF,
     val auxEffectMix: Float = 0.25f,
+    val playbackSpeed: Float = 1.0f,
+    val pitchSemitones: Float = 0.0f,
+    val bassBoostDb: Float = 0.0f,
+    val trebleBoostDb: Float = 0.0f,
     val layerPoses: Map<SoundstageLayer, LayerSpatialPose> = emptyMap(),
 ) {
     fun normalized(): SoundstageConfig {
@@ -270,6 +335,10 @@ data class SoundstageConfig(
             motionSpeedHz = finite(motionSpeedHz, 0.08f).coerceIn(0.02f, 0.35f),
             externalization = finite(externalization, 0.50f).coerceIn(0f, 1f),
             auxEffectMix = finite(auxEffectMix, 0.25f).coerceIn(0f, 0.8f),
+            playbackSpeed = finite(playbackSpeed, 1.0f).coerceIn(0.5f, 2.0f),
+            pitchSemitones = finite(pitchSemitones, 0.0f).coerceIn(-12f, 12f),
+            bassBoostDb = finite(bassBoostDb, 0.0f).coerceIn(-6f, 9f),
+            trebleBoostDb = finite(trebleBoostDb, 0.0f).coerceIn(-6f, 6f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
             customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
@@ -284,6 +353,8 @@ data class SoundstageConfig(
         copy(layerPoses = layerPoses + (layer to pose.normalized())).normalized()
 
     fun virtualSpeakerHalfAngleDeg(): Float = (48f * (normalized().widthPercent / 100f)).coerceAtMost(85f)
+
+    fun pitchFactor(): Float = 2.0.pow(normalized().pitchSemitones.toDouble() / 12.0).toFloat()
 
     fun diagnosticFields(): Map<String, Any?> = normalized().let { v ->
         mapOf(
@@ -369,6 +440,10 @@ object SoundstagePreferences {
             externalization = prefs.getFloat("externalization", 0.50f),
             auxEffect = SpatialAuxEffect.fromName(prefs.getString("aux_effect", null)),
             auxEffectMix = prefs.getFloat("aux_effect_mix", 0.25f),
+            playbackSpeed = prefs.getFloat("playback_speed", 1.0f),
+            pitchSemitones = prefs.getFloat("pitch_semitones", 0.0f),
+            bassBoostDb = prefs.getFloat("bass_boost_db", 0.0f),
+            trebleBoostDb = prefs.getFloat("treble_boost_db", 0.0f),
             layerPoses = buildMap {
                 for (layer in SoundstageLayer.entries) {
                     val keyPrefix = "layer_${layer.name}_"
@@ -440,6 +515,10 @@ object SoundstagePreferences {
             .putFloat("externalization", v.externalization)
             .putString("aux_effect", v.auxEffect.name)
             .putFloat("aux_effect_mix", v.auxEffectMix)
+            .putFloat("playback_speed", v.playbackSpeed)
+            .putFloat("pitch_semitones", v.pitchSemitones)
+            .putFloat("bass_boost_db", v.bassBoostDb)
+            .putFloat("treble_boost_db", v.trebleBoostDb)
             .apply {
                 if (v.customSofaPath == null) remove("custom_sofa_path")
                 else putString("custom_sofa_path", v.customSofaPath)

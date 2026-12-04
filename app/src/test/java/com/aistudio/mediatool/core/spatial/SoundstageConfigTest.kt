@@ -95,10 +95,10 @@ class SoundstageConfigTest {
 
     @Test
     fun quickPresetsAndAuxEffectClampCleanly() {
-        val base = SoundstageConfig(mode = SoundstageMode.MULTI_LAYER, headphoneEqPreset = HeadphoneEqPreset.HARMAN_OVER_EAR)
+        val base = SoundstageConfig(mode = SoundstageMode.MULTI_LAYER, headphoneEqPreset = HeadphoneEqPreset.HARMAN_BALANCED)
         val live = SoundstageQuickPreset.LIVE_STAGE.applyTo(base)
         assertEquals(SoundstageMode.MULTI_LAYER, live.mode)
-        assertEquals(HeadphoneEqPreset.HARMAN_OVER_EAR, live.headphoneEqPreset)
+        assertEquals(HeadphoneEqPreset.HARMAN_BALANCED, live.headphoneEqPreset)
         assertEquals(AcousticRoomPreset.CLUB_STAGE, live.roomPreset)
         assertEquals(SpatialAuxEffect.CHORUS, live.auxEffect)
 
@@ -108,5 +108,24 @@ class SoundstageConfigTest {
         val clamped = SoundstageConfig(externalization = 5f, auxEffectMix = 2f).normalized()
         assertEquals(1f, clamped.externalization, 0f)
         assertEquals(0.8f, clamped.auxEffectMix, 0f)
+    }
+
+    @Test
+    fun slowedReverbAndNightcorePresetsConfigureSpeedPitchAndTone() {
+        val base = SoundstageConfig()
+        val slowed = SoundstageQuickPreset.SLOWED_REVERB.applyTo(base)
+        assertEquals(0.85f, slowed.playbackSpeed, 1e-4f)
+        assertEquals(-2.0f, slowed.pitchSemitones, 1e-4f)
+        assertEquals(2.5f, slowed.bassBoostDb, 1e-4f)
+        assertTrue(slowed.pitchFactor() in 0.88f..0.90f)
+
+        val nightcore = SoundstageQuickPreset.NIGHTCORE.applyTo(base)
+        assertEquals(1.22f, nightcore.playbackSpeed, 1e-4f)
+        assertEquals(3.0f, nightcore.pitchSemitones, 1e-4f)
+        assertTrue(nightcore.pitchFactor() > 1.18f)
+
+        val toneEq = HeadphoneEqParser.resolveWithTone(HeadphoneEqPreset.OFF, null, 4f, 2f)
+        assertEquals(2, toneEq.bands.size)
+        assertTrue(toneEq.preampDb < 0f)
     }
 }

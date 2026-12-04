@@ -78,8 +78,10 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.20f))
+            val speedPitchFilter = buildSpeedPitchAudioFilter(config)
+            val decodeFilterArg = if (speedPitchFilter != null) "-af "$speedPitchFilter" " else ""
             val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                "-ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+                "$decodeFilterArg-ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
             val decodeResult = runFfmpeg(decodeCmd)
             require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
                 "Không thể giải mã tệp nguồn"
@@ -107,9 +109,16 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.80f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D")
+            val speedChanged = kotlin.math.abs(config.normalized().playbackSpeed - 1.0f) > 0.005f
+            val videoCodecArg = if (speedChanged) {
+                val invSpeed = String.format(java.util.Locale.US, "%.5f", 1.0 / config.normalized().playbackSpeed.toDouble())
+                "-vf \"setpts=$invSpeed*PTS\" -c:v mpeg4 -q:v 4 -pix_fmt yuv420p"
+            } else {
+                "-c:v copy"
+            }
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localSource.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
@@ -186,13 +195,22 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.75f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D đa lớp")
+            val multiSpeedPitch = buildSpeedPitchAudioFilter(config)
+            val multiAfArg = if (multiSpeedPitch != null) "-af \"$multiSpeedPitch\" " else ""
+            val speedChanged = kotlin.math.abs(config.normalized().playbackSpeed - 1.0f) > 0.005f
+            val videoCodecArg = if (speedChanged) {
+                val invSpeed = String.format(java.util.Locale.US, "%.5f", 1.0 / config.normalized().playbackSpeed.toDouble())
+                "-vf \"setpts=$invSpeed*PTS\" -c:v mpeg4 -q:v 4 -pix_fmt yuv420p"
+            } else {
+                "-c:v copy"
+            }
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-map 0:v:0 -map 1:a:0 $videoCodecArg $multiAfArg-c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                    "$multiAfArg${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
@@ -242,6 +260,33 @@ class SoundstageExporter(
                 FFmpegKit.cancel(session.sessionId)
             }
         }
+
+
+    private fun buildSpeedPitchAudioFilter(config: SoundstageConfig): String? {
+        val v = config.normalized()
+        val speed = v.playbackSpeed.toDouble()
+        val pitch = v.pitchFactor().toDouble()
+        if (kotlin.math.abs(speed - 1.0) < 0.005 && kotlin.math.abs(pitch - 1.0) < 0.003) {
+            return null
+        }
+        val filters = mutableListOf<String>()
+        val pitchedRate = kotlin.math.round(48_000.0 * pitch).toInt().coerceAtLeast(8_000)
+        filters += "asetrate=$pitchedRate"
+        filters += "aresample=48000"
+        var remaining = (speed / pitch).coerceIn(0.25, 4.0)
+        while (remaining > 2.0) {
+            filters += "atempo=2.0"
+            remaining /= 2.0
+        }
+        while (remaining < 0.5) {
+            filters += "atempo=0.5"
+            remaining /= 0.5
+        }
+        if (kotlin.math.abs(remaining - 1.0) > 0.0005) {
+            filters += "atempo=${String.format(java.util.Locale.US, "%.5f", remaining)}"
+        }
+        return filters.joinToString(",")
+    }
 
     private companion object {
         const val TAG = "SoundstageExporter"

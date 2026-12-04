@@ -17,6 +17,32 @@ class VideoCompressionPolicyTest {
     }
 
     @Test
+    fun `portrait rotation resolves display height from raw width`() {
+        assertEquals(1920, VideoCompressionPolicy.displayHeight(rawWidth = 1920, rawHeight = 1080, rotationDegrees = 90))
+        assertEquals(1920, VideoCompressionPolicy.displayHeight(rawWidth = 1920, rawHeight = 1080, rotationDegrees = 270))
+        assertEquals(1080, VideoCompressionPolicy.displayHeight(rawWidth = 1920, rawHeight = 1080, rotationDegrees = 0))
+        assertEquals(1080, VideoCompressionPolicy.displayHeight(rawWidth = 1920, rawHeight = 1080, rotationDegrees = 180))
+    }
+
+    @Test
+    fun `resolution aware floor prevents extreme macroblocking on 1080p`() {
+        val low1080p = VideoCompressionPolicy.targetVideoBitrate(
+            sourceBitrate = 2_000_000,
+            sourceHeight = 1080,
+            outputHeight = null,
+            qualityPercent = 10,
+        )
+        val low480p = VideoCompressionPolicy.targetVideoBitrate(
+            sourceBitrate = 2_000_000,
+            sourceHeight = 1080,
+            outputHeight = 480,
+            qualityPercent = 10,
+        )
+        assertEquals(1_200_000, low1080p)
+        assertEquals(300_000, low480p)
+    }
+
+    @Test
     fun `70 percent means about 70 percent total bitrate`() {
         val sourceTotal = 7_000_000
         val targetVideo = VideoCompressionPolicy.targetVideoBitrate(

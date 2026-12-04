@@ -103,6 +103,7 @@ object VideoCompressionManager {
 
                 if (hardwareResult.isFailure) {
                     val hardwareError = hardwareResult.exceptionOrNull()
+                    if (hardwareError is CancellationException) throw hardwareError
                     outputFile.delete()
                     DiagnosticLogger.warn(
                         component = TAG,
@@ -234,7 +235,7 @@ object VideoCompressionManager {
             append(targetBitrate)
             append(" -threads ")
             append(threads)
-            append(" -c:a aac -b:a 160k -pix_fmt yuv420p -movflags +faststart \"")
+            append(" -c:a aac -b:a ${VideoCompressionPolicy.TARGET_AUDIO_BITRATE / 1000}k -pix_fmt yuv420p -movflags +faststart \"")
             append(outputFile.absolutePath)
             append("\"")
         }
@@ -303,14 +304,21 @@ object VideoCompressionManager {
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
             require(durationMs > 0L) { "Không đọc được thời lượng video" }
+            val rawWidth = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val rawHeight = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
             return SourceMetadata(
                 durationMs = durationMs,
                 bitrate = retriever
                     .extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
                     ?.toIntOrNull() ?: 0,
-                height = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                    ?.toIntOrNull() ?: 0,
+                height = VideoCompressionPolicy.displayHeight(rawWidth, rawHeight, rotation),
             )
         } finally {
             retriever.release()

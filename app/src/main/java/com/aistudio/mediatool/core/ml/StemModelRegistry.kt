@@ -21,8 +21,8 @@ object StemModelRegistry {
         hopLength = 1_024,
         frequencyBins = 3_072,
         timeFrames = 256,
-        overlapRatio = 0.10f,
-        compensation = 1.0f,
+        overlapRatio = 0.15f,
+        compensation = 1.035f,
     )
 
     val uvrMdxVocFtLiteRt = StemModelDescriptor(

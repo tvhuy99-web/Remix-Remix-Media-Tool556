@@ -14,12 +14,9 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -394,45 +391,6 @@ class MdxAudioSeparator(
         for (i in 0 until frameCount) {
             left[destinationOffset + i] = floats.get(i * channels)
             right[destinationOffset + i] = floats.get(i * channels + 1)
-        }
-    }
-
-    private fun createResidualInstrumental(
-        mixFile: File,
-        vocalsFile: File,
-        destination: File,
-        totalFrames: Long,
-    ) {
-        val blockFrames = 8192
-        val mixBytes = ByteArray(blockFrames * bytesPerFrame)
-        val vocalBytes = ByteArray(blockFrames * bytesPerFrame)
-        val outputBytes = ByteBuffer.allocate(blockFrames * bytesPerFrame).order(ByteOrder.LITTLE_ENDIAN)
-        DataInputStream(BufferedInputStream(FileInputStream(mixFile), 512 * 1024)).use { mixInput ->
-            DataInputStream(BufferedInputStream(FileInputStream(vocalsFile), 512 * 1024)).use { vocalInput ->
-                DataOutputStream(BufferedOutputStream(FileOutputStream(destination), 512 * 1024)).use { output ->
-                    var remaining = totalFrames
-                    while (remaining > 0L) {
-                        if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
-                        val frames = minOf(blockFrames.toLong(), remaining).toInt()
-                        val bytes = frames * bytesPerFrame
-                        mixInput.readFully(mixBytes, 0, bytes)
-                        vocalInput.readFully(vocalBytes, 0, bytes)
-                        val mixFloats = ByteBuffer.wrap(mixBytes, 0, bytes)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .asFloatBuffer()
-                        val vocalFloats = ByteBuffer.wrap(vocalBytes, 0, bytes)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .asFloatBuffer()
-                        outputBytes.clear()
-                        for (i in 0 until frames * channels) {
-                            val value = mixFloats.get(i) - vocalFloats.get(i)
-                            outputBytes.putFloat(if (value.isFinite()) value else 0f)
-                        }
-                        output.write(outputBytes.array(), 0, bytes)
-                        remaining -= frames
-                    }
-                }
-            }
         }
     }
 

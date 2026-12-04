@@ -38,8 +38,9 @@ class StemModelRegistryTest {
         assertEquals(261_120, mdx.chunkFrames)
         assertEquals(3_072, mdx.trimFrames)
         assertEquals(254_976, mdx.generatedFrames)
-        assertEquals(229_478, mdx.strideFrames)
-        assertEquals(25_498, mdx.overlapFrames)
+        assertEquals(216_730, mdx.strideFrames)
+        assertEquals(38_246, mdx.overlapFrames)
+        assertEquals(1.035f, mdx.compensation, 1e-6f)
         assertEquals(3_145_728, mdx.tensorElements)
         assertEquals(66_848_828L, model.modelSpec.expectedBytes)
         assertEquals(

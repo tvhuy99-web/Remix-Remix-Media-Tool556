@@ -12,10 +12,31 @@ object VideoCompressionPolicy {
         else -> null
     }
 
+    /**
+     * Resolves display height accounting for container rotation metadata (90/270 deg portrait videos).
+     */
+    fun displayHeight(rawWidth: Int, rawHeight: Int, rotationDegrees: Int): Int {
+        val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+        return if ((normalizedRotation == 90 || normalizedRotation == 270) && rawWidth > 0) {
+            rawWidth
+        } else {
+            rawHeight
+        }
+    }
+
     fun effectiveHeight(sourceHeight: Int, resolutionIndex: Int): Int? {
         val requested = requestedHeight(resolutionIndex) ?: return null
         if (sourceHeight <= 0 || sourceHeight <= requested) return null
         return requested
+    }
+
+    /** Resolution-aware minimum video bitrate floor to avoid severe macroblocking at high resolutions. */
+    fun minVideoBitrateForHeight(height: Int): Int = when {
+        height <= 0 -> 300_000
+        height <= 480 -> 300_000
+        height <= 720 -> 600_000
+        height <= 1080 -> 1_200_000
+        else -> 2_000_000
     }
 
     /**
@@ -33,27 +54,30 @@ object VideoCompressionPolicy {
         qualityPercent: Int,
     ): Int {
         val targetPercent = qualityPercent.coerceIn(10, 100)
+        val effectiveOutHeight = (outputHeight ?: sourceHeight).takeIf { it > 0 } ?: 1080
+        val minVideoBitrate = minVideoBitrateForHeight(effectiveOutHeight)
+        val minTotalBitrate = minVideoBitrate + TARGET_AUDIO_BITRATE
+
         if (sourceBitrate > 0) {
             val targetTotalBitrate = (sourceBitrate.toLong() * targetPercent / 100L)
-                .coerceAtLeast(MIN_TOTAL_BITRATE.toLong())
+                .coerceAtLeast(minTotalBitrate.toLong())
             return (targetTotalBitrate - TARGET_AUDIO_BITRATE)
-                .coerceAtLeast(MIN_VIDEO_BITRATE.toLong())
+                .coerceAtLeast(minVideoBitrate.toLong())
                 .coerceAtMost(Int.MAX_VALUE.toLong())
                 .toInt()
         }
 
         // Metadata bitrate is occasionally unavailable. In that case use a conservative
         // resolution-aware baseline, still scaled linearly by the requested size percentage.
-        val height = (outputHeight ?: sourceHeight).takeIf { it > 0 } ?: 1080
         val baselineTotalBitrate = when {
-            height <= 480 -> 2_000_000
-            height <= 720 -> 4_000_000
-            height <= 1080 -> 8_000_000
-            height <= 1440 -> 12_000_000
+            effectiveOutHeight <= 480 -> 2_000_000
+            effectiveOutHeight <= 720 -> 4_000_000
+            effectiveOutHeight <= 1080 -> 8_000_000
+            effectiveOutHeight <= 1440 -> 12_000_000
             else -> 20_000_000
         }
         val targetTotalBitrate = (baselineTotalBitrate * (targetPercent / 100.0)).roundToInt()
-        return (targetTotalBitrate - TARGET_AUDIO_BITRATE).coerceAtLeast(MIN_VIDEO_BITRATE)
+        return (targetTotalBitrate - TARGET_AUDIO_BITRATE).coerceAtLeast(minVideoBitrate)
     }
 
     fun targetTotalBitrate(sourceBitrate: Int, targetPercent: Int): Int =
@@ -66,6 +90,6 @@ object VideoCompressionPolicy {
             0
         }
 
-    private const val MIN_VIDEO_BITRATE = 250_000
+    private const val MIN_VIDEO_BITRATE = 300_000
     private const val MIN_TOTAL_BITRATE = MIN_VIDEO_BITRATE + TARGET_AUDIO_BITRATE
 }

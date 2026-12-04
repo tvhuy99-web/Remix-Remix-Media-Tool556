@@ -1,4 +1,4 @@
-# Kiến trúc MediaTool 1.3.1
+# Kiến trúc MediaTool 1.3.3
 
 ## Tổng quan
 
@@ -69,7 +69,11 @@ Các helper Kotlin thuần xử lý:
 - `StemService` chạy foreground và lưu trạng thái bền theo task ID.
 - Preflight kiểm tra duration, dung lượng cache, RAM tổng và RAM khả dụng theo descriptor.
 - `AudioSeparator` giải mã PCM float32, chỉ chuẩn hóa khi descriptor yêu cầu, chạy ONNX theo tensor layout đã khai báo rồi ánh xạ source.
-- Mel-Band RoFormer dùng chunk 352.800 frame, bước 176.400 frame, edge fade 35.280 frame và reflect-padding 176.400 frame ở hai biên của bài dài.
+- UVR MDX-Net Voc FT chạy qua LiteRT (ưu tiên GPU FP16, fallback CPU/XNNPACK) với FFT 6.144, overlap 15% và hệ số bù `1.035`.
+- Demucs chạy 2 hoặc 4 stem qua ONNX Runtime CPU với cửa sổ 343.980 frame.
+- Làm sạch giọng dùng `MossFormer2_SE_48K` (ONNX CPU) với cửa sổ ngữ cảnh 10/20/30 giây và crossfade 16 ms tại điểm nối đoạn.
+- Spatial Audio 3D dùng Steam Audio 4.8.1 native C++ (Mid/Side, Cùng vị trí, Hai nguồn L/R) kèm bảo vệ tiếng xì liên tai và soft-limiter ở -1 dBFS.
+- Nén video ưu tiên phần cứng qua Media3 Transformer (H.264/AAC 128 kbps) với sàn bitrate động theo độ phân giải và xử lý góc xoay video dọc.
 - Vùng overlap dùng hai trọng số đã chuẩn hóa về tổng 1; output vẫn ở float32 đến bước encode cuối.
 - NNAPI/XNNPACK có fallback CPU khi không tạo được session. XNNPACK sở hữu thread pool riêng; ORT intra-op bằng 1 và tắt spinning.
 - Nút Hủy gọi cả `FFmpegKit.cancel(sessionId)` và `RunOptions.setTerminate(true)`.

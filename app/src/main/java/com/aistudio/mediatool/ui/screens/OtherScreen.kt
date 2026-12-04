@@ -31,6 +31,8 @@ import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.AudioMath
 import com.aistudio.mediatool.core.media.TimelineSegments
 import com.aistudio.mediatool.core.media.MediaEffectPolicy
+import com.aistudio.mediatool.core.media.VideoCompressionPolicy
+import com.arthenica.ffmpegkit.FFprobeKit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -267,10 +269,17 @@ fun OtherScreen(navController: NavController) {
             try {
                 val inputSaf = mediaEngine.getSafParameter(sourceUri)
                     ?: error("Không thể đọc tệp đã chọn")
+                var sourceBitrate = 0
+                var sourceDisplayHeight = 0
                 val sourceDurationMs = runCatching {
                     android.media.MediaMetadataRetriever().let { retriever ->
                         try {
                             retriever.setDataSource(context, sourceUri)
+                            sourceBitrate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
+                            val rawWidth = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                            val rawHeight = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                            val rotation = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                            sourceDisplayHeight = VideoCompressionPolicy.displayHeight(rawWidth, rawHeight, rotation)
                             retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                         } finally {
                             retriever.release()
@@ -421,10 +430,10 @@ fun OtherScreen(navController: NavController) {
                         else -> Triple(ngOpenThresh, ngAttackMs, ngReleaseMs)
                     }
                     val noiseFloor = when (ngPresetIndex) {
-                        0 -> -20
-                        1 -> -40
-                        2 -> -60
-                        else -> -30
+                        0 -> -60
+                        1 -> -45
+                        2 -> -30
+                        else -> -45
                     }
                     val gateThreshold = amplitudeFromDb(preset.first)
                     val gateRatio = when (ngPresetIndex) {
@@ -465,9 +474,17 @@ fun OtherScreen(navController: NavController) {
                     }
                 }
                 if (enableSpeedPitch) {
-                    val sampleRate = (44_100f * pitchFactor).roundToInt().coerceAtLeast(8_000)
-                    audioFilters += "asetrate=$sampleRate"
-                    audioFilters += "aresample=44100"
+                    val baseSampleRate = runCatching {
+                        FFprobeKit.getMediaInformation(inputSaf)
+                            ?.mediaInformation
+                            ?.streams
+                            ?.firstOrNull { it.type == "audio" }
+                            ?.sampleRate
+                            ?.toIntOrNull()
+                    }.getOrNull()?.takeIf { it in 8_000..192_000 } ?: 44_100
+                    val pitchedRate = (baseSampleRate * pitchFactor).roundToInt().coerceAtLeast(8_000)
+                    audioFilters += "asetrate=$pitchedRate"
+                    audioFilters += "aresample=$baseSampleRate"
                     audioFilters += atempoFilters(speedFactor / pitchFactor)
                 }
                 if (channelModeIndex == 1) {
@@ -552,14 +569,16 @@ fun OtherScreen(navController: NavController) {
                         }
                         isVideoMode && modeIndex == 2 -> append("-an -c:v copy -movflags +faststart ")
                         isVideoMode && modeIndex == 4 -> {
-                            val resize = when (resIndex) {
-                                1 -> "scale=-2:720"
-                                2 -> "scale=-2:480"
-                                else -> "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-                            }
-                            val quality = (31f - compressQuality * 30f / 100f).roundToInt().coerceIn(1, 31)
-                            append("-vf \"$resize\" -c:v mpeg4 -q:v $quality ")
-                            append("-c:a aac -b:a 192k -movflags +faststart ")
+                            val targetHeight = VideoCompressionPolicy.effectiveHeight(sourceDisplayHeight, resIndex)
+                            val targetBitrate = VideoCompressionPolicy.targetVideoBitrate(
+                                sourceBitrate = sourceBitrate,
+                                sourceHeight = sourceDisplayHeight,
+                                outputHeight = targetHeight,
+                                qualityPercent = compressQuality.roundToInt(),
+                            )
+                            val resize = targetHeight?.let { "scale=-2:$it" } ?: "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+                            append("-vf \"$resize\" -c:v mpeg4 -b:v $targetBitrate -pix_fmt yuv420p ")
+                            append("-c:a aac -b:a ${VideoCompressionPolicy.TARGET_AUDIO_BITRATE / 1000}k -movflags +faststart ")
                         }
                         else -> {
                             append("-vn ")

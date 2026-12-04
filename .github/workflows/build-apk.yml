@@ -63,8 +63,7 @@ jobs:
           test -x "$APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Lint and unit tests for pull requests
-        if: github.event_name == 'pull_request'
+      - name: Lint and unit tests
         run: ./gradlew lintDebug testDebugUnitTest --stacktrace --build-cache
 
       - name: Upload app-debug APK

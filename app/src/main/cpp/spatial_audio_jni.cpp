@@ -848,9 +848,14 @@ Java_com_aistudio_mediatool_core_spatial_SteamAudioBridge_nativeRender(
         );
     }
     const float requestedGain = dbToLinear(automaticMakeupGainDb + manualOutputGainDb);
-    const float peakLimiterGain = peakBefore > 0.0f && peakBefore * requestedGain > kTargetPeak
+    // Cap static peak reduction at -3 dB so a single transient spike does not pull down the
+    // entire track's loudness; brief peaks above the knee are transparently soft-limited below -1 dBFS.
+    constexpr float kMaxStaticPeakReduction = 0.70794578f; // -3.0 dB
+    constexpr float kSoftKneeThreshold = 0.80f;
+    const float rawPeakLimiterGain = peakBefore > 0.0f && peakBefore * requestedGain > kTargetPeak
         ? kTargetPeak / (peakBefore * requestedGain)
         : 1.0f;
+    const float peakLimiterGain = std::max(rawPeakLimiterGain, kMaxStaticPeakReduction);
     const float totalGain = requestedGain * peakLimiterGain;
     const float peakLimiterGainDb = 20.0f * std::log10(std::max(peakLimiterGain, 1e-12f));
     const float appliedGainDb = 20.0f * std::log10(std::max(totalGain, 1e-12f));
@@ -875,7 +880,17 @@ Java_com_aistudio_mediatool_core_spatial_SteamAudioBridge_nativeRender(
         if (count == 0u) break;
         for (size_t i = 0; i < count; ++i) {
             float sample = gainBuffer[i] * totalGain;
-            if (!std::isfinite(sample)) sample = 0.0f;
+            if (!std::isfinite(sample)) {
+                sample = 0.0f;
+            } else {
+                const float absSample = std::fabs(sample);
+                if (absSample > kSoftKneeThreshold) {
+                    const float headroom = kTargetPeak - kSoftKneeThreshold;
+                    const float excess = (absSample - kSoftKneeThreshold) / headroom;
+                    const float limited = kSoftKneeThreshold + headroom * std::tanh(excess);
+                    sample = std::copysign(limited, sample);
+                }
+            }
             gainBuffer[i] = sample;
         }
         for (size_t i = 0; i + 1u < count; i += 2u) {

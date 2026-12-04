@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Debug
 import android.os.SystemClock
+import com.aistudio.mediatool.BuildConfig
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
@@ -241,6 +242,9 @@ class VoiceCleanupProcessor(
             .order(ByteOrder.LITTLE_ENDIAN)
         val aggregateMask = VoiceCleanupMaskAccumulator()
         val seamAccumulator = VoiceCleanupSeamAccumulator()
+        val crossfadeLength = min(VoiceCleanupPcmOutput.DEFAULT_SEAM_CROSSFADE_SAMPLES, dsp.edgeDiscardSamples)
+        val previousOverlapTail = FloatArray(crossfadeLength)
+        var previousOverlapTailCount = 0
         var frontendComparison: VoiceCleanupFrontendComparisonMetrics? = null
         var modelOpenMs = 0L
         var frontendMs = 0L
@@ -288,7 +292,7 @@ class VoiceCleanupProcessor(
                         val frontendStartedAt = SystemClock.elapsedRealtime()
                         val ditherSeed = DITHER_SEED_BASE xor (segmentIndex.toLong() * DITHER_SEED_STEP)
                         val features = if (
-                            segmentIndex == 0 && config.ditherMode != VoiceCleanupDitherMode.OFF
+                            BuildConfig.DEBUG && segmentIndex == 0 && config.ditherMode != VoiceCleanupDitherMode.OFF
                         ) {
                             val noDither = dsp.buildFeatures(
                                 segment,
@@ -366,6 +370,15 @@ class VoiceCleanupProcessor(
                         val retained = dsp.retainedRange(segmentIndex)
                         val remaining = (totalSamples - writtenSamples).coerceAtLeast(0L)
                         val count = min(retained.count().toLong(), remaining).toInt()
+                        if (segmentIndex > 0 && previousOverlapTailCount > 0) {
+                            VoiceCleanupPcmOutput.applySeamCrossfade(
+                                previousOverlapTail = previousOverlapTail,
+                                previousTailLength = previousOverlapTailCount,
+                                currentSegment = enhanced,
+                                currentOffset = retained.first,
+                                currentCount = count,
+                            )
+                        }
                         seamAccumulator.addSegment(enhanced, retained.first, count, PCM_SCALE)
 
                         val writeStartedAt = SystemClock.elapsedRealtime()
@@ -377,6 +390,16 @@ class VoiceCleanupProcessor(
                         output.write(writeBuffer.array(), 0, count * Float.SIZE_BYTES)
                         pcmWriteMs += SystemClock.elapsedRealtime() - writeStartedAt
                         writtenSamples += count
+                        if (crossfadeLength > 0 && segmentIndex + 1 < segmentCount) {
+                            val tailStart = retained.last + 1
+                            val tailAvailable = min(crossfadeLength, (enhanced.size - tailStart).coerceAtLeast(0))
+                            if (tailAvailable > 0) {
+                                enhanced.copyInto(previousOverlapTail, 0, tailStart, tailStart + tailAvailable)
+                            }
+                            previousOverlapTailCount = tailAvailable
+                        } else {
+                            previousOverlapTailCount = 0
+                        }
                         peakPssKb = maxOf(peakPssKb, Debug.getPss())
 
                         val progressEnd = 0.10f + 0.76f * (segmentIndex + 1) / segmentCount.toFloat()

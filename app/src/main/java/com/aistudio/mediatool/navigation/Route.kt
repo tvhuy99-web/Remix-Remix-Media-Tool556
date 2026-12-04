@@ -10,6 +10,7 @@ sealed class Route(val path: String) {
     object Sub : Route("sub")
     object Stem : Route("stem")
     object VoiceCleanup : Route("voice_cleanup")
+    object SpatialSoundstage : Route("spatial_soundstage")
     object Other : Route("other")
     object Settings : Route("settings")
 }

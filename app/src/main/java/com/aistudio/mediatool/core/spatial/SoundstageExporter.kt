@@ -1,0 +1,153 @@
+package com.aistudio.mediatool.core.spatial
+
+import android.content.Context
+import android.net.Uri
+import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.SettingsManager
+import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
+import com.aistudio.mediatool.core.media.MediaEngine
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.ReturnCode
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Offline exporter for the real-time 3D soundstage screen.
+ * Uses the exact same C++ HOA + LR4 bass-management engine as live playback.
+ */
+class SoundstageExporter(
+    private val context: Context,
+    private val mediaEngine: MediaEngine,
+) {
+    sealed interface ExportState {
+        data class Progress(val fraction: Float) : ExportState
+        data class Success(val outputFile: File) : ExportState
+    }
+
+    private val activeSessionId = AtomicLong(-1L)
+
+    fun cancel() {
+        val id = activeSessionId.getAndSet(-1L)
+        if (id >= 0L) FFmpegKit.cancel(id)
+    }
+
+    fun export(
+        inputUri: Uri,
+        config: SoundstageConfig,
+        hasVideo: Boolean,
+    ): Flow<ExportState> = flow {
+        val taskId = UUID.randomUUID().toString()
+        val workDir = File(context.cacheDir, "soundstage_export_${System.currentTimeMillis()}_${taskId.take(6)}")
+            .apply { mkdirs() }
+        val localSource = File(workDir, "source.bin")
+        val decodedPcm = File(workDir, "decoded_48k.f32")
+        val renderedPcm = File(workDir, "rendered_48k.f32")
+        val ext = if (hasVideo) "mp4" else SettingsManager.getAudioFormatExt(context)
+        val outputFile = FileExportManager.resultFile(context, "khong_gian_3d", ext)
+        var committed = false
+
+        DiagnosticLogger.info(
+            component = TAG,
+            event = "soundstage_export_start",
+            sessionId = taskId,
+            fields = config.diagnosticFields() + mapOf("has_video" to hasVideo, "ext" to ext),
+        )
+
+        try {
+            emit(ExportState.Progress(0.05f))
+            val inputSaf = FFmpegKitConfig.getSafParameterForRead(context, inputUri)
+                ?: error("Không thể mở tệp nguồn")
+            mediaEngine.materializeInput(inputSaf, localSource)
+            coroutineContext.ensureActive()
+
+            emit(ExportState.Progress(0.20f))
+            val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
+                "-ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+            val decodeResult = runFfmpeg(decodeCmd)
+            require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
+                "Không thể giải mã tệp nguồn"
+            }
+            coroutineContext.ensureActive()
+
+            emit(ExportState.Progress(0.45f))
+            RealtimeSpatialBridge.renderFile(
+                inputPcm = decodedPcm,
+                outputPcm = renderedPcm,
+                config = config,
+                sampleRate = 48_000,
+                frameSize = 1_024,
+            )
+            coroutineContext.ensureActive()
+
+            emit(ExportState.Progress(0.80f))
+            val encodeCmd = if (hasVideo) {
+                "-y -i \"${localSource.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                    "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
+            } else {
+                "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                    "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+            }
+            val encodeResult = runFfmpeg(encodeCmd)
+            require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
+                "Không thể mã hóa tệp đầu ra"
+            }
+
+            committed = true
+            emit(ExportState.Progress(1f))
+            emit(ExportState.Success(outputFile))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } finally {
+            workDir.deleteRecursively()
+            if (!committed) runCatching { outputFile.delete() }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun runFfmpeg(command: String): ReturnCode =
+        suspendCancellableCoroutine { continuation ->
+            val terminal = AtomicBoolean(false)
+            val idHolder = AtomicLong(-1L)
+            continuation.invokeOnCancellation {
+                if (terminal.compareAndSet(false, true)) {
+                    val id = idHolder.get()
+                    if (id >= 0L) {
+                        activeSessionId.compareAndSet(id, -1L)
+                        FFmpegKit.cancel(id)
+                    }
+                }
+            }
+            val session = FFmpegKit.executeAsync(
+                command,
+                { completed ->
+                    activeSessionId.compareAndSet(completed.sessionId, -1L)
+                    if (terminal.compareAndSet(false, true)) {
+                        continuation.resumeWith(Result.success(completed.returnCode))
+                    }
+                },
+                null,
+                null,
+            )
+            idHolder.set(session.sessionId)
+            activeSessionId.set(session.sessionId)
+            if (terminal.get()) {
+                activeSessionId.compareAndSet(session.sessionId, -1L)
+                FFmpegKit.cancel(session.sessionId)
+            }
+        }
+
+    private companion object {
+        const val TAG = "SoundstageExporter"
+    }
+}

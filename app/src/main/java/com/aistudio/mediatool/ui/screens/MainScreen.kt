@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
@@ -54,6 +55,7 @@ fun MainScreen(
     onNavigateToSub: () -> Unit,
     onNavigateToStem: () -> Unit,
     onNavigateToVoiceCleanup: () -> Unit,
+    onNavigateToSpatialSoundstage: () -> Unit,
     onNavigateToOther: () -> Unit,
     onNavigateToSettings: () -> Unit,
 ) {
@@ -67,6 +69,7 @@ fun MainScreen(
         ToolEntry("Phụ đề", Icons.Default.Subtitles, onNavigateToSub),
         ToolEntry("Tách nhạc", Icons.Default.GraphicEq, onNavigateToStem),
         ToolEntry("Làm sạch giọng", Icons.Default.VolumeUp, onNavigateToVoiceCleanup),
+        ToolEntry("Không gian 3D", Icons.Default.Headphones, onNavigateToSpatialSoundstage),
     )
 
     Scaffold(

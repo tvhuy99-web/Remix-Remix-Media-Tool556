@@ -1,0 +1,62 @@
+package com.aistudio.mediatool.core.spatial
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SoundstageConfigTest {
+    @Test
+    fun normalizedClampsAllRangesAndReplacesNonFiniteValues() {
+        val raw = SoundstageConfig(
+            widthPercent = Float.NaN,
+            elevationDeg = 90f,
+            azimuthDeg = -180f,
+            distanceM = 0.1f,
+            roomWet = 2.5f,
+            customSofaPath = "   ",
+        ).normalized()
+
+        assertEquals(100f, raw.widthPercent, 0f)
+        assertEquals(45f, raw.elevationDeg, 0f)
+        assertEquals(-90f, raw.azimuthDeg, 0f)
+        assertEquals(0.8f, raw.distanceM, 0f)
+        assertEquals(1f, raw.roomWet, 0f)
+        assertNull(raw.customSofaPath)
+    }
+
+    @Test
+    fun virtualSpeakerHalfAngleScalesWithWidthPercent() {
+        assertEquals(0f, SoundstageConfig(widthPercent = 0f).virtualSpeakerHalfAngleDeg(), 1e-4f)
+        assertEquals(35f, SoundstageConfig(widthPercent = 100f).virtualSpeakerHalfAngleDeg(), 1e-4f)
+        assertEquals(52.5f, SoundstageConfig(widthPercent = 150f).virtualSpeakerHalfAngleDeg(), 1e-4f)
+    }
+
+    @Test
+    fun hoaOrderResolvesStandardAndMaximumCleanly() {
+        assertEquals(HoaOrder.ORDER_2, HoaOrder.fromOrder(2))
+        assertEquals(HoaOrder.ORDER_2, HoaOrder.fromOrder(1))
+        assertEquals(HoaOrder.ORDER_3, HoaOrder.fromOrder(3))
+        assertEquals(HoaOrder.ORDER_3, HoaOrder.fromOrder(4))
+    }
+
+    @Test
+    fun layerPosesAreNormalizedForPhase2Extensibility() {
+        val cfg = SoundstageConfig(
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(
+                    elevationDeg = 60f,
+                    azimuthDeg = -120f,
+                    distanceM = 10f,
+                    gainDb = 30f,
+                ),
+            ),
+        ).normalized()
+        val vocal = requireNotNull(cfg.layerPoses[SoundstageLayer.VOCALS])
+        assertEquals(45f, vocal.elevationDeg, 0f)
+        assertEquals(-90f, vocal.azimuthDeg, 0f)
+        assertEquals(5.0f, vocal.distanceM, 0f)
+        assertEquals(12f, vocal.gainDb, 0f)
+        assertTrue(cfg.diagnosticFields()["hoa_order"] == 2)
+    }
+}

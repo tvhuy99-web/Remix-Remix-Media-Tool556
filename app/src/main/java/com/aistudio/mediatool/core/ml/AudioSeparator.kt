@@ -310,7 +310,11 @@ class AudioSeparator(
                         mapOf("provider" to OnnxAcceleration.XNNPACK, "threads" to xnnpackThreads),
                     )
                 }
-                else -> logInfo("onnx_provider_config", mapOf("provider" to OnnxAcceleration.CPU))
+                else -> {
+                    OnnxPerfHelper.enableSharedEnvAllocators(this)
+                    OnnxPerfHelper.applyBoundedSpinning(this, threading.ortIntraOpThreads, usingXnnpack = false)
+                    logInfo("onnx_provider_config", mapOf("provider" to OnnxAcceleration.CPU))
+                }
             }
         }
 
@@ -479,7 +483,7 @@ class AudioSeparator(
             val openedSession = openSession(env)
             val sessionOptions = openedSession.options
             val session = openedSession.session
-            val runOptions = OrtSession.RunOptions()
+            val runOptions = OrtSession.RunOptions().also { OnnxPerfHelper.configureArenaShrink(it) }
             activeRunOptions = runOptions
             checkpoint("session_opened", 0.11f)
             logInfo(

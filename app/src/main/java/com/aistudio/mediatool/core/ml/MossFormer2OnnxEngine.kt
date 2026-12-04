@@ -20,7 +20,7 @@ internal class MossFormer2OnnxEngine private constructor(
         .allocateDirect(frames * MossFormer2Dsp.FEATURES * Float.SIZE_BYTES)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
-    private val runOptions = OrtSession.RunOptions()
+    private val runOptions = OrtSession.RunOptions().also { OnnxPerfHelper.configureArenaShrink(it) }
 
     @Volatile
     private var cancelled = false
@@ -53,8 +53,7 @@ internal class MossFormer2OnnxEngine private constructor(
                             shape[1] == frames.toLong() &&
                             shape[2] == MossFormer2Dsp.BINS.toLong()
                     ) { "Shape đầu ra MossFormer2 không đúng: ${shape.joinToString(" x ")}" }
-                    val source = output.floatBuffer
-                        ?: error("Tensor MossFormer2 không chứa float")
+                    val source = OnnxPerfHelper.readFloatView(output)
                     val expected = frames * MossFormer2Dsp.BINS
                     require(source.remaining() >= expected) { "Tensor MossFormer2 bị thiếu dữ liệu" }
                     FloatArray(expected).also { mask ->
@@ -81,10 +80,13 @@ internal class MossFormer2OnnxEngine private constructor(
             require(modelFile.isFile && modelFile.length() > 0L) { "Model MossFormer2 không tồn tại" }
             require(frames > 0)
             val environment = OrtEnvironment.getEnvironment()
+            val safeThreads = cpuThreads.coerceIn(1, 8)
             val options = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(cpuThreads.coerceIn(1, 8))
-                addConfigEntry("session.intra_op.allow_spinning", "0")
+                setInterOpNumThreads(1)
+                setIntraOpNumThreads(safeThreads)
+                OnnxPerfHelper.enableSharedEnvAllocators(this)
+                OnnxPerfHelper.applyBoundedSpinning(this, safeThreads, usingXnnpack = false)
             }
             var session: OrtSession? = null
             try {

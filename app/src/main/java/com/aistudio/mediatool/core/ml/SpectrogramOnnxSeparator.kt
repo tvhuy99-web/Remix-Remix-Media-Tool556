@@ -31,6 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -182,9 +184,12 @@ class SpectrogramOnnxSeparator(
                     setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setMemoryPatternOptimization(false)
-                    setCPUArenaAllocator(false)
-                    addConfigEntry("session.intra_op.allow_spinning", "0")
-                    if (enableXnnpack && cfg.xnnpackThreads != null) {
+                    // Keep CPU Arena enabled for fast intra-chunk tensor allocation; RunOptions shrinks it after each chunk.
+                    setCPUArenaAllocator(true)
+                    OnnxPerfHelper.enableSharedEnvAllocators(this)
+                    val xnnpackActive = enableXnnpack && cfg.xnnpackThreads != null
+                    OnnxPerfHelper.applyBoundedSpinning(this, cfg.ortIntraOpThreads, xnnpackActive)
+                    if (xnnpackActive) {
                         addXnnpack(hashMapOf("intra_op_num_threads" to cfg.xnnpackThreads.toString()))
                     }
                 }
@@ -250,37 +255,71 @@ class SpectrogramOnnxSeparator(
                         DataOutputStream(BufferedOutputStream(FileOutputStream(file), 512 * 1024))
                     }
                     try {
+                        val prefetchDsp = SpectrogramOnnxDsp(contract)
+                        val specSlots = arrayOf(inputSpec, FloatArray(inputSpec.size))
+                        val inputDirectBuffer = ByteBuffer
+                            .allocateDirect(inputSpec.size * Float.SIZE_BYTES)
+                            .order(ByteOrder.nativeOrder())
+                            .asFloatBuffer()
+                        var reusableOutput: FloatArray? = null
+
                         RandomAccessFile(tempRawMix, "r").use { mixInput ->
-                            var writtenFrames = 0L
-                            for (chunkIndex in 0 until chunkCount) {
-                                coroutineContext.ensureActive()
-                                if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
-                                val chunkStartedAt = SystemClock.elapsedRealtime()
-                                val chunkStart = chunkIndex.toLong() * stepFrames
-                                readChunk(mixInput, totalFrames, chunkStart, inputLeft, inputRight, pcmScratch)
-
-                                dsp.forward(inputLeft, inputRight, inputSpec)
-
-                                val rawOutput = OrtSession.RunOptions().use { runOptions ->
-                                    activeRunOptions = runOptions
-                                    try {
-                                        OnnxTensor.createTensor(env, FloatBuffer.wrap(inputSpec), inputShape).use { tensor ->
-                                            session.run(mapOf(inputName to tensor), runOptions).use { results ->
-                                                val outputTensor = results.get(0) as OnnxTensor
-                                                val buffer = outputTensor.floatBuffer
-                                                FloatArray(buffer.remaining()).also { buffer.get(it) }
+                            OrtSession.RunOptions().use { sharedRunOptions ->
+                                OnnxPerfHelper.configureArenaShrink(sharedRunOptions)
+                                activeRunOptions = sharedRunOptions
+                                try {
+                                    coroutineScope {
+                                        var writtenFrames = 0L
+                                        var prefetched = if (chunkCount > 0) {
+                                            async(Dispatchers.IO) {
+                                                readChunk(mixInput, totalFrames, 0L, inputLeft, inputRight, pcmScratch)
+                                                prefetchDsp.forward(inputLeft, inputRight, specSlots[0])
+                                                specSlots[0]
                                             }
+                                        } else {
+                                            null
                                         }
-                                    } finally {
-                                        activeRunOptions = null
-                                    }
-                                }
+
+                                        for (chunkIndex in 0 until chunkCount) {
+                                            coroutineContext.ensureActive()
+                                            if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
+                                            val chunkStartedAt = SystemClock.elapsedRealtime()
+                                            val curSpec = prefetched?.await() ?: specSlots[chunkIndex and 1]
+                                            // Overlap next chunk disk read + STFT with ONNX inference of current chunk.
+                                            prefetched = if (chunkIndex + 1 < chunkCount) {
+                                                val nextIndex = chunkIndex + 1
+                                                val nextSlot = specSlots[nextIndex and 1]
+                                                val nextStart = nextIndex.toLong() * stepFrames
+                                                async(Dispatchers.IO) {
+                                                    readChunk(mixInput, totalFrames, nextStart, inputLeft, inputRight, pcmScratch)
+                                                    prefetchDsp.forward(inputLeft, inputRight, nextSlot)
+                                                    nextSlot
+                                                }
+                                            } else {
+                                                null
+                                            }
+
+                                            inputDirectBuffer.clear()
+                                            inputDirectBuffer.put(curSpec)
+                                            inputDirectBuffer.rewind()
+
+                                            val rawOutput = OnnxTensor.createTensor(env, inputDirectBuffer, inputShape).use { tensor ->
+                                                session.run(mapOf(inputName to tensor), sharedRunOptions).use { results ->
+                                                    val outputTensor = results.get(0) as OnnxTensor
+                                                    val view = OnnxPerfHelper.readFloatView(outputTensor)
+                                                    val needed = view.remaining()
+                                                    val outArr = reusableOutput?.takeIf { it.size == needed }
+                                                        ?: FloatArray(needed).also { reusableOutput = it }
+                                                    view.get(outArr)
+                                                    outArr
+                                                }
+                                            }
                                 coroutineContext.ensureActive()
                                 if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
 
                                 when (contract.outputType) {
                                     SpectrogramOutputType.COMPLEX_VOCAL_MASK -> {
-                                        dsp.applyComplexMask(inputSpec, rawOutput, maskedSpec)
+                                        dsp.applyComplexMask(curSpec, rawOutput, maskedSpec)
                                         dsp.inverseStem(maskedSpec, 0, stemLeft[0], stemRight[0])
                                     }
                                     SpectrogramOutputType.DIRECT_STEMS -> {
@@ -338,6 +377,11 @@ class SpectrogramOnnxSeparator(
                                         "elapsed_ms" to SystemClock.elapsedRealtime() - chunkStartedAt,
                                     ) + memoryFields(),
                                 )
+                                        }
+                                    }
+                                } finally {
+                                    activeRunOptions = null
+                                }
                             }
                         }
                         streams.forEach { it.flush() }

@@ -111,29 +111,38 @@ fun ToolSectionCard(
 fun MediaInputCard(
     fileName: String?,
     modifier: Modifier = Modifier,
+    onUseRecent: ((Uri, String) -> Unit)? = null,
     onChoose: () -> Unit,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
-        if (fileName == null) {
-            Button(
-                onClick = onChoose,
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-            ) {
-                Text("Chọn tệp âm thanh hoặc video")
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (fileName == null) {
+                Button(
+                    onClick = onChoose,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Chọn tệp âm thanh hoặc video")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onChoose,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Tệp đã chọn: $fileName. Nhấn để đổi tệp",
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-        } else {
-            OutlinedButton(
-                onClick = onChoose,
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-            ) {
-                Text(
-                    text = "Tệp đã chọn: $fileName. Nhấn để đổi tệp",
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            if (onUseRecent != null) {
+                RecentMediaQuickButton(onSelect = onUseRecent)
             }
         }
     }

@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
@@ -19,6 +20,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -27,6 +29,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.PendingExportStore
+import com.aistudio.mediatool.core.RecentMediaBuffer
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -82,7 +85,14 @@ fun ResultFileActions(
     }
 
     val valid = file.isFile && file.length() > 0L
-    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val isMedia = valid && RecentMediaBuffer.isSupportedMediaFile(file)
+    LaunchedEffect(file.absolutePath, valid) {
+        if (isMedia) {
+            RecentMediaBuffer.saveFromFile(context, file)
+        }
+    }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
             onClick = ::saveResult,
             modifier = Modifier.weight(1f),
@@ -108,6 +118,14 @@ fun ResultFileActions(
             Icon(Icons.Default.Share, contentDescription = null)
             Text(shareLabel)
         }
+    }
+    if (isMedia) {
+        ContinueWithOtherToolButton(
+            isVideo = FileExportManager.mimeTypeFor(file).startsWith("video/", ignoreCase = true),
+            enabled = valid && !saving.value,
+            ensureEntry = { RecentMediaBuffer.saveFromFile(context, file) },
+        )
+    }
     }
 }
 
@@ -140,7 +158,15 @@ fun PendingUriResultActions(
         }
     }
 
-    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val isMedia = valid && RecentMediaBuffer.isSupportedMediaMime(mimeType)
+    LaunchedEffect(uri, valid) {
+        if (isMedia) {
+            RecentMediaBuffer.saveFromUri(context, uri, displayName, mimeType)
+        }
+    }
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
             onClick = {
                 runCatching { FileExportManager.commitPendingDefaultOutput(context, uri) }
@@ -174,6 +200,14 @@ fun PendingUriResultActions(
             Icon(Icons.Default.Share, contentDescription = null)
             Text(shareLabel)
         }
+    }
+    if (isMedia) {
+        ContinueWithOtherToolButton(
+            isVideo = mimeType.startsWith("video/", ignoreCase = true),
+            enabled = valid,
+            ensureEntry = { RecentMediaBuffer.saveFromUri(context, uri, displayName, mimeType) },
+        )
+    }
     }
 }
 

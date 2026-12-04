@@ -1,15 +1,24 @@
 package com.aistudio.mediatool.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.aistudio.mediatool.ui.components.LocalRecentToolNavigator
 import com.aistudio.mediatool.ui.screens.*
 
 @Composable
 fun AppNavigation() {
     val navController = rememberNavController()
 
+    CompositionLocalProvider(
+        LocalRecentToolNavigator provides { route ->
+            navController.navigate(route) {
+                launchSingleTop = true
+            }
+        },
+    ) {
     NavHost(navController = navController, startDestination = Route.Main.path) {
         composable(Route.Main.path) {
             MainScreen(
@@ -41,5 +50,6 @@ fun AppNavigation() {
         }
         composable(Route.Other.path) { OtherScreen(navController = navController) }
         composable(Route.Settings.path) { SettingsScreen(navController = navController) }
+    }
     }
 }

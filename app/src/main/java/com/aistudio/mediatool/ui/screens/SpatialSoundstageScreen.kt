@@ -54,6 +54,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.media.MediaEngine
@@ -331,14 +333,26 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
 
-    val mediaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        DocumentUtils.persistReadPermission(context, uri)
+    fun applySourceMedia(uri: Uri, name: String) {
         sourceUriText = uri.toString()
-        sourceName = DocumentUtils.displayName(context, uri)
+        sourceName = name
         exportedPath = null
         multiPlayer.pause()
         loadedLayers = emptyList()
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.SpatialSoundstage.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                applySourceMedia(uri, entry.displayName)
+            }
+        }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        DocumentUtils.persistReadPermission(context, uri)
+        applySourceMedia(uri, DocumentUtils.displayName(context, uri))
     }
 
     val brirPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
@@ -474,6 +488,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             // 1. Nguồn & Nghe trực tiếp
             MediaInputCard(
                 fileName = sourceName,
+                onUseRecent = { uri, name -> applySourceMedia(uri, name) },
                 onChoose = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
             )
 

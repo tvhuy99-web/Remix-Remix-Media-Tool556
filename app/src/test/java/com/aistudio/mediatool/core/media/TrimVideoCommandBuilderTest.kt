@@ -68,4 +68,22 @@ class TrimVideoCommandBuilderTest {
         assertFalse(result.command.contains("[0:a]"))
         assertFalse(result.command.contains("-c:a"))
     }
+
+    @Test
+    fun midVideoTrimUsesFastInputSeekingWithCopyTs() {
+        val result = TrimVideoCommandBuilder.build(
+            inputPath = "input.mp4",
+            outputPath = "output.mp4",
+            segments = listOf(TimelineSegment(300_000L, 330_000L)),
+            sourceDurationSec = 900.0,
+            sourceHasAudio = true,
+            requestedFadeSec = 0.0,
+        )
+
+        assertEquals(30.0, result.expectedDurationSec, 0.001)
+        assertTrue(result.command.contains("-ss 298.000"))
+        assertTrue(result.command.contains("-to 331.000"))
+        assertTrue(result.command.contains("-copyts -i"))
+        assertTrue(result.command.contains("[0:v]trim=start=300.000:end=330.000"))
+    }
 }

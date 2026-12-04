@@ -341,33 +341,27 @@ fun TrimScreen(navController: NavController) {
                         }
                         validateAudioOutputUri(context, directOutput.uri, built.expectedDurationSec)
                     } else {
-                        val built = TrimVideoCommandBuilder.build(
-                            inputPath = inputSafPath,
-                            outputPath = outputSafPath,
-                            segments = parsedSegments,
-                            sourceDurationSec = sourceDurationSec,
-                            sourceHasAudio = sourceHasAudio,
-                            requestedFadeSec = SettingsManager.getFadeDurationSec(context).toDouble(),
-                            outputFormat = "mp4",
-                        )
-                        var succeeded = false
-                        mediaEngine.executeFFmpegCommand(
-                            built.command,
-                            diagnosticPhase = "trim_video_direct_saf",
-                        ).collect { state ->
-                            when (state) {
-                                is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
-                                    progressMsg = "Đang cắt trực tiếp vào thư mục lưu..."
-                                }
-                                is MediaEngine.ExecutionState.Success -> succeeded = true
-                                is MediaEngine.ExecutionState.Error -> Unit
-                                else -> Unit
+                        val fastTemp = File(context.cacheDir, "trim_fast_direct_${System.currentTimeMillis()}.mp4")
+                        try {
+                            videoTrimCoordinator.trim(
+                                inputUri = inputUri,
+                                outputFile = fastTemp,
+                                segments = parsedSegments,
+                                sourceDurationSec = sourceDurationSec,
+                                sourceHasAudio = sourceHasAudio,
+                                requestedFadeSec = SettingsManager.getFadeDurationSec(context).toDouble(),
+                                onProgress = { message ->
+                                    withContext(Dispatchers.Main) { progressMsg = message }
+                                },
+                            )
+                            withContext(Dispatchers.Main) { progressMsg = "Đang chép kết quả vào thư mục lưu..." }
+                            FileExportManager.copyToUri(context, fastTemp, directOutput.uri)
+                            require(FileExportManager.contentLength(context, directOutput.uri) > 0L) {
+                                "Không tạo được video kết quả"
                             }
+                        } finally {
+                            fastTemp.delete()
                         }
-                        require(succeeded && FileExportManager.contentLength(context, directOutput.uri) > 0L) {
-                            "Không tạo được video kết quả"
-                        }
-                        validateVideoOutputUri(context, directOutput.uri, built.expectedDurationSec)
                     }
 
                     withContext(Dispatchers.Main) {

@@ -110,14 +110,42 @@ class VideoTrimCoordinator(
                 onProgress("Đang chuyển sang cắt video tương thích...")
             }
         } else {
-            DiagnosticLogger.info(
-                component = "VideoTrimCoordinator",
-                event = "multi_segment_ffmpeg_route",
-                fields = mapOf(
-                    "segments" to segments.size,
-                    "expected_duration_ms" to (expectedDurationSec * 1000.0).toLong(),
-                ),
-            )
+            try {
+                streamCopyMultiSegmentTrim(
+                    inputUri = inputUri,
+                    outputFile = outputFile,
+                    segments = segments,
+                    sourceDurationSec = sourceDurationSec,
+                    expectedDurationSec = expectedDurationSec,
+                    sourceHasAudio = sourceHasAudio,
+                    requestedFadeSec = requestedFadeSec,
+                    onProgress = onProgress,
+                )
+                return
+            } catch (cancelled: CancellationException) {
+                DiagnosticLogger.info(
+                    component = "VideoTrimCoordinator",
+                    event = "multi_stream_copy_cancelled",
+                    fields = mapOf(
+                        "segments" to segments.size,
+                        "expected_duration_ms" to (expectedDurationSec * 1000.0).toLong(),
+                    ),
+                )
+                throw cancelled
+            } catch (error: Exception) {
+                outputFile.delete()
+                DiagnosticLogger.warn(
+                    component = "VideoTrimCoordinator",
+                    event = "multi_stream_copy_fallback_to_ffmpeg",
+                    message = "Stream-copy nhiều đoạn không phù hợp; chuyển sang FFmpeg tương thích",
+                    fields = mapOf(
+                        "segments" to segments.size,
+                        "expected_duration_ms" to (expectedDurationSec * 1000.0).toLong(),
+                    ),
+                    error = error,
+                )
+                onProgress("Đang chuyển sang cắt video tương thích...")
+            }
         }
 
         try {
@@ -227,6 +255,113 @@ class VideoTrimCoordinator(
                     "expected_duration_ms" to (expectedDurationSec * 1000.0).toLong(),
                     "actual_duration_ms" to (actualDurationSec * 1000.0).toLong(),
                     "audio_fade_only" to (fadeSec > 0.0),
+                ),
+            )
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+
+    private suspend fun streamCopyMultiSegmentTrim(
+        inputUri: Uri,
+        outputFile: File,
+        segments: List<TimelineSegment>,
+        sourceDurationSec: Double,
+        expectedDurationSec: Double,
+        sourceHasAudio: Boolean,
+        requestedFadeSec: Double,
+        onProgress: suspend (String) -> Unit,
+    ) {
+        val startedAt = SystemClock.elapsedRealtime()
+        val fadeSec = if (sourceHasAudio) {
+            AudioMath.clampedFadeDuration(requestedFadeSec, expectedDurationSec)
+        } else {
+            0.0
+        }
+        val workDir = File(appContext.cacheDir, "stream_copy_multi_${System.currentTimeMillis()}")
+            .apply { mkdirs() }
+        try {
+            val partFiles = mutableListOf<File>()
+            segments.forEachIndexed { index, segment ->
+                onProgress("Đang cắt nhanh đoạn ${index + 1}/${segments.size}...")
+                val partFile = File(workDir, "part_$index.mp4")
+                val safPath = mediaEngine.getSafParameter(inputUri)
+                    ?: error("Không thể mở tệp đã chọn")
+                val built = FastVideoTrimCommandBuilder.build(
+                    inputPath = safPath,
+                    outputPath = partFile.absolutePath,
+                    segment = segment,
+                    sourceDurationSec = sourceDurationSec,
+                )
+                var partOk = false
+                mediaEngine.executeFFmpegCommand(
+                    built.command,
+                    diagnosticPhase = "trim_video_multi_stream_copy_part_$index",
+                ).collect { state ->
+                    when (state) {
+                        is MediaEngine.ExecutionState.Success -> partOk = true
+                        else -> Unit
+                    }
+                }
+                require(partOk && partFile.isFile && partFile.length() > 0L) {
+                    "Không thể cắt nhanh đoạn ${index + 1}"
+                }
+                partFiles += partFile
+            }
+
+            onProgress("Đang ghép nhanh các đoạn video...")
+            val concatList = File(workDir, "concat.txt")
+            concatList.writeText(
+                partFiles.joinToString("
+") { file ->
+                    "file '${file.absolutePath.replace("'", "'\''")}'"
+                },
+            )
+            val joinedOutput = if (fadeSec > 0.0) File(workDir, "joined.mp4") else outputFile
+            val concatCmd = "-y -f concat -safe 0 -i "${concatList.absolutePath}" " +
+                "-map 0:v:0 -map 0:a:0? -c copy -movflags +faststart "${joinedOutput.absolutePath}""
+            var concatOk = false
+            mediaEngine.executeFFmpegCommand(
+                concatCmd,
+                diagnosticPhase = "trim_video_multi_stream_copy_concat",
+            ).collect { state ->
+                when (state) {
+                    is MediaEngine.ExecutionState.Success -> concatOk = true
+                    else -> Unit
+                }
+            }
+            require(concatOk && joinedOutput.isFile && joinedOutput.length() > 0L) {
+                "Không thể ghép nhanh các đoạn video"
+            }
+
+            val toleranceSec = maxOf(3.0 * segments.size, expectedDurationSec * 0.15)
+            val actualDurationSec = validateVideoOutput(
+                joinedOutput,
+                expectedDurationSec,
+                toleranceSec = toleranceSec,
+            )
+
+            if (fadeSec > 0.0) {
+                applyAudioFadeOnly(
+                    inputFile = joinedOutput,
+                    outputFile = outputFile,
+                    expectedDurationSec = actualDurationSec,
+                    fadeSec = AudioMath.clampedFadeDuration(fadeSec, actualDurationSec),
+                    route = "multi_stream_copy",
+                    onProgress = onProgress,
+                )
+            }
+
+            DiagnosticLogger.info(
+                component = "VideoTrimCoordinator",
+                event = "multi_stream_copy_success",
+                fields = mapOf(
+                    "segments" to segments.size,
+                    "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                    "output_bytes" to outputFile.length(),
+                    "expected_duration_ms" to (expectedDurationSec * 1000.0).toLong(),
+                    "actual_duration_ms" to (actualDurationSec * 1000.0).toLong(),
                 ),
             )
         } finally {

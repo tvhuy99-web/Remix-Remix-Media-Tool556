@@ -30,7 +30,7 @@ enum class AcousticRoomPreset(val label: String) {
     }
 }
 
-enum class SpatialMotionMode(val label: String) {
+enum class SoundstageMotionMode(val label: String) {
     STATIC("Cố định"),
     ORBIT_360("Quay 360° (8D)"),
     SWAY_FRONT("Lắc sân khấu trước"),
@@ -38,7 +38,7 @@ enum class SpatialMotionMode(val label: String) {
     ;
 
     companion object {
-        fun fromName(value: String?): SpatialMotionMode =
+        fun fromName(value: String?): SoundstageMotionMode =
             entries.firstOrNull { it.name == value } ?: STATIC
     }
 }
@@ -84,7 +84,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 1.0f,
             externalization = 0.65f,
             sourceRadiusM = 0.35f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.OFF,
             layerPoses = mapOf(
                 SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 40f, elevationDeg = 4f, distanceM = 1.25f, reverbSend = 0.45f),
@@ -110,7 +110,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 1.05f,
             externalization = 0.60f,
             sourceRadiusM = 0.30f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.OFF,
             layerPoses = mapOf(
                 SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 30f, elevationDeg = 6f, distanceM = 1.05f, gainDb = 1.5f, reverbSend = 0.30f),
@@ -136,7 +136,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 1.05f,
             externalization = 0.78f,
             sourceRadiusM = 0.55f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.CHORUS,
             auxEffectMix = 0.16f,
             layerPoses = mapOf(
@@ -163,7 +163,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 1.0f,
             externalization = 0.75f,
             sourceRadiusM = 0.40f,
-            motionMode = SpatialMotionMode.ORBIT_360,
+            motionMode = SoundstageMotionMode.ORBIT_360,
             motionSpeedHz = 0.08f,
             auxEffect = SpatialAuxEffect.OFF,
         )
@@ -183,7 +183,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 0.92f,
             externalization = 0.85f,
             sourceRadiusM = 0.70f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.OFF,
             layerPoses = mapOf(
                 SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 50f, elevationDeg = 8f, distanceM = 1.8f, reverbSend = 0.65f),
@@ -209,7 +209,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 0.78f,
             externalization = 0.80f,
             sourceRadiusM = 0.55f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.OFF,
         )
         NIGHTCORE -> base.copy(
@@ -228,7 +228,7 @@ enum class SoundstageQuickPreset(val label: String) {
             reverbBrightness = 1.15f,
             externalization = 0.60f,
             sourceRadiusM = 0.35f,
-            motionMode = SpatialMotionMode.STATIC,
+            motionMode = SoundstageMotionMode.STATIC,
             auxEffect = SpatialAuxEffect.OFF,
         )
     }.normalized()
@@ -310,7 +310,7 @@ data class SoundstageConfig(
     val sourceRadiusM: Float = 0.35f,
     val reverbDecayScale: Float = 1.0f,
     val reverbBrightness: Float = 1.0f,
-    val motionMode: SpatialMotionMode = SpatialMotionMode.STATIC,
+    val motionMode: SoundstageMotionMode = SoundstageMotionMode.STATIC,
     val motionSpeedHz: Float = 0.08f,
     val externalization: Float = 0.50f,
     val auxEffect: SpatialAuxEffect = SpatialAuxEffect.OFF,
@@ -435,7 +435,7 @@ object SoundstagePreferences {
             sourceRadiusM = prefs.getFloat("source_radius_m", 0.35f),
             reverbDecayScale = prefs.getFloat("reverb_decay_scale", 1.0f),
             reverbBrightness = prefs.getFloat("reverb_brightness", 1.0f),
-            motionMode = SpatialMotionMode.fromName(prefs.getString("motion_mode", null)),
+            motionMode = SoundstageMotionMode.fromName(prefs.getString("motion_mode", null)),
             motionSpeedHz = prefs.getFloat("motion_speed_hz", 0.08f),
             externalization = prefs.getFloat("externalization", 0.50f),
             auxEffect = SpatialAuxEffect.fromName(prefs.getString("aux_effect", null)),

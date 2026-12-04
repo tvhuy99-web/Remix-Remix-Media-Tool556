@@ -79,7 +79,7 @@ import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SoundstageQuickPreset
 import com.aistudio.mediatool.core.spatial.SpatialAuxEffect
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
-import com.aistudio.mediatool.core.spatial.SpatialMotionMode
+import com.aistudio.mediatool.core.spatial.SoundstageMotionMode
 import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
 import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import com.aistudio.mediatool.ui.components.CompactDropdown
@@ -196,7 +196,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     }
 
     DisposableEffect(config.motionMode, isBrirActive) {
-        val wantHeadTracking = !isBrirActive && config.motionMode == SpatialMotionMode.HEAD_TRACKING
+        val wantHeadTracking = !isBrirActive && config.motionMode == SoundstageMotionMode.HEAD_TRACKING
         if (wantHeadTracking) {
             headTracker.start()
         } else {
@@ -720,11 +720,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 if (!isBrirActive) {
                     CompactDropdown(
                         label = "Chuyển động 3D",
-                        values = SpatialMotionMode.entries.map { it.label },
+                        values = SoundstageMotionMode.entries.map { it.label },
                         selectedIndex = config.motionMode.ordinal,
                         onSelected = { idx ->
-                            val nextMotion = SpatialMotionMode.entries[idx]
-                            if (nextMotion == SpatialMotionMode.HEAD_TRACKING && !headTracker.isAvailable) {
+                            val nextMotion = SoundstageMotionMode.entries[idx]
+                            if (nextMotion == SoundstageMotionMode.HEAD_TRACKING && !headTracker.isAvailable) {
                                 Toast.makeText(context, "Thiết bị không có cảm biến xoay", Toast.LENGTH_SHORT).show()
                                 return@CompactDropdown
                             }
@@ -732,7 +732,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (config.motionMode == SpatialMotionMode.ORBIT_360 || config.motionMode == SpatialMotionMode.SWAY_FRONT) {
+                    if (config.motionMode == SoundstageMotionMode.ORBIT_360 || config.motionMode == SoundstageMotionMode.SWAY_FRONT) {
                         val cycleSec = (1f / config.motionSpeedHz.coerceAtLeast(0.02f))
                         AccessibleSliderColumn(
                             label = "Tốc độ chuyển động: ${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
@@ -740,7 +740,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             onValueChange = { updateConfig(config.copy(motionSpeedHz = it)) },
                             valueRange = 0.02f..0.35f,
                         )
-                    } else if (config.motionMode == SpatialMotionMode.HEAD_TRACKING) {
+                    } else if (config.motionMode == SoundstageMotionMode.HEAD_TRACKING) {
                         OutlinedButton(
                             onClick = { headTracker.recenter() },
                             modifier = Modifier.fillMaxWidth(),

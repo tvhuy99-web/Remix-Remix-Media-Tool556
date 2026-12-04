@@ -79,7 +79,7 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.20f))
             val speedPitchFilter = buildSpeedPitchAudioFilter(config)
-            val decodeFilterArg = if (speedPitchFilter != null) "-af "$speedPitchFilter" " else ""
+            val decodeFilterArg = if (speedPitchFilter != null) "-af \"$speedPitchFilter\" " else ""
             val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
                 "$decodeFilterArg-ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
             val decodeResult = runFfmpeg(decodeCmd)

@@ -313,8 +313,7 @@ class VideoTrimCoordinator(
             onProgress("Đang ghép nhanh các đoạn video...")
             val concatList = File(workDir, "concat.txt")
             concatList.writeText(
-                partFiles.joinToString("
-") { file ->
+                partFiles.joinToString("\n") { file ->
                     "file '${file.absolutePath.replace("'", "'\''")}'"
                 },
             )

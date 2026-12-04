@@ -117,8 +117,7 @@ fun OtherScreen(navController: NavController) {
         }
     }
 
-    fun applyOtherMedia(uri: Uri, name: String, video: Boolean? = null) {
-        if (video != null) isVideoMode = video
+    fun applyOtherMedia(uri: Uri, name: String) {
         fileUriText = uri.toString()
         fileName = name
         resultPath = null
@@ -131,7 +130,7 @@ fun OtherScreen(navController: NavController) {
     LaunchedEffect(Unit) {
         RecentMediaBuffer.consumePendingHandoff(Route.Other.path)?.let { entry ->
             runCatching { entry.contentUri(context) }.onSuccess { uri ->
-                applyOtherMedia(uri, entry.displayName, entry.isVideo)
+                applyOtherMedia(uri, entry.displayName)
             }
         }
     }
@@ -700,8 +699,8 @@ fun OtherScreen(navController: NavController) {
             RecentMediaQuickButton(
                 enabled = !isProcessing,
                 onSelect = { uri, name ->
-                    val entryIsVideo = RecentMediaBuffer.latest.value?.isVideo
-                    applyOtherMedia(uri, name, entryIsVideo)
+                    RecentMediaBuffer.latest.value?.let { isVideoMode = it.isVideo }
+                    applyOtherMedia(uri, name)
                 },
             )
 

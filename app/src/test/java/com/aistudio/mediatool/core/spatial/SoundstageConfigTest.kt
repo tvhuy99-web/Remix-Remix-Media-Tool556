@@ -76,7 +76,7 @@ class SoundstageConfigTest {
             sourceRadiusM = 5.0f,
             reverbDecayScale = 0.1f,
             reverbBrightness = 3.0f,
-            motionMode = SpatialMotionMode.ORBIT_360,
+            motionMode = SoundstageMotionMode.ORBIT_360,
             motionSpeedHz = 2.0f,
             layerPoses = mapOf(
                 SoundstageLayer.VOCALS to LayerSpatialPose(reverbSend = -1.0f),
@@ -90,7 +90,7 @@ class SoundstageConfigTest {
         assertEquals(0f, raw.poseFor(SoundstageLayer.VOCALS).reverbSend, 0f)
         assertEquals(0.25f, raw.poseFor(SoundstageLayer.BASS).reverbSend, 0f)
         assertEquals(AcousticRoomPreset.CLUB_STAGE, AcousticRoomPreset.fromName("CLUB_STAGE"))
-        assertEquals(SpatialMotionMode.HEAD_TRACKING, SpatialMotionMode.fromName("HEAD_TRACKING"))
+        assertEquals(SoundstageMotionMode.HEAD_TRACKING, SoundstageMotionMode.fromName("HEAD_TRACKING"))
     }
 
     @Test
@@ -103,7 +103,7 @@ class SoundstageConfigTest {
         assertEquals(SpatialAuxEffect.CHORUS, live.auxEffect)
 
         val orbit = SoundstageQuickPreset.ORBIT_8D.applyTo(base)
-        assertEquals(SpatialMotionMode.ORBIT_360, orbit.motionMode)
+        assertEquals(SoundstageMotionMode.ORBIT_360, orbit.motionMode)
 
         val clamped = SoundstageConfig(externalization = 5f, auxEffectMix = 2f).normalized()
         assertEquals(1f, clamped.externalization, 0f)

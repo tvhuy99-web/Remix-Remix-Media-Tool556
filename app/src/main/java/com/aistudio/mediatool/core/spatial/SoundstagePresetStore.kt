@@ -17,6 +17,7 @@ data class SavedSoundstagePreset(
         customSofaPath = current.customSofaPath,
         brirPreset = current.brirPreset,
         customBrirPath = current.customBrirPath,
+        selectedBrirRoomId = current.selectedBrirRoomId,
         headphoneEqPreset = current.headphoneEqPreset,
         customEqPath = current.customEqPath,
     ).normalized()

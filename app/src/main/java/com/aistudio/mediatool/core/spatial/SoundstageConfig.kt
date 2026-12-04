@@ -5,7 +5,8 @@ import java.io.File
 import kotlin.math.pow
 
 enum class SoundstageMode(val label: String) {
-    FULL_MIX("Toàn bản nhạc"),
+    FULL_MIX("Toàn bản nhạc (3D tự do)"),
+    BRIR_ROOM("Phòng thu thật (BRIR)"),
     MULTI_LAYER("Đa lớp"),
     MULTI_SPEAKER("Phòng nhiều loa (tối đa 6 loa)"),
     ;
@@ -344,6 +345,7 @@ data class SoundstageConfig(
     val customSofaPath: String? = null,
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
     val customBrirPath: String? = null,
+    val selectedBrirRoomId: String? = null,
     val headphoneEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF,
     val customEqPath: String? = null,
     val sourceRadiusM: Float = 0.35f,
@@ -380,6 +382,7 @@ data class SoundstageConfig(
             trebleBoostDb = finite(trebleBoostDb, 0.0f).coerceIn(-6f, 6f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
+            selectedBrirRoomId = selectedBrirRoomId?.trim()?.takeIf(String::isNotEmpty),
             customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
             layerPoses = layerPoses.mapValues { (_, pose) -> pose.normalized() },
         )
@@ -428,17 +431,21 @@ data class SoundstageConfig(
 object BrirAssetStore {
     fun resolveBrirPath(context: Context, config: SoundstageConfig): String? {
         val v = config.normalized()
-        return when (v.brirPreset) {
+        if (v.mode != SoundstageMode.BRIR_ROOM) return null
+        v.selectedBrirRoomId?.let { roomId ->
+            BrirRoomStore.resolveFilePath(context, roomId)?.let { return it }
+        }
+        val legacyPath = when (v.brirPreset) {
             BundledBrirPreset.NONE -> null
             BundledBrirPreset.CUSTOM -> v.customBrirPath?.takeIf { File(it).isFile }
-            else -> {
-                val assetName = v.brirPreset.assetFileName ?: return null
-                materializeBundledBrir(context.applicationContext, assetName)?.absolutePath
-            }
+            else -> v.brirPreset.assetFileName?.let { materializeBundledBrir(context.applicationContext, it)?.absolutePath }
         }
+        if (legacyPath != null) return legacyPath
+        val firstRoom = BrirRoomStore.loadAll(context).firstOrNull() ?: return null
+        return BrirRoomStore.resolveFile(context, firstRoom)?.absolutePath
     }
 
-    private fun materializeBundledBrir(context: Context, assetFileName: String): File? = runCatching {
+    internal fun materializeBundledBrir(context: Context, assetFileName: String): File? = runCatching {
         val dir = File(context.filesDir, "brir_bundled").apply { mkdirs() }
         val target = File(dir, assetFileName)
         if (!target.isFile || target.length() == 0L) {
@@ -455,8 +462,17 @@ object SoundstagePreferences {
 
     fun load(context: Context): SoundstageConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawMode = SoundstageMode.fromName(prefs.getString("mode", null))
+        val rawBrirPreset = BundledBrirPreset.fromName(prefs.getString("brir_preset", null))
+        val migratedMode = if (rawMode == SoundstageMode.FULL_MIX && rawBrirPreset != BundledBrirPreset.NONE) {
+            SoundstageMode.BRIR_ROOM
+        } else {
+            rawMode
+        }
+        val savedRoomId = prefs.getString("selected_brir_room_id", null)
+            ?: rawBrirPreset.takeIf { it.assetFileName != null }?.let { "builtin_${it.name.lowercase()}" }
         return SoundstageConfig(
-            mode = SoundstageMode.fromName(prefs.getString("mode", null)),
+            mode = migratedMode,
             enabled = prefs.getBoolean("enabled", true),
             widthPercent = prefs.getFloat("width_percent", 100f),
             elevationDeg = prefs.getFloat("elevation_deg", 0f),
@@ -467,8 +483,9 @@ object SoundstagePreferences {
             preserveBass = prefs.getBoolean("preserve_bass", true),
             hoaOrder = HoaOrder.fromOrder(prefs.getInt("hoa_order", 2)),
             customSofaPath = prefs.getString("custom_sofa_path", null),
-            brirPreset = BundledBrirPreset.fromName(prefs.getString("brir_preset", null)),
+            brirPreset = rawBrirPreset,
             customBrirPath = prefs.getString("custom_brir_path", null),
+            selectedBrirRoomId = savedRoomId,
             headphoneEqPreset = HeadphoneEqPreset.fromName(prefs.getString("headphone_eq_preset", null)),
             customEqPath = prefs.getString("custom_eq_path", null),
             sourceRadiusM = prefs.getFloat("source_radius_m", 0.35f),
@@ -563,6 +580,8 @@ object SoundstagePreferences {
                 else putString("custom_sofa_path", v.customSofaPath)
                 if (v.customBrirPath == null) remove("custom_brir_path")
                 else putString("custom_brir_path", v.customBrirPath)
+                if (v.selectedBrirRoomId == null) remove("selected_brir_room_id")
+                else putString("selected_brir_room_id", v.selectedBrirRoomId)
                 if (v.customEqPath == null) remove("custom_eq_path")
                 else putString("custom_eq_path", v.customEqPath)
             }

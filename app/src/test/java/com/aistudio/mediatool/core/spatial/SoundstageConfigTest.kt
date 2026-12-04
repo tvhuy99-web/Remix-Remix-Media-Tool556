@@ -156,4 +156,13 @@ class SoundstageConfigTest {
         assertEquals(2.5f, imported.config.bassBoostDb, 1e-4f)
         assertEquals(AcousticRoomPreset.CONCERT_HALL, imported.config.roomPreset)
     }
+
+    @Test
+    fun brirRoomModeAndLibraryRoundTripWorkCleanly() {
+        assertEquals(SoundstageMode.BRIR_ROOM, SoundstageMode.fromName("BRIR_ROOM"))
+        val defaults = BrirRoomStore.defaultRooms()
+        assertEquals(4, defaults.size)
+        val roundTripped = BrirRoomStore.fromJsonArray(BrirRoomStore.toJsonArray(defaults))
+        assertEquals(defaults, roundTripped)
+    }
 }

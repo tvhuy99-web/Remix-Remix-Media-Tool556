@@ -77,7 +77,9 @@ import com.aistudio.mediatool.core.ml.StemEngineRouter
 import com.aistudio.mediatool.core.ml.StemModelRegistry
 import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
+import com.aistudio.mediatool.core.spatial.BrirRoomStore
 import com.aistudio.mediatool.core.spatial.BundledBrirPreset
+import com.aistudio.mediatool.core.spatial.SavedBrirRoom
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
@@ -161,6 +163,17 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     var renamePresetInput by remember { mutableStateOf("") }
     var pendingExportPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
 
+    var brirRooms by remember { mutableStateOf(BrirRoomStore.loadAll(context)) }
+    var showBrirPickerDialog by remember { mutableStateOf(false) }
+    var showAddBrirDialog by remember { mutableStateOf(false) }
+    var newBrirNameInput by remember { mutableStateOf("") }
+    var pendingAddBrirTempFile by remember { mutableStateOf<File?>(null) }
+    var pendingAddBrirExt by remember { mutableStateOf("wav") }
+    var actionTargetBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
+    var renameTargetBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
+    var renameBrirInput by remember { mutableStateOf("") }
+    var pendingExportBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
+
     var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
     var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
     var speakerSlots by remember { mutableStateOf<List<SoundstageSpeakerSlot>>(emptyList()) }
@@ -182,7 +195,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val isMultiReady = isMultiMode && loadedLayers.isNotEmpty()
     val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers
     val useMultiPlayer = isMultiReady || isSpeakerReady
-    val isBrirActive = config.mode == SoundstageMode.FULL_MIX && config.brirPreset != BundledBrirPreset.NONE
+    val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
 
     fun updateConfig(next: SoundstageConfig) {
         val normalized = next.normalized()
@@ -444,29 +457,94 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     }
 
 
-    val brirPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+    val addBrirFilePicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val dir = File(context.filesDir, "brir_custom").apply { mkdirs() }
-                val target = File(dir, "custom_${System.currentTimeMillis()}.wav")
+                val displayName = DocumentUtils.displayName(context, uri)
+                val ext = displayName.substringAfterLast('.', "wav").lowercase().takeIf { it == "wav" || it == "irs" } ?: "wav"
+                val baseName = displayName.substringBeforeLast('.').trim().take(60)
+                val tmpDir = File(context.cacheDir, "brir_staging").apply { mkdirs() }
+                val temp = File(tmpDir, "stage_${System.currentTimeMillis()}.$ext")
                 context.contentResolver.openInputStream(uri).use { input ->
                     requireNotNull(input) { "Không thể mở tệp BRIR" }
-                    target.outputStream().use(input::copyTo)
+                    temp.outputStream().use(input::copyTo)
                 }
-                require(target.length() >= 44L) { "Tệp BRIR không hợp lệ" }
+                require(temp.length() >= 44L) { "Tệp BRIR không hợp lệ" }
                 withContext(Dispatchers.Main) {
-                    config.customBrirPath?.let(::File)?.delete()
-                    updateConfig(
-                        config.copy(
-                            brirPreset = BundledBrirPreset.CUSTOM,
-                            customBrirPath = target.absolutePath,
-                        ),
-                    )
+                    pendingAddBrirTempFile?.delete()
+                    pendingAddBrirTempFile = temp
+                    pendingAddBrirExt = ext
+                    if (newBrirNameInput.isBlank() && baseName.isNotEmpty()) {
+                        newBrirNameInput = baseName
+                    }
+                    showAddBrirDialog = true
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     Toast.makeText(context, err.message ?: "Tệp BRIR không hợp lệ", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val importBrirLauncher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val displayName = DocumentUtils.displayName(context, uri)
+                val ext = displayName.substringAfterLast('.', "wav").lowercase().takeIf { it == "wav" || it == "irs" } ?: "wav"
+                val baseName = displayName.substringBeforeLast('.').trim().take(60).ifBlank { "Phòng BRIR mới" }
+                val tmpDir = File(context.cacheDir, "brir_staging").apply { mkdirs() }
+                val temp = File(tmpDir, "import_${System.currentTimeMillis()}.$ext")
+                context.contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Không thể mở tệp BRIR" }
+                    temp.outputStream().use(input::copyTo)
+                }
+                try {
+                    BrirRoomStore.addRoom(context, baseName, temp, ext)
+                } finally {
+                    temp.delete()
+                }
+            }.onSuccess { (created, updatedList) ->
+                withContext(Dispatchers.Main) {
+                    brirRooms = updatedList
+                    updateConfig(
+                        config.copy(
+                            mode = SoundstageMode.BRIR_ROOM,
+                            selectedBrirRoomId = created.id,
+                        ),
+                    )
+                    Toast.makeText(context, "Đã nhập phòng ${created.name}", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Tệp BRIR không hợp lệ", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val exportBrirLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/wav"),
+    ) { uri ->
+        val room = pendingExportBrir
+        pendingExportBrir = null
+        if (uri == null || room == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val src = BrirRoomStore.resolveFile(context, room)
+                    ?: error("Không tìm thấy tệp phòng BRIR")
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Không thể ghi tệp BRIR")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Đã xuất ${room.name}", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Không thể xuất phòng BRIR", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -709,12 +787,38 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         if (nextMode != config.mode) {
                             player.pause()
                             multiPlayer.pause()
-                            updateConfig(config.copy(mode = nextMode))
+                            val nextRoomId = if (nextMode == SoundstageMode.BRIR_ROOM) {
+                                config.selectedBrirRoomId?.takeIf { id -> brirRooms.any { it.id == id } }
+                                    ?: brirRooms.firstOrNull()?.id
+                            } else {
+                                config.selectedBrirRoomId
+                            }
+                            updateConfig(
+                                config.copy(
+                                    mode = nextMode,
+                                    selectedBrirRoomId = nextRoomId,
+                                ),
+                            )
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (!isBrirActive) {
+                if (isBrirActive) {
+                    val activeBrirRoom = brirRooms.firstOrNull { it.id == config.selectedBrirRoomId }
+                        ?: brirRooms.firstOrNull()
+                    val activeBrirLabel = activeBrirRoom?.name ?: "Chưa có phòng BRIR"
+                    OutlinedButton(
+                        onClick = { showBrirPickerDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Phòng đo thật (BRIR): $activeBrirLabel")
+                    }
+                    AccessibleSwitchRow(
+                        checked = config.preserveBass,
+                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
+                        text = "Giữ Bass gốc",
+                    )
+                } else {
                     val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
                     OutlinedButton(
                         onClick = { showPresetPickerDialog = true },
@@ -1017,9 +1121,9 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }
 
-            // 3. Phòng nghe
-            ToolSectionCard(title = "Phòng nghe") {
-                if (!isBrirActive) {
+            // 3. Phòng nghe (chỉ dùng cho chế độ OpenAL Soft)
+            if (!isBrirActive) {
+                ToolSectionCard(title = "Phòng nghe") {
                     CompactDropdown(
                         label = "Không gian",
                         values = AcousticRoomPreset.entries.map { it.label },
@@ -1055,12 +1159,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             valueRange = 0f..1f,
                         )
                     }
+                    AccessibleSwitchRow(
+                        checked = config.preserveBass,
+                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
+                        text = "Giữ Bass gốc",
+                    )
                 }
-                AccessibleSwitchRow(
-                    checked = config.preserveBass,
-                    onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                    text = "Giữ Bass gốc",
-                )
             }
 
             // 4. Tốc độ, tông & âm sắc (thời gian thực)
@@ -1106,29 +1210,6 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 },
             ) {
                 if (showAdvanced) {
-                    if (config.mode == SoundstageMode.FULL_MIX) {
-                        CompactDropdown(
-                            label = "BRIR phòng thật",
-                            values = BundledBrirPreset.entries.map { it.label },
-                            selectedIndex = config.brirPreset.ordinal,
-                            onSelected = { idx ->
-                                val selected = BundledBrirPreset.entries[idx]
-                                updateConfig(config.copy(brirPreset = selected))
-                                if (selected == BundledBrirPreset.CUSTOM && config.customBrirPath == null) {
-                                    brirPicker.launch(arrayOf("audio/*", "*/*"))
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (config.brirPreset == BundledBrirPreset.CUSTOM) {
-                            OutlinedButton(
-                                onClick = { brirPicker.launch(arrayOf("audio/*", "*/*")) },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(if (config.customBrirPath == null) "Chọn tệp BRIR (.wav/.irs)" else "Đổi tệp BRIR (.wav/.irs)")
-                            }
-                        }
-                    }
                     CompactDropdown(
                         label = "Bù tai nghe (EQ)",
                         values = HeadphoneEqPreset.entries.map { it.label },
@@ -1183,6 +1264,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                                     mode = config.mode,
                                     customSofaPath = config.customSofaPath,
                                     customBrirPath = config.customBrirPath,
+                                    selectedBrirRoomId = config.selectedBrirRoomId,
                                     customEqPath = config.customEqPath,
                                 ),
                             )
@@ -1334,7 +1416,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         onClick = {
                             actionTargetPreset = null
                             pendingExportPreset = target
-                            val safeName = target.name.replace(Regex("[^\p{L}\p{N}_-]+"), "_").trim('_').ifBlank { "preset_3d" }
+                            val safeName = target.name.replace(Regex("[^\\p{L}\\p{N}_-]+"), "_").trim('_').ifBlank { "preset_3d" }
                             exportPresetLauncher.launch("$safeName.json")
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -1394,6 +1476,252 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             },
             dismissButton = {
                 TextButton(onClick = { renameTargetPreset = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    if (showBrirPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showBrirPickerDialog = false },
+            title = { Text("Chọn phòng đo thật (BRIR)") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Chạm để áp dụng · Nhấn giữ vào tên để đổi tên, xóa, xuất hoặc nhập",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val effectiveRoomId = config.selectedBrirRoomId?.takeIf { id -> brirRooms.any { it.id == id } }
+                        ?: brirRooms.firstOrNull()?.id
+                    brirRooms.forEach { room ->
+                        val isSelected = room.id == effectiveRoomId
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClickLabel = "Chọn phòng BRIR ${room.name}",
+                                    onLongClickLabel = "Tùy chọn đổi tên, xóa, xuất, nhập cho ${room.name}",
+                                    onClick = {
+                                        updateConfig(
+                                            config.copy(
+                                                mode = SoundstageMode.BRIR_ROOM,
+                                                selectedBrirRoomId = room.id,
+                                            ),
+                                        )
+                                        showBrirPickerDialog = false
+                                    },
+                                    onLongClick = {
+                                        actionTargetBrir = room
+                                    },
+                                ),
+                        ) {
+                            Text(
+                                text = room.name,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            )
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            newBrirNameInput = ""
+                            pendingAddBrirTempFile?.delete()
+                            pendingAddBrirTempFile = null
+                            showAddBrirDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("+ Thêm mới")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showBrirPickerDialog = false }) {
+                    Text("Đóng")
+                }
+            },
+        )
+    }
+
+    if (showAddBrirDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingAddBrirTempFile?.delete()
+                pendingAddBrirTempFile = null
+                showAddBrirDialog = false
+            },
+            title = { Text("Thêm phòng BRIR mới") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newBrirNameInput,
+                        onValueChange = { newBrirNameInput = it },
+                        label = { Text("Tên phòng BRIR") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = { addBrirFilePicker.launch(arrayOf("audio/*", "*/*")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (pendingAddBrirTempFile == null) {
+                                "Chọn tệp BRIR (.wav/.irs)"
+                            } else {
+                                "Đã chọn tệp (.$pendingAddBrirExt) · Chạm để đổi"
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val temp = pendingAddBrirTempFile
+                        if (temp == null || !temp.isFile) {
+                            Toast.makeText(context, "Vui lòng chọn tệp BRIR (.wav/.irs)", Toast.LENGTH_SHORT).show()
+                            return@TextButton
+                        }
+                        runCatching { BrirRoomStore.addRoom(context, newBrirNameInput, temp, pendingAddBrirExt) }
+                            .onSuccess { (created, updatedList) ->
+                                temp.delete()
+                                pendingAddBrirTempFile = null
+                                brirRooms = updatedList
+                                updateConfig(
+                                    config.copy(
+                                        mode = SoundstageMode.BRIR_ROOM,
+                                        selectedBrirRoomId = created.id,
+                                    ),
+                                )
+                                showAddBrirDialog = false
+                                showBrirPickerDialog = false
+                                Toast.makeText(context, "Đã thêm phòng ${created.name}", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Không thể thêm phòng BRIR", Toast.LENGTH_SHORT).show()
+                            }
+                    },
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingAddBrirTempFile?.delete()
+                        pendingAddBrirTempFile = null
+                        showAddBrirDialog = false
+                    },
+                ) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    actionTargetBrir?.let { target ->
+        AlertDialog(
+            onDismissRequest = { actionTargetBrir = null },
+            title = { Text(target.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetBrir = null
+                            renameTargetBrir = target
+                            renameBrirInput = target.name
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Đổi tên")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetBrir = null
+                            val updated = BrirRoomStore.deleteRoom(context, target.id)
+                            brirRooms = updated
+                            if (config.selectedBrirRoomId == target.id) {
+                                updateConfig(config.copy(selectedBrirRoomId = updated.firstOrNull()?.id))
+                            }
+                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Xóa")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetBrir = null
+                            pendingExportBrir = target
+                            val safeName = target.name.replace(Regex("[^\\p{L}\\p{N}_-]+"), "_").trim('_').ifBlank { "phong_brir" }
+                            val ext = BrirRoomStore.exportExtension(target)
+                            exportBrirLauncher.launch("$safeName.$ext")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Xuất")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTargetBrir = null
+                            showBrirPickerDialog = false
+                            importBrirLauncher.launch(arrayOf("audio/*", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Nhập")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { actionTargetBrir = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    renameTargetBrir?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTargetBrir = null },
+            title = { Text("Đổi tên phòng BRIR") },
+            text = {
+                OutlinedTextField(
+                    value = renameBrirInput,
+                    onValueChange = { renameBrirInput = it },
+                    label = { Text("Tên mới") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        runCatching { BrirRoomStore.renameRoom(context, target.id, renameBrirInput) }
+                            .onSuccess { updatedList ->
+                                brirRooms = updatedList
+                                renameTargetBrir = null
+                                Toast.makeText(context, "Đã đổi tên phòng BRIR", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                            }
+                    },
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTargetBrir = null }) {
                     Text("Hủy")
                 }
             },

@@ -8,7 +8,6 @@ import android.net.Uri
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.RandomAccessFile
@@ -164,11 +163,22 @@ class MultiLayerAudioPlayer(
                     continue
                 }
                 val uri = Uri.parse(slot.sourceUriText)
-                val saf = FFmpegKitConfig.getSafParameterForRead(context, uri) ?: return@withContext false
                 val localRaw = File(workDir, "src_${slot.id}.bin")
                 val pcm = File(workDir, "spk_${index}_${slot.id}.f32")
                 try {
-                    mediaEngine.materializeInput(saf, localRaw)
+                    val copied = runCatching {
+                        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                            File(uri.path!!).inputStream().use { input ->
+                                localRaw.outputStream().buffered().use { out -> input.copyTo(out) }
+                            }
+                        } else {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                localRaw.outputStream().buffered().use { out -> input.copyTo(out) }
+                            } ?: error("Không thể mở tệp loa")
+                        }
+                        localRaw.isFile && localRaw.length() > 0L
+                    }.getOrDefault(false)
+                    if (!copied) return@withContext false
                     val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
                     val session = FFmpegKit.execute(cmd)
                     if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {

@@ -103,6 +103,13 @@ object SoundstagePresetStore {
             updated
         }
 
+    fun restoreDefaults(context: Context): List<SavedSoundstagePreset> =
+        synchronized(lock) {
+            val defaults = defaultPresets()
+            saveLocked(storeFile(context), defaults)
+            defaults
+        }
+
     fun importPreset(context: Context, jsonText: String): Pair<SavedSoundstagePreset, List<SavedSoundstagePreset>> =
         synchronized(lock) {
             val imported = importFromJson(jsonText)

@@ -5,7 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.annotation.OptIn
+import androidx.annotation.OptIn as AndroidxOptIn
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -78,7 +78,6 @@ import com.aistudio.mediatool.core.ml.StemModelRegistry
 import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BrirRoomStore
-import com.aistudio.mediatool.core.spatial.BundledBrirPreset
 import com.aistudio.mediatool.core.spatial.SavedBrirRoom
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
@@ -89,7 +88,6 @@ import com.aistudio.mediatool.core.spatial.SoundstageExporter
 import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
-import com.aistudio.mediatool.core.spatial.SoundstageQuickPreset
 import com.aistudio.mediatool.core.spatial.SoundstageSpeakerSlot
 import com.aistudio.mediatool.core.spatial.SpeakerPositionPreset
 import com.aistudio.mediatool.core.spatial.SpatialAuxEffect
@@ -115,7 +113,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(UnstableApi::class, ExperimentalFoundationApi::class)
+@AndroidxOptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val context = LocalContext.current
@@ -1370,6 +1369,17 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             )
                         }
                     }
+                    if (presets.isEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                presets = SoundstagePresetStore.restoreDefaults(context)
+                                Toast.makeText(context, "Đã khôi phục Preset mặc định", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Khôi phục danh sách mặc định")
+                        }
+                    }
                     FilledTonalButton(
                         onClick = {
                             newPresetNameInput = ""
@@ -1572,6 +1582,19 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                             )
+                        }
+                    }
+                    if (brirRooms.isEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                val restored = BrirRoomStore.restoreDefaults(context)
+                                brirRooms = restored
+                                updateConfig(config.copy(selectedBrirRoomId = restored.firstOrNull()?.id))
+                                Toast.makeText(context, "Đã khôi phục 4 phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Khôi phục 4 phòng mặc định")
                         }
                     }
                     FilledTonalButton(

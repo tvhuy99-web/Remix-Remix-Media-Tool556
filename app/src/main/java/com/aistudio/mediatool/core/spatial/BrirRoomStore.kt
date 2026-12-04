@@ -101,6 +101,13 @@ object BrirRoomStore {
             updated
         }
 
+    fun restoreDefaults(context: Context): List<SavedBrirRoom> =
+        synchronized(lock) {
+            val defaults = defaultRooms()
+            saveLocked(storeFile(context), defaults)
+            defaults
+        }
+
     fun resolveFile(context: Context, room: SavedBrirRoom): File? {
         room.filePath?.let { path ->
             val f = File(path)

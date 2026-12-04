@@ -6,7 +6,6 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.annotation.OptIn
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -361,6 +360,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }
 
+            val isBrirActive = config.brirPreset != BundledBrirPreset.NONE
+
             // 2. Sân khấu
             ToolSectionCard(title = "Sân khấu") {
                 AccessibleSliderColumn(
@@ -369,12 +370,14 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     onValueChange = { updateConfig(config.copy(widthPercent = it)) },
                     valueRange = 0f..150f,
                 )
-                AccessibleSliderColumn(
-                    label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
-                    value = config.elevationDeg,
-                    onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
-                    valueRange = -45f..45f,
-                )
+                if (!isBrirActive) {
+                    AccessibleSliderColumn(
+                        label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
+                        value = config.elevationDeg,
+                        onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
+                        valueRange = -45f..45f,
+                    )
+                }
                 AccessibleSliderColumn(
                     label = "Trái / Phải: ${formatSignedDeg(config.azimuthDeg)}",
                     value = config.azimuthDeg,
@@ -391,22 +394,24 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
             // 3. Phòng nghe
             ToolSectionCard(title = "Phòng nghe") {
-                CompactDropdown(
-                    label = "Không gian",
-                    values = AcousticRoomPreset.entries.map { it.label },
-                    selectedIndex = config.roomPreset.ordinal,
-                    onSelected = { idx ->
-                        updateConfig(config.copy(roomPreset = AcousticRoomPreset.entries[idx]))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (config.roomPreset != AcousticRoomPreset.OFF) {
-                    AccessibleSliderColumn(
-                        label = "Độ vang: ${(config.roomWet * 100f).roundToInt()}%",
-                        value = config.roomWet,
-                        onValueChange = { updateConfig(config.copy(roomWet = it)) },
-                        valueRange = 0f..1f,
+                if (!isBrirActive) {
+                    CompactDropdown(
+                        label = "Không gian",
+                        values = AcousticRoomPreset.entries.map { it.label },
+                        selectedIndex = config.roomPreset.ordinal,
+                        onSelected = { idx ->
+                            updateConfig(config.copy(roomPreset = AcousticRoomPreset.entries[idx]))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    if (config.roomPreset != AcousticRoomPreset.OFF) {
+                        AccessibleSliderColumn(
+                            label = "Độ vang: ${(config.roomWet * 100f).roundToInt()}%",
+                            value = config.roomWet,
+                            onValueChange = { updateConfig(config.copy(roomWet = it)) },
+                            valueRange = 0f..1f,
+                        )
+                    }
                 }
                 AccessibleSwitchRow(
                     checked = config.preserveBass,
@@ -416,25 +421,17 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             }
 
             // 4. Nâng cao (thu gọn mặc định)
-            ToolSectionCard(title = "") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showAdvanced = !showAdvanced }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Nâng cao",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Icon(
-                        imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = if (showAdvanced) "Thu gọn Nâng cao" else "Mở Nâng cao",
-                    )
-                }
+            ToolSectionCard(
+                title = "Nâng cao",
+                trailing = {
+                    IconButton(onClick = { showAdvanced = !showAdvanced }) {
+                        Icon(
+                            imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (showAdvanced) "Thu gọn Nâng cao" else "Mở Nâng cao",
+                        )
+                    }
+                },
+            ) {
                 if (showAdvanced) {
                     CompactDropdown(
                         label = "BRIR phòng thật",
@@ -457,15 +454,17 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             Text(if (config.customBrirPath == null) "Chọn tệp BRIR (.wav/.irs)" else "Đổi tệp BRIR (.wav/.irs)")
                         }
                     }
-                    CompactDropdown(
-                        label = "Độ chính xác phòng",
-                        values = HoaOrder.entries.map { it.label },
-                        selectedIndex = HoaOrder.entries.indexOf(config.hoaOrder).coerceAtLeast(0),
-                        onSelected = { idx ->
-                            updateConfig(config.copy(hoaOrder = HoaOrder.entries[idx]))
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (!isBrirActive) {
+                        CompactDropdown(
+                            label = "Độ chính xác phòng",
+                            values = HoaOrder.entries.map { it.label },
+                            selectedIndex = HoaOrder.entries.indexOf(config.hoaOrder).coerceAtLeast(0),
+                            onSelected = { idx ->
+                                updateConfig(config.copy(hoaOrder = HoaOrder.entries[idx]))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

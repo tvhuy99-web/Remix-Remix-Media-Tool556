@@ -370,7 +370,7 @@ class SpectrogramOnnxSeparator(
                 report = qualityReport,
                 analysisElapsedMs = SystemClock.elapsedRealtime() - qualityStartedAt,
             )
-            val outputFilterArgs = StemPcmToolkit.buildOutputFilterArguments(qualityReport.sharedGainDb)
+            val outputFilterArgs = StemPcmToolkit.buildOutputFilterArguments(sharedGainDb = qualityReport.sharedGainDb)
 
             checkpoint("spec_onnx_encoding", 0.88f)
             emit(SeparationState.Progress(0.88f))

@@ -4,8 +4,11 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
+import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.RandomAccessFile
@@ -28,9 +31,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Sample-accurate multi-stem real-time 3D player.
- * Decodes 2 or 4 stems to cached 48 kHz stereo float32 PCM and feeds lockstep 512-frame blocks
- * into MultiSpatialSessionHandle -> AudioTrack (0 ms inter-stem drift).
+ * Sample-accurate multi-object real-time 3D player.
+ * Supports both 2/4-stem separation layers AND up to 6 independent user-chosen speakers
+ * (with different durations and optional per-speaker looping).
  */
 class MultiLayerAudioPlayer(
     private val context: Context,
@@ -40,10 +43,14 @@ class MultiLayerAudioPlayer(
         val layer: SoundstageLayer,
         val sourceFile: File,
         val pcmFile: File,
+        val frames: Long = 0L,
+        val speakerId: String? = null,
+        val sourceUriText: String? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val desiredConfig = AtomicReference(initialConfig.normalized())
+    private val customSpeakerPoses = AtomicReference<List<LayerSpatialPose>?>(null)
     @Volatile private var desiredYawDeg = 0f
     @Volatile private var desiredPitchDeg = 0f
     private val playing = AtomicBoolean(false)
@@ -69,6 +76,10 @@ class MultiLayerAudioPlayer(
         desiredConfig.set(config.normalized())
     }
 
+    fun updateSpeakerPoses(poses: List<LayerSpatialPose>?) {
+        customSpeakerPoses.set(poses?.map { it.normalized() })
+    }
+
     fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
         desiredYawDeg = yawDeg
         desiredPitchDeg = pitchDeg
@@ -77,6 +88,7 @@ class MultiLayerAudioPlayer(
     suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = withContext(Dispatchers.IO) {
         stopPlayback()
         cleanupCache()
+        customSpeakerPoses.set(null)
         if (stems.isEmpty()) return@withContext false
 
         val decodeTaskId = "soundstage_decode_${System.currentTimeMillis()}"
@@ -100,7 +112,7 @@ class MultiLayerAudioPlayer(
                 }
                 val frames = pcm.length() / BYTES_PER_FRAME
                 if (frames < minFrames) minFrames = frames
-                decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm)
+                decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames)
             }
 
             if (minFrames <= 0L || minFrames == Long.MAX_VALUE) {
@@ -115,6 +127,86 @@ class MultiLayerAudioPlayer(
             true
         } finally {
             MediaProcessingForegroundController.release(context, decodeTaskId, "decode_finished")
+        }
+    }
+
+    /**
+     * Loads up to 6 independent user-chosen audio/video URIs for Multi-Speaker Room mode.
+     * Reuses already-decoded PCM cache files for unchanged speaker URIs so adding/removing a
+     * speaker stays fast.
+     */
+    suspend fun loadSpeakers(
+        speakers: List<SoundstageSpeakerSlot>,
+        mediaEngine: MediaEngine,
+    ): Boolean = withContext(Dispatchers.IO) {
+        stopPlayback()
+        if (speakers.isEmpty()) {
+            cleanupCache()
+            customSpeakerPoses.set(emptyList())
+            return@withContext true
+        }
+
+        val decodeTaskId = "soundstage_speakers_${System.currentTimeMillis()}"
+        MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp loa cho Phòng 3D")
+        try {
+            val existingById = loadedTracks.associateBy { it.speakerId }
+            val workDir = cacheDir?.takeIf { it.isDirectory }
+                ?: File(context.cacheDir, "soundstage_speakers_${System.currentTimeMillis()}").apply { mkdirs() }
+                    .also { cacheDir = it }
+
+            val decoded = mutableListOf<LoadedStemTrack>()
+            var maxFrames = 0L
+            for ((index, slot) in speakers.take(MAX_SPEAKERS).withIndex()) {
+                val cached = existingById[slot.id]
+                if (cached != null && cached.sourceUriText == slot.sourceUriText && cached.pcmFile.isFile && cached.frames > 0L) {
+                    decoded += cached
+                    if (cached.frames > maxFrames) maxFrames = cached.frames
+                    continue
+                }
+                val uri = Uri.parse(slot.sourceUriText)
+                val saf = FFmpegKitConfig.getSafParameterForRead(context, uri) ?: return@withContext false
+                val localRaw = File(workDir, "src_${slot.id}.bin")
+                val pcm = File(workDir, "spk_${index}_${slot.id}.f32")
+                try {
+                    mediaEngine.materializeInput(saf, localRaw)
+                    val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
+                    val session = FFmpegKit.execute(cmd)
+                    if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
+                        pcm.delete()
+                        return@withContext false
+                    }
+                    val frames = pcm.length() / BYTES_PER_FRAME
+                    if (frames > maxFrames) maxFrames = frames
+                    decoded += LoadedStemTrack(
+                        layer = SoundstageLayer.OTHER,
+                        sourceFile = pcm,
+                        pcmFile = pcm,
+                        frames = frames,
+                        speakerId = slot.id,
+                        sourceUriText = slot.sourceUriText,
+                    )
+                } finally {
+                    localRaw.delete()
+                }
+            }
+
+            if (decoded.isEmpty() || maxFrames <= 0L) {
+                return@withContext false
+            }
+
+            val keepPcmPaths = decoded.map { it.pcmFile.absolutePath }.toSet()
+            workDir.listFiles()?.forEach { f ->
+                if (f.absolutePath !in keepPcmPaths) f.delete()
+            }
+
+            loadedTracks = decoded
+            totalFrames = maxFrames
+            customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
+            _positionMs.value = 0L
+            _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+            true
+        } finally {
+            MediaProcessingForegroundController.release(context, decodeTaskId, "speakers_decode_finished")
         }
     }
 
@@ -162,6 +254,38 @@ class MultiLayerAudioPlayer(
         cacheDir = null
     }
 
+    private fun readTrackBlock(
+        raf: RandomAccessFile,
+        trackFrames: Long,
+        startFrame: Long,
+        framesToRead: Int,
+        loop: Boolean,
+        rawBytes: ByteArray,
+        dstFlat: FloatArray,
+        dstFloatOffset: Int,
+    ) {
+        if (trackFrames <= 0L || framesToRead <= 0) return
+        var filled = 0
+        var cursor = if (loop) startFrame % trackFrames else startFrame
+        while (filled < framesToRead) {
+            if (cursor >= trackFrames) {
+                if (!loop) break
+                cursor %= trackFrames
+            }
+            val want = minOf((framesToRead - filled).toLong(), trackFrames - cursor).toInt()
+            if (want <= 0) break
+            val bytes = want * BYTES_PER_FRAME
+            raf.seek(cursor * BYTES_PER_FRAME)
+            raf.readFully(rawBytes, 0, bytes)
+            val fb = ByteBuffer.wrap(rawBytes, 0, bytes)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asFloatBuffer()
+            fb.get(dstFlat, dstFloatOffset + filled * 2, want * 2)
+            filled += want
+            cursor += want
+        }
+    }
+
     private fun startPlaybackLoop() {
         val tracks = loadedTracks
         if (tracks.isEmpty()) return
@@ -193,6 +317,7 @@ class MultiLayerAudioPlayer(
                 .build()
 
             var appliedConfig = desiredConfig.get()
+            var appliedCustomPoses = customSpeakerPoses.get()
             var appliedYaw = 0f
             var appliedPitch = 0f
             var activeSofa = appliedConfig.customSofaPath
@@ -219,15 +344,22 @@ class MultiLayerAudioPlayer(
                 sofaPath = activeSofa,
             )
 
-            fun pushAllParams(cfg: SoundstageConfig) {
+            fun currentPoseFor(idx: Int, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?): LayerSpatialPose {
+                if (custom != null && idx in custom.indices) return custom[idx]
+                return cfg.poseFor(tracks[idx].layer)
+            }
+
+            fun pushAllParams(cfg: SoundstageConfig, custom: List<LayerSpatialPose>?) {
                 nativeSession.updateGlobal(cfg)
-                tracks.forEachIndexed { idx, track ->
-                    nativeSession.updateObject(idx, cfg.poseFor(track.layer))
+                tracks.forEachIndexed { idx, _ ->
+                    nativeSession.updateObject(idx, currentPoseFor(idx, cfg, custom))
                 }
-                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb))
+                nativeSession.setHeadphoneEq(
+                    HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb),
+                )
                 applyAudioTrackPlaybackParams(cfg)
             }
-            pushAllParams(appliedConfig)
+            pushAllParams(appliedConfig, appliedCustomPoses)
 
             val files = tracks.map { RandomAccessFile(it.pcmFile, "r") }
             val rawBytes = ByteArray(BLOCK_FRAMES * BYTES_PER_FRAME)
@@ -273,8 +405,10 @@ class MultiLayerAudioPlayer(
                         appliedYaw = curYaw
                         appliedPitch = curPitch
                     }
+
                     val target = desiredConfig.get()
-                    if (target != appliedConfig) {
+                    val targetCustom = customSpeakerPoses.get()
+                    if (target != appliedConfig || targetCustom != appliedCustomPoses) {
                         if (target.customSofaPath != activeSofa) {
                             nativeSession.close()
                             activeSofa = target.customSofaPath
@@ -284,20 +418,26 @@ class MultiLayerAudioPlayer(
                                 frameSize = BLOCK_FRAMES,
                                 sofaPath = activeSofa,
                             )
-                            pushAllParams(target)
+                            pushAllParams(target, targetCustom)
                             activeEqPreset = target.headphoneEqPreset
                             activeEqPath = target.customEqPath
+                            activeBassBoostDb = target.bassBoostDb
+                            activeTrebleBoostDb = target.trebleBoostDb
+                            activeSpeed = target.playbackSpeed
+                            activePitch = target.pitchSemitones
                         } else {
                             nativeSession.updateGlobal(target)
-                            tracks.forEachIndexed { idx, track ->
-                                nativeSession.updateObject(idx, target.poseFor(track.layer))
+                            tracks.forEachIndexed { idx, _ ->
+                                nativeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))
                             }
                             if (target.headphoneEqPreset != activeEqPreset ||
                                 target.customEqPath != activeEqPath ||
                                 kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
                                 kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
                             ) {
-                                nativeSession.setHeadphoneEq(HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb))
+                                nativeSession.setHeadphoneEq(
+                                    HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb),
+                                )
                                 activeEqPreset = target.headphoneEqPreset
                                 activeEqPath = target.customEqPath
                                 activeBassBoostDb = target.bassBoostDb
@@ -312,20 +452,25 @@ class MultiLayerAudioPlayer(
                             }
                         }
                         appliedConfig = target
+                        appliedCustomPoses = targetCustom
                     }
 
                     val framesToRead = minOf(BLOCK_FRAMES.toLong(), totalFrames - currentFrame).toInt()
-                    val bytesToRead = framesToRead * BYTES_PER_FRAME
                     Arrays.fill(flatInputs, 0f)
 
                     for (obj in 0 until numObjects) {
-                        val raf = files[obj]
-                        raf.seek(currentFrame * BYTES_PER_FRAME)
-                        raf.readFully(rawBytes, 0, bytesToRead)
-                        val fb = ByteBuffer.wrap(rawBytes, 0, bytesToRead)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .asFloatBuffer()
-                        fb.get(flatInputs, obj * BLOCK_FRAMES * 2, framesToRead * 2)
+                        val trackFrames = tracks[obj].frames.takeIf { it > 0L } ?: totalFrames
+                        val pose = currentPoseFor(obj, appliedConfig, appliedCustomPoses)
+                        readTrackBlock(
+                            raf = files[obj],
+                            trackFrames = trackFrames,
+                            startFrame = currentFrame,
+                            framesToRead = framesToRead,
+                            loop = pose.loop,
+                            rawBytes = rawBytes,
+                            dstFlat = flatInputs,
+                            dstFloatOffset = obj * BLOCK_FRAMES * 2,
+                        )
                     }
 
                     nativeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
@@ -347,6 +492,7 @@ class MultiLayerAudioPlayer(
 
     private companion object {
         const val SAMPLE_RATE = 48_000
+        const val MAX_SPEAKERS = 6
         const val BLOCK_FRAMES = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
         const val BYTES_PER_FRAME = 2 * Float.SIZE_BYTES
     }

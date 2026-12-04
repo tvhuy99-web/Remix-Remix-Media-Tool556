@@ -53,8 +53,8 @@ class SoundstageConfigTest {
             ),
         ).normalized()
         val vocal = cfg.poseFor(SoundstageLayer.VOCALS)
-        assertEquals(45f, vocal.elevationDeg, 0f)
-        assertEquals(-90f, vocal.azimuthDeg, 0f)
+        assertEquals(60f, vocal.elevationDeg, 0f)
+        assertEquals(-120f, vocal.azimuthDeg, 0f)
         assertEquals(5.0f, vocal.distanceM, 0f)
         assertEquals(6f, vocal.gainDb, 0f)
         assertEquals(2.0f, cfg.poseFor(SoundstageLayer.DRUMS).distanceM, 0f)
@@ -127,5 +127,17 @@ class SoundstageConfigTest {
         val toneEq = HeadphoneEqParser.resolveWithTone(HeadphoneEqPreset.OFF, null, 4f, 2f)
         assertEquals(2, toneEq.bands.size)
         assertTrue(toneEq.preampDb < 0f)
+    }
+
+    @Test
+    fun speakerPositionPresetsCoverFull360AndOverhead() {
+        val overhead = SpeakerPositionPreset.OVERHEAD.toPose()
+        assertEquals(80f, overhead.elevationDeg, 0f)
+        val rear = SpeakerPositionPreset.REAR.toPose()
+        assertEquals(180f, rear.azimuthDeg, 0f)
+        val clamped = LayerSpatialPose(elevationDeg = 120f, azimuthDeg = -250f, loop = true).normalized()
+        assertEquals(90f, clamped.elevationDeg, 0f)
+        assertEquals(-180f, clamped.azimuthDeg, 0f)
+        assertTrue(clamped.loop)
     }
 }

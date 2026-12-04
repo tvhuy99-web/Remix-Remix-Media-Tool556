@@ -15,7 +15,7 @@
 namespace {
 
 constexpr const char* kTag = "MediaToolMultiSpatial";
-constexpr int kMaxObjects = 4;
+constexpr int kMaxObjects = 6;
 
 inline float clampF(float v, float lo, float hi, float fb) {
     return mediatool_openal::clampFinite(v, lo, hi, fb);
@@ -613,7 +613,7 @@ private:
     float listenerYawDeg_ = 0.0f;
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
-    float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     MultiGlobalParams global_{};
     ObjectPoseParams objects_[kMaxObjects]{};
@@ -727,8 +727,8 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     if (handle == 0L) return;
     ObjectPoseParams op{};
     op.widthPercent = clampF(widthPercent, 0.0f, 150.0f, 100.0f);
-    op.elevationDeg = clampF(elevationDeg, -45.0f, 45.0f, 0.0f);
-    op.azimuthDeg = clampF(azimuthDeg, -90.0f, 90.0f, 0.0f);
+    op.elevationDeg = clampF(elevationDeg, -60.0f, 90.0f, 0.0f);
+    op.azimuthDeg = clampF(azimuthDeg, -180.0f, 180.0f, 0.0f);
     op.distanceM = clampF(distanceM, 0.8f, 5.0f, 1.5f);
     op.gainDb = clampF(gainDb, -24.0f, 12.0f, 0.0f);
     op.muted = (muted == JNI_TRUE);
@@ -837,6 +837,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jbooleanArray mutesJ,
     jbooleanArray solosJ,
     jfloatArray reverbSendsJ,
+    jbooleanArray loopsJ,
     jfloat eqPreampDb,
     jintArray eqTypesJ,
     jfloatArray eqFreqsJ,
@@ -924,11 +925,33 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
 
     session.reset();
 
-    std::vector<std::ifstream> inputs(static_cast<size_t>(numObjects));
-    for (int i = 0; i < numObjects; ++i) {
-        inputs[static_cast<size_t>(i)].open(paths[static_cast<size_t>(i)], std::ios::binary);
-        if (!inputs[static_cast<size_t>(i)]) return JNI_FALSE;
+    std::vector<bool> loops(static_cast<size_t>(numObjects), false);
+    if (loopsJ) {
+        jboolean* lp = env->GetBooleanArrayElements(loopsJ, nullptr);
+        if (lp) {
+            const int len = std::min<int>(numObjects, env->GetArrayLength(loopsJ));
+            for (int i = 0; i < len; ++i) loops[static_cast<size_t>(i)] = (lp[i] == JNI_TRUE);
+            env->ReleaseBooleanArrayElements(loopsJ, lp, JNI_ABORT);
+        }
     }
+
+    std::vector<std::ifstream> inputs(static_cast<size_t>(numObjects));
+    std::vector<int64_t> objTotalFrames(static_cast<size_t>(numObjects), 0);
+    std::vector<int64_t> objCursorFrames(static_cast<size_t>(numObjects), 0);
+    int64_t maxTotalFrames = 0;
+    constexpr int64_t kBytesPerStereoFrame = static_cast<int64_t>(2 * sizeof(float));
+
+    for (int i = 0; i < numObjects; ++i) {
+        inputs[static_cast<size_t>(i)].open(paths[static_cast<size_t>(i)], std::ios::binary | std::ios::ate);
+        if (!inputs[static_cast<size_t>(i)]) return JNI_FALSE;
+        const std::streampos sz = inputs[static_cast<size_t>(i)].tellg();
+        const int64_t frames = (sz > 0) ? (static_cast<int64_t>(sz) / kBytesPerStereoFrame) : 0;
+        objTotalFrames[static_cast<size_t>(i)] = frames;
+        if (frames > maxTotalFrames) maxTotalFrames = frames;
+        inputs[static_cast<size_t>(i)].seekg(0, std::ios::beg);
+    }
+    if (maxTotalFrames <= 0) return JNI_FALSE;
+
     std::ofstream outFile(jstrToStd(env, outputPathJ), std::ios::binary | std::ios::trunc);
     if (!outFile) return JNI_FALSE;
 
@@ -936,26 +959,44 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     std::vector<float> flatIn(static_cast<size_t>(numObjects) * static_cast<size_t>(blockFrames) * 2u, 0.0f);
     std::vector<float> outBuf(static_cast<size_t>(blockFrames) * 2u, 0.0f);
 
-    while (true) {
+    int64_t renderedFrames = 0;
+    while (renderedFrames < maxTotalFrames) {
         if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
-        int maxFramesRead = 0;
+        const int stepFrames = static_cast<int>(std::min<int64_t>(blockFrames, maxTotalFrames - renderedFrames));
         std::fill(flatIn.begin(), flatIn.end(), 0.0f);
         for (int obj = 0; obj < numObjects; ++obj) {
-            float* dst = flatIn.data() + static_cast<size_t>(obj) * static_cast<size_t>(blockFrames) * 2u;
-            inputs[static_cast<size_t>(obj)].read(
-                reinterpret_cast<char*>(dst),
-                static_cast<std::streamsize>(blockFrames * 2 * sizeof(float))
-            );
-            const int fRead = static_cast<int>(inputs[static_cast<size_t>(obj)].gcount() / static_cast<std::streamsize>(2 * sizeof(float)));
-            if (fRead > maxFramesRead) maxFramesRead = fRead;
+            const size_t uobj = static_cast<size_t>(obj);
+            const int64_t totalObj = objTotalFrames[uobj];
+            if (totalObj <= 0) continue;
+            float* dst = flatIn.data() + uobj * static_cast<size_t>(blockFrames) * 2u;
+            int filled = 0;
+            while (filled < stepFrames) {
+                int64_t cur = objCursorFrames[uobj];
+                if (cur >= totalObj) {
+                    if (!loops[uobj]) break;
+                    inputs[uobj].clear();
+                    inputs[uobj].seekg(0, std::ios::beg);
+                    cur = 0;
+                    objCursorFrames[uobj] = 0;
+                }
+                const int want = static_cast<int>(std::min<int64_t>(stepFrames - filled, totalObj - cur));
+                inputs[uobj].read(
+                    reinterpret_cast<char*>(dst + static_cast<size_t>(filled) * 2u),
+                    static_cast<std::streamsize>(want) * static_cast<std::streamsize>(kBytesPerStereoFrame)
+                );
+                const int got = static_cast<int>(inputs[uobj].gcount() / static_cast<std::streamsize>(kBytesPerStereoFrame));
+                if (got <= 0) break;
+                filled += got;
+                objCursorFrames[uobj] = cur + got;
+            }
         }
-        if (maxFramesRead <= 0) break;
         session.processMultiInterleaved(flatIn.data(), outBuf.data(), blockFrames);
         outFile.write(
             reinterpret_cast<const char*>(outBuf.data()),
-            static_cast<std::streamsize>(maxFramesRead * 2 * sizeof(float))
+            static_cast<std::streamsize>(stepFrames) * static_cast<std::streamsize>(kBytesPerStereoFrame)
         );
         if (!outFile) return JNI_FALSE;
+        renderedFrames += stepFrames;
     }
 
     if (flushTail == JNI_TRUE && gp.enabled && session.hasTail()) {

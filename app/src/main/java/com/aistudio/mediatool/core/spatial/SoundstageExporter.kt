@@ -229,6 +229,65 @@ class SoundstageExporter(
         }
     }.flowOn(Dispatchers.IO)
 
+
+    fun exportMultiSpeakers(
+        tracks: List<MultiLayerAudioPlayer.LoadedStemTrack>,
+        poses: List<LayerSpatialPose>,
+        config: SoundstageConfig,
+    ): Flow<ExportState> = flow {
+        require(tracks.isNotEmpty() && tracks.size == poses.size) { "Chưa có loa nào để xuất" }
+        cancelled.set(false)
+        val taskId = UUID.randomUUID().toString()
+        val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
+            .apply { mkdirs() }
+        val renderedPcm = File(workDir, "rendered_speakers_48k.f32")
+        val ext = SettingsManager.getAudioFormatExt(context)
+        val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_nhieu_loa", ext)
+        var committed = false
+
+        MediaProcessingForegroundController.acquire(context, taskId, "Đang xuất Phòng nhiều loa 3D")
+        try {
+            emit(ExportState.Progress(0.15f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang render Phòng nhiều loa 3D")
+            try {
+                RealtimeSpatialBridge.renderCustomObjects(
+                    inputPcmFiles = tracks.map { it.pcmFile },
+                    poses = poses,
+                    outputPcm = renderedPcm,
+                    config = config,
+                    sampleRate = 48_000,
+                    frameSize = 1_024,
+                    flushTail = true,
+                )
+            } catch (err: IllegalStateException) {
+                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                throw err
+            }
+            coroutineContext.ensureActive()
+
+            emit(ExportState.Progress(0.75f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Phòng nhiều loa 3D")
+            val speedPitch = buildSpeedPitchAudioFilter(config)
+            val afArg = if (speedPitch != null) "-af \"$speedPitch\" " else ""
+            val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "$afArg${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+            val encodeResult = runFfmpeg(encodeCmd)
+            require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
+                "Không thể mã hóa tệp đầu ra nhiều loa"
+            }
+
+            committed = true
+            emit(ExportState.Progress(1f))
+            emit(ExportState.Success(outputFile))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } finally {
+            MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
+            workDir.deleteRecursively()
+            if (!committed) runCatching { outputFile.delete() }
+        }
+    }.flowOn(Dispatchers.IO)
+
     private suspend fun runFfmpeg(command: String): ReturnCode =
         suspendCancellableCoroutine { continuation ->
             val terminal = AtomicBoolean(false)

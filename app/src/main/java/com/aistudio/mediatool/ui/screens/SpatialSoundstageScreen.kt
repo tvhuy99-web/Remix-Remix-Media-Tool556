@@ -77,6 +77,8 @@ import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SoundstageQuickPreset
+import com.aistudio.mediatool.core.spatial.SoundstageSpeakerSlot
+import com.aistudio.mediatool.core.spatial.SpeakerPositionPreset
 import com.aistudio.mediatool.core.spatial.SpatialAuxEffect
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
 import com.aistudio.mediatool.core.spatial.SoundstageMotionMode
@@ -84,6 +86,7 @@ import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
 import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import com.aistudio.mediatool.ui.components.CompactDropdown
 import com.aistudio.mediatool.ui.components.MediaInputCard
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.ui.components.StickyProcessBar
 import com.aistudio.mediatool.ui.components.ToolScaffold
@@ -142,6 +145,10 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
     var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
     var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
+    var speakerSlots by remember { mutableStateOf<List<SoundstageSpeakerSlot>>(emptyList()) }
+    var selectedSpeakerIndex by remember { mutableStateOf(0) }
+    var speakerPickerReplaceIndex by remember { mutableStateOf<Int?>(null) }
+    var isLoadingSpeakers by remember { mutableStateOf(false) }
     var isSeparating by remember { mutableStateOf(false) }
     var separationProgress by remember { mutableFloatStateOf(0f) }
     var separationJob by remember { mutableStateOf<Job?>(null) }
@@ -153,8 +160,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
 
     val sourceUri = sourceUriText?.let(Uri::parse)
     val isMultiMode = config.mode == SoundstageMode.MULTI_LAYER
+    val isSpeakerRoomMode = config.mode == SoundstageMode.MULTI_SPEAKER
     val isMultiReady = isMultiMode && loadedLayers.isNotEmpty()
-    val isBrirActive = !isMultiMode && config.brirPreset != BundledBrirPreset.NONE
+    val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers
+    val useMultiPlayer = isMultiReady || isSpeakerReady
+    val isBrirActive = config.mode == SoundstageMode.FULL_MIX && config.brirPreset != BundledBrirPreset.NONE
 
     fun updateConfig(next: SoundstageConfig) {
         val normalized = next.normalized()
@@ -359,6 +369,62 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         DocumentUtils.persistReadPermission(context, uri)
         applySourceMedia(uri, DocumentUtils.displayName(context, uri))
     }
+    fun reloadSpeakersIntoPlayer(nextSlots: List<SoundstageSpeakerSlot>, selectIndex: Int) {
+        player.pause()
+        multiPlayer.pause()
+        speakerSlots = nextSlots
+        selectedSpeakerIndex = selectIndex.coerceIn(0, (nextSlots.lastIndex).coerceAtLeast(0))
+        exportedPath = null
+        if (nextSlots.isEmpty()) {
+            scope.launch { multiPlayer.loadSpeakers(emptyList(), mediaEngine) }
+            return
+        }
+        isLoadingSpeakers = true
+        scope.launch {
+            val ok = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
+            isLoadingSpeakers = false
+            if (!ok) {
+                Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun addOrReplaceSpeaker(uri: Uri, name: String, replaceIndex: Int?) {
+        val current = speakerSlots.toMutableList()
+        if (replaceIndex != null && replaceIndex in current.indices) {
+            val prev = current[replaceIndex]
+            current[replaceIndex] = prev.copy(displayName = name, sourceUriText = uri.toString())
+            reloadSpeakersIntoPlayer(current, replaceIndex)
+        } else if (current.size < 6) {
+            val preset = SpeakerPositionPreset.defaultForIndex(current.size)
+            current += SoundstageSpeakerSlot(
+                id = UUID.randomUUID().toString().take(8),
+                displayName = name,
+                sourceUriText = uri.toString(),
+                positionPreset = preset,
+                pose = preset.toPose(),
+            )
+            reloadSpeakersIntoPlayer(current, current.lastIndex)
+        }
+    }
+
+    fun updateSelectedSpeaker(transform: (SoundstageSpeakerSlot) -> SoundstageSpeakerSlot) {
+        val idx = selectedSpeakerIndex
+        if (idx !in speakerSlots.indices) return
+        val updated = speakerSlots.toMutableList()
+        updated[idx] = transform(updated[idx]).let { it.copy(pose = it.pose.normalized()) }
+        speakerSlots = updated
+        multiPlayer.updateSpeakerPoses(updated.map { it.pose })
+    }
+
+    val speakerPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        val replaceIdx = speakerPickerReplaceIndex
+        speakerPickerReplaceIndex = null
+        uri ?: return@rememberLauncherForActivityResult
+        DocumentUtils.persistReadPermission(context, uri)
+        addOrReplaceSpeaker(uri, DocumentUtils.displayName(context, uri), replaceIdx)
+    }
+
 
     val brirPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
@@ -425,15 +491,21 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         exportProgress = 0f
         exportJob = scope.launch {
             try {
-                val flow = if (isMultiReady) {
-                    exporter.exportMultiLayer(
+                val flow = when {
+                    isSpeakerReady -> exporter.exportMultiSpeakers(
+                        tracks = multiPlayer.currentTracks(),
+                        poses = speakerSlots.map { it.pose },
+                        config = config,
+                    )
+                    isMultiReady -> exporter.exportMultiLayer(
                         tracks = multiPlayer.currentTracks(),
                         config = config,
                         sourceVideoUri = if (sourceHasVideo) sourceUri else null,
                     )
-                } else {
-                    val uri = sourceUri ?: return@launch
-                    exporter.export(uri, config, sourceHasVideo)
+                    else -> {
+                        val uri = sourceUri ?: return@launch
+                        exporter.export(uri, config, sourceHasVideo)
+                    }
                 }
                 flow.collect { state ->
                     when (state) {
@@ -458,11 +530,15 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
 
-    val activePlaying = if (isMultiReady) multiPlaying else exoPlaying
-    val activePosMs = if (isMultiReady) multiPosMs else exoPosMs
-    val activeDurMs = if (isMultiReady) multiDurMs else exoDurMs
-    val canPlay = if (isMultiMode) isMultiReady else sourceUri != null
-    val canExport = if (isMultiMode) isMultiReady else sourceUri != null
+    val activePlaying = if (useMultiPlayer) multiPlaying else exoPlaying
+    val activePosMs = if (useMultiPlayer) multiPosMs else exoPosMs
+    val activeDurMs = if (useMultiPlayer) multiDurMs else exoDurMs
+    val canPlay = when {
+        isSpeakerRoomMode -> isSpeakerReady
+        isMultiMode -> isMultiReady
+        else -> sourceUri != null
+    }
+    val canExport = canPlay
 
     ToolScaffold(
         title = "Không gian 3D",
@@ -470,7 +546,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         bottomBar = {
             StickyProcessBar(
                 label = "Xuất tệp",
-                enabled = canExport && !isSeparating,
+                enabled = canExport && !isSeparating && !isLoadingSpeakers,
                 processing = isExporting,
                 progress = exportProgress,
                 phase = "Đang xuất",
@@ -491,11 +567,13 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // 1. Nguồn & Nghe trực tiếp
-            MediaInputCard(
-                fileName = sourceName,
-                onUseRecent = { uri, name -> applySourceMedia(uri, name) },
-                onChoose = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
-            )
+            if (!isSpeakerRoomMode) {
+                MediaInputCard(
+                    fileName = sourceName,
+                    onUseRecent = { uri, name -> applySourceMedia(uri, name) },
+                    onChoose = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
+                )
+            }
 
             if (canPlay) {
                 ToolSectionCard(title = "Nghe trực tiếp") {
@@ -507,7 +585,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
                                 onClick = {
-                                    if (isMultiReady) {
+                                    if (useMultiPlayer) {
                                         if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
                                     } else {
                                         if (player.isPlaying) player.pause() else player.play()
@@ -541,7 +619,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     Slider(
                         value = if (activeDurMs > 0L) activePosMs.toFloat() else 0f,
                         onValueChange = { target ->
-                            if (isMultiReady) {
+                            if (useMultiPlayer) {
                                 multiPlayer.seekTo(target.toLong())
                             } else {
                                 exoPosMs = target.toLong()
@@ -588,7 +666,137 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     )
                 }
 
-                if (isMultiMode) {
+                if (isSpeakerRoomMode) {
+                    Button(
+                        onClick = {
+                            speakerPickerReplaceIndex = null
+                            speakerPicker.launch(arrayOf("audio/*", "video/*"))
+                        },
+                        enabled = !isLoadingSpeakers && speakerSlots.size < 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (isLoadingSpeakers) "Đang nạp loa…" else "+ Thêm loa mới (${speakerSlots.size}/6 loa)")
+                    }
+                    if (speakerSlots.size < 6) {
+                        RecentMediaQuickButton(
+                            actionLabelPrefix = "+ Thêm bài vừa làm vào loa mới",
+                            enabled = !isLoadingSpeakers,
+                            onSelect = { uri, name -> addOrReplaceSpeaker(uri, name, null) },
+                        )
+                    }
+                    if (speakerSlots.isNotEmpty()) {
+                        val spkIdx = selectedSpeakerIndex.coerceIn(0, speakerSlots.lastIndex)
+                        val activeSpeaker = speakerSlots[spkIdx]
+                        val pose = activeSpeaker.pose
+
+                        CompactDropdown(
+                            label = "Loa đang chỉnh",
+                            values = speakerSlots.mapIndexed { idx, slot ->
+                                "Loa ${idx + 1} · ${slot.positionPreset.label.substringBefore(" (")} · ${slot.displayName}"
+                            },
+                            selectedIndex = spkIdx,
+                            onSelected = { idx -> selectedSpeakerIndex = idx },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        CompactDropdown(
+                            label = "Đặt vị trí nhanh",
+                            values = SpeakerPositionPreset.entries.map { it.label },
+                            selectedIndex = activeSpeaker.positionPreset.ordinal,
+                            onSelected = { idx ->
+                                val preset = SpeakerPositionPreset.entries[idx]
+                                updateSelectedSpeaker { slot ->
+                                    slot.copy(positionPreset = preset, pose = preset.toPose(slot.pose))
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AccessibleSliderColumn(
+                            label = "Trái / Phải: ${formatSignedDeg(pose.azimuthDeg)}",
+                            value = pose.azimuthDeg,
+                            onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(azimuthDeg = v)) } },
+                            valueRange = -180f..180f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Chiều cao: ${formatSignedDeg(pose.elevationDeg)}",
+                            value = pose.elevationDeg,
+                            onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(elevationDeg = v)) } },
+                            valueRange = -60f..90f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Khoảng cách: ${String.format(Locale.US, "%.1f", pose.distanceM)} m",
+                            value = pose.distanceM,
+                            onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(distanceM = v)) } },
+                            valueRange = 0.8f..5.0f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Độ rộng loa: ${pose.widthPercent.roundToInt()}%",
+                            value = pose.widthPercent,
+                            onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(widthPercent = v)) } },
+                            valueRange = 0f..150f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Âm lượng: ${formatSignedDb(pose.gainDb)}",
+                            value = pose.gainDb,
+                            onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(gainDb = v)) } },
+                            valueRange = -12f..6f,
+                        )
+                        if (config.roomPreset != AcousticRoomPreset.OFF) {
+                            AccessibleSliderColumn(
+                                label = "Độ vang loa: ${(pose.reverbSend * 100f).roundToInt()}%",
+                                value = pose.reverbSend,
+                                onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(reverbSend = v)) } },
+                                valueRange = 0f..1f,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AccessibleSwitchRow(
+                                checked = pose.muted,
+                                onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(muted = v)) } },
+                                text = "Tắt tiếng",
+                                modifier = Modifier.weight(1f),
+                            )
+                            AccessibleSwitchRow(
+                                checked = pose.solo,
+                                onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(solo = v)) } },
+                                text = "Nghe riêng",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        AccessibleSwitchRow(
+                            checked = pose.loop,
+                            onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(loop = v)) } },
+                            text = "Lặp lại đến hết bài",
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    speakerPickerReplaceIndex = spkIdx
+                                    speakerPicker.launch(arrayOf("audio/*", "video/*"))
+                                },
+                                enabled = !isLoadingSpeakers,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Đổi tệp loa")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val next = speakerSlots.toMutableList().apply { removeAt(spkIdx) }
+                                    reloadSpeakersIntoPlayer(next, (spkIdx - 1).coerceAtLeast(0))
+                                },
+                                enabled = !isLoadingSpeakers,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Xóa loa này")
+                            }
+                        }
+                    }
+                } else if (isMultiMode) {
                     if (isSeparating) {
                         LinearProgressIndicator(
                             progress = { separationProgress.coerceIn(0f, 1f) },
@@ -840,7 +1048,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 },
             ) {
                 if (showAdvanced) {
-                    if (!isMultiMode) {
+                    if (config.mode == SoundstageMode.FULL_MIX) {
                         CompactDropdown(
                             label = "BRIR phòng thật",
                             values = BundledBrirPreset.entries.map { it.label },

@@ -39,7 +39,7 @@ object RealtimeSpatialBridge {
         val handle = nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
-            numObjects = numObjects.coerceIn(1, 4),
+            numObjects = numObjects.coerceIn(1, 6),
             sofaPath = sofaPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
@@ -113,15 +113,36 @@ object RealtimeSpatialBridge {
         frameSize: Int = 1_024,
         flushTail: Boolean = true,
     ) {
+        val v = config.normalized()
+        renderCustomObjects(
+            inputPcmFiles = inputPcmFiles,
+            poses = layers.map { v.poseFor(it) },
+            outputPcm = outputPcm,
+            config = v,
+            sampleRate = sampleRate,
+            frameSize = frameSize,
+            flushTail = flushTail,
+        )
+    }
+
+    fun renderCustomObjects(
+        inputPcmFiles: List<File>,
+        poses: List<LayerSpatialPose>,
+        outputPcm: File,
+        config: SoundstageConfig,
+        sampleRate: Int = 48_000,
+        frameSize: Int = 1_024,
+        flushTail: Boolean = true,
+    ) {
         loadResult.getOrThrow()
         nativeSetRenderCancelled(false)
-        require(inputPcmFiles.isNotEmpty() && inputPcmFiles.size == layers.size) {
-            "Danh sách tệp lớp đầu vào không hợp lệ"
+        require(inputPcmFiles.isNotEmpty() && inputPcmFiles.size == poses.size) {
+            "Danh sách tệp loa/lớp đầu vào không hợp lệ"
         }
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
         val v = config.normalized()
-        val poses = layers.map { v.poseFor(it) }
+        val normPoses = poses.map { it.normalized() }
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
         val ok = nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
@@ -142,14 +163,15 @@ object RealtimeSpatialBridge {
             externalization = v.externalization,
             auxEffect = v.auxEffect.ordinal,
             auxEffectMix = v.auxEffectMix,
-            widths = poses.map { it.widthPercent }.toFloatArray(),
-            elevations = poses.map { it.elevationDeg }.toFloatArray(),
-            azimuths = poses.map { it.azimuthDeg }.toFloatArray(),
-            distances = poses.map { it.distanceM }.toFloatArray(),
-            gains = poses.map { it.gainDb }.toFloatArray(),
-            mutes = poses.map { it.muted }.toBooleanArray(),
-            solos = poses.map { it.solo }.toBooleanArray(),
-            reverbSends = poses.map { it.reverbSend }.toFloatArray(),
+            widths = normPoses.map { it.widthPercent }.toFloatArray(),
+            elevations = normPoses.map { it.elevationDeg }.toFloatArray(),
+            azimuths = normPoses.map { it.azimuthDeg }.toFloatArray(),
+            distances = normPoses.map { it.distanceM }.toFloatArray(),
+            gains = normPoses.map { it.gainDb }.toFloatArray(),
+            mutes = normPoses.map { it.muted }.toBooleanArray(),
+            solos = normPoses.map { it.solo }.toBooleanArray(),
+            reverbSends = normPoses.map { it.reverbSend }.toFloatArray(),
+            loops = normPoses.map { it.loop }.toBooleanArray(),
             eqPreampDb = eq.preampDb,
             eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
             eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
@@ -286,7 +308,7 @@ object RealtimeSpatialBridge {
     private external fun nativeProcessMultiInterleaved(handle: Long, objectInputsFlat: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetMultiSession(handle: Long)
     private external fun nativeDestroyMultiSession(handle: Long)
-    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 }
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {

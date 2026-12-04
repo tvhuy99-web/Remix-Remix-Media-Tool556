@@ -7,6 +7,7 @@ import kotlin.math.pow
 enum class SoundstageMode(val label: String) {
     FULL_MIX("Toàn bản nhạc"),
     MULTI_LAYER("Đa lớp"),
+    MULTI_SPEAKER("Phòng nhiều loa (tối đa 6 loa)"),
     ;
 
     companion object {
@@ -277,19 +278,57 @@ data class LayerSpatialPose(
     val muted: Boolean = false,
     val solo: Boolean = false,
     val reverbSend: Float = 1.0f,
+    val loop: Boolean = false,
 ) {
     fun normalized(): LayerSpatialPose {
         fun finite(v: Float, fallback: Float): Float = if (v.isFinite()) v else fallback
         return copy(
             widthPercent = finite(widthPercent, 100f).coerceIn(0f, 150f),
-            elevationDeg = finite(elevationDeg, 0f).coerceIn(-45f, 45f),
-            azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-90f, 90f),
+            elevationDeg = finite(elevationDeg, 0f).coerceIn(-60f, 90f),
+            azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-180f, 180f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             gainDb = finite(gainDb, 0f).coerceIn(-12f, 6f),
             reverbSend = finite(reverbSend, 1.0f).coerceIn(0f, 1f),
         )
     }
 }
+
+enum class SpeakerPositionPreset(
+    val label: String,
+    val azimuthDeg: Float,
+    val elevationDeg: Float,
+    val distanceM: Float,
+    val widthPercent: Float,
+) {
+    FRONT("Trước mặt (0°)", 0f, 0f, 1.4f, 70f),
+    LEFT("Bên trái (-85°)", -85f, 0f, 1.5f, 50f),
+    RIGHT("Bên phải (+85°)", 85f, 0f, 1.5f, 50f),
+    OVERHEAD("Trên đầu (+80°)", 0f, 80f, 1.5f, 65f),
+    REAR("Sau lưng (180°)", 180f, 0f, 1.7f, 65f),
+    FRONT_HIGH("Trước cao (+35°)", 0f, 35f, 1.6f, 80f),
+    ;
+
+    fun toPose(base: LayerSpatialPose = LayerSpatialPose()): LayerSpatialPose = base.copy(
+        azimuthDeg = azimuthDeg,
+        elevationDeg = elevationDeg,
+        distanceM = distanceM,
+        widthPercent = widthPercent,
+    ).normalized()
+
+    companion object {
+        fun defaultForIndex(index: Int): SpeakerPositionPreset =
+            entries[index.coerceAtLeast(0) % entries.size]
+    }
+}
+
+data class SoundstageSpeakerSlot(
+    val id: String,
+    val displayName: String,
+    val sourceUriText: String,
+    val positionPreset: SpeakerPositionPreset,
+    val pose: LayerSpatialPose,
+)
+
 
 data class SoundstageConfig(
     val mode: SoundstageMode = SoundstageMode.FULL_MIX,

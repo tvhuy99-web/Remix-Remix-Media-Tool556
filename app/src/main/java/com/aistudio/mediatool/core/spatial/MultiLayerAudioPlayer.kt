@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -78,37 +79,43 @@ class MultiLayerAudioPlayer(
         cleanupCache()
         if (stems.isEmpty()) return@withContext false
 
-        val workDir = File(context.cacheDir, "soundstage_multilayer_${System.currentTimeMillis()}")
-            .apply { mkdirs() }
-        cacheDir = workDir
+        val decodeTaskId = "soundstage_decode_${System.currentTimeMillis()}"
+        MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp lớp âm thanh 3D")
+        try {
+            val workDir = File(context.cacheDir, "soundstage_multilayer_${System.currentTimeMillis()}")
+                .apply { mkdirs() }
+            cacheDir = workDir
 
-        val decoded = mutableListOf<LoadedStemTrack>()
-        var minFrames = Long.MAX_VALUE
-        for ((index, pair) in stems.withIndex()) {
-            val (layer, source) = pair
-            if (!source.isFile || source.length() <= 0L) return@withContext false
-            val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
-            val cmd = "-y -i \"${source.absolutePath}\" -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
-            val session = FFmpegKit.execute(cmd)
-            if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
+            val decoded = mutableListOf<LoadedStemTrack>()
+            var minFrames = Long.MAX_VALUE
+            for ((index, pair) in stems.withIndex()) {
+                val (layer, source) = pair
+                if (!source.isFile || source.length() <= 0L) return@withContext false
+                val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
+                val cmd = "-y -i \"${source.absolutePath}\" -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
+                val session = FFmpegKit.execute(cmd)
+                if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
+                    cleanupCache()
+                    return@withContext false
+                }
+                val frames = pcm.length() / BYTES_PER_FRAME
+                if (frames < minFrames) minFrames = frames
+                decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm)
+            }
+
+            if (minFrames <= 0L || minFrames == Long.MAX_VALUE) {
                 cleanupCache()
                 return@withContext false
             }
-            val frames = pcm.length() / BYTES_PER_FRAME
-            if (frames < minFrames) minFrames = frames
-            decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm)
-        }
 
-        if (minFrames <= 0L || minFrames == Long.MAX_VALUE) {
-            cleanupCache()
-            return@withContext false
+            loadedTracks = decoded
+            totalFrames = minFrames
+            _positionMs.value = 0L
+            _durationMs.value = minFrames * 1_000L / SAMPLE_RATE
+            true
+        } finally {
+            MediaProcessingForegroundController.release(context, decodeTaskId, "decode_finished")
         }
-
-        loadedTracks = decoded
-        totalFrames = minFrames
-        _positionMs.value = 0L
-        _durationMs.value = minFrames * 1_000L / SAMPLE_RATE
-        true
     }
 
     fun play() {

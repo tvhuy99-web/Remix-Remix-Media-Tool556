@@ -6,6 +6,7 @@ import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.media.MediaEngine
+import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
@@ -68,6 +69,7 @@ class SoundstageExporter(
             fields = config.diagnosticFields() + mapOf("has_video" to hasVideo, "ext" to ext),
         )
 
+        MediaProcessingForegroundController.acquire(context, taskId, "Đang xuất Không gian 3D")
         try {
             emit(ExportState.Progress(0.05f))
             val inputSaf = FFmpegKitConfig.getSafParameterForRead(context, inputUri)
@@ -85,6 +87,7 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.45f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
             val brirPath = BrirAssetStore.resolveBrirPath(context, config)
             try {
                 RealtimeSpatialBridge.renderFile(
@@ -103,6 +106,7 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.80f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D")
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localSource.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
@@ -122,6 +126,7 @@ class SoundstageExporter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
+            MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
             workDir.deleteRecursively()
             if (!committed) runCatching { outputFile.delete() }
         }
@@ -151,6 +156,7 @@ class SoundstageExporter(
             fields = config.diagnosticFields() + mapOf("layer_count" to tracks.size, "has_video" to hasVideo, "ext" to ext),
         )
 
+        MediaProcessingForegroundController.acquire(context, taskId, "Đang xuất Không gian 3D đa lớp")
         try {
             emit(ExportState.Progress(0.10f))
             if (sourceVideoUri != null) {
@@ -161,6 +167,7 @@ class SoundstageExporter(
             }
 
             emit(ExportState.Progress(0.25f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D đa lớp")
             try {
                 RealtimeSpatialBridge.renderMultiFiles(
                     inputPcmFiles = tracks.map { it.pcmFile },
@@ -178,6 +185,7 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.75f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D đa lớp")
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
@@ -197,6 +205,7 @@ class SoundstageExporter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
+            MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
             workDir.deleteRecursively()
             if (!committed) runCatching { outputFile.delete() }
         }

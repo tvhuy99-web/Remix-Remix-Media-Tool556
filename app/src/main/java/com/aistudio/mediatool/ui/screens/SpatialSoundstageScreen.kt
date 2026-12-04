@@ -57,6 +57,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.media.MediaEngine
+import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.aistudio.mediatool.core.ml.ModelDownloader
 import com.aistudio.mediatool.core.ml.SeparationState
 import com.aistudio.mediatool.core.ml.StemEngineRouter
@@ -280,6 +281,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         isSeparating = true
         separationProgress = 0.02f
         separationJob = scope.launch(Dispatchers.IO) {
+            val sepTaskId = "soundstage_sep_${UUID.randomUUID().toString().take(8)}"
+            MediaProcessingForegroundController.acquire(context, sepTaskId, "Đang tách lớp cho Không gian 3D")
             try {
                 val downloader = ModelDownloader(context)
                 // Prefer downloaded 4-stem (SCNet Small -> Demucs), then 2-stem (Mel-Band RoFormer -> UVR MDX-Net).
@@ -296,8 +299,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 activeSeparator = router
                 router.separate(uri).collect { state ->
                     when (state) {
-                        is SeparationState.Progress -> withContext(Dispatchers.Main) {
-                            separationProgress = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                        is SeparationState.Progress -> {
+                            val pct = (state.value * 100f).roundToInt().coerceIn(0, 100)
+                            MediaProcessingForegroundController.update(context, sepTaskId, "Đang tách lớp 3D ($pct%)")
+                            withContext(Dispatchers.Main) {
+                                separationProgress = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                            }
                         }
                         is SeparationState.Success -> withContext(Dispatchers.Main) {
                             activeSeparator = null
@@ -318,6 +325,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     separationProgress = 0f
                     Toast.makeText(context, error.message ?: "Không thể tách lớp", Toast.LENGTH_LONG).show()
                 }
+            } finally {
+                MediaProcessingForegroundController.release(context, sepTaskId, "separation_finished")
             }
         }
     }

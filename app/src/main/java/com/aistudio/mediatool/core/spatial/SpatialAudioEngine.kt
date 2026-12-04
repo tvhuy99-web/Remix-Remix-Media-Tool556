@@ -10,6 +10,7 @@ import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.diagnostics.DiagnosticRedactor
 import com.aistudio.mediatool.core.media.MediaEngine
+import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -111,6 +112,7 @@ class SpatialAudioEngine(
             ),
         )
 
+        MediaProcessingForegroundController.acquire(context, taskId, "Đang xử lý âm thanh không gian")
         try {
             emit(State.Progress(5f, "Đang giải mã nguồn stereo 48 kHz"))
             val decodeCommand = buildString {
@@ -310,6 +312,7 @@ class SpatialAudioEngine(
             )
             emit(State.Error(error.message ?: "Không thể xử lý spatial audio"))
         } finally {
+            MediaProcessingForegroundController.release(context, taskId, "spatial_finished")
             workDir.deleteRecursively()
         }
     }

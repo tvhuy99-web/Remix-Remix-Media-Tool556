@@ -175,7 +175,11 @@ class SpectrogramOnnxSeparator(
             val sessionOptions = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(threading.ortIntraOpThreads)
                 setInterOpNumThreads(1)
+                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setMemoryPatternOptimization(false)
+                setCPUArenaAllocator(false)
+                addConfigEntry("session.intra_op.allow_spinning", "0")
             }
 
             val sessionOpenStart = SystemClock.elapsedRealtime()

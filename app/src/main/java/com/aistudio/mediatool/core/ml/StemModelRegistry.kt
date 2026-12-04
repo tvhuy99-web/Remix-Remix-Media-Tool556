@@ -115,8 +115,8 @@ object StemModelRegistry {
         channels = 2,
         chunking = ChunkingSpec(
             frames = melBandRoFormerInt8Contract.chunkFrames,
-            overlapFrames = 176_400,
-            edgeFadeFrames = 35_280,
+            overlapFrames = 88_200,
+            edgeFadeFrames = 22_050,
             overlapProfile = OverlapProfile.REFERENCE_LINEAR_WINDOW,
         ),
         normalization = AudioNormalization.NONE,

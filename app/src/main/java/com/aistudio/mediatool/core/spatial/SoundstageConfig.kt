@@ -57,6 +57,23 @@ enum class SpatialAuxEffect(val label: String) {
     }
 }
 
+enum class SoundstageExportFormat(
+    val label: String,
+    val ext: String?,
+    val ffmpegArgs: String?,
+) {
+    DEFAULT("Theo cài đặt chung", null, null),
+    WAV("WAV không nén", "wav", "-c:a pcm_s16le"),
+    MP3_320("MP3 320 kbps", "mp3", "-c:a libmp3lame -b:a 320k"),
+    FLAC("FLAC lossless", "flac", "-c:a flac"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): SoundstageExportFormat =
+            entries.firstOrNull { it.name == value } ?: DEFAULT
+    }
+}
+
 enum class SoundstageQuickPreset(val label: String) {
     CUSTOM("Tùy chỉnh"),
     STUDIO_NEAR("Phòng thu gần"),
@@ -346,6 +363,9 @@ data class SoundstageConfig(
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
     val customBrirPath: String? = null,
     val selectedBrirRoomId: String? = null,
+    val preferredStemModelId: String? = null,
+    val exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
+    val autoPlayOnSelect: Boolean = false,
     val headphoneEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF,
     val customEqPath: String? = null,
     val sourceRadiusM: Float = 0.35f,
@@ -383,6 +403,7 @@ data class SoundstageConfig(
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
             selectedBrirRoomId = selectedBrirRoomId?.trim()?.takeIf(String::isNotEmpty),
+            preferredStemModelId = preferredStemModelId?.trim()?.takeIf(String::isNotEmpty),
             customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
             layerPoses = layerPoses.mapValues { (_, pose) -> pose.normalized() },
         )
@@ -486,6 +507,9 @@ object SoundstagePreferences {
             brirPreset = rawBrirPreset,
             customBrirPath = prefs.getString("custom_brir_path", null),
             selectedBrirRoomId = savedRoomId,
+            preferredStemModelId = prefs.getString("preferred_stem_model_id", null),
+            exportFormat = SoundstageExportFormat.fromName(prefs.getString("export_format", null)),
+            autoPlayOnSelect = prefs.getBoolean("auto_play_on_select", false),
             headphoneEqPreset = HeadphoneEqPreset.fromName(prefs.getString("headphone_eq_preset", null)),
             customEqPath = prefs.getString("custom_eq_path", null),
             sourceRadiusM = prefs.getFloat("source_radius_m", 0.35f),
@@ -562,6 +586,8 @@ object SoundstagePreferences {
             .putBoolean("preserve_bass", v.preserveBass)
             .putInt("hoa_order", v.hoaOrder.order)
             .putString("brir_preset", v.brirPreset.name)
+            .putString("export_format", v.exportFormat.name)
+            .putBoolean("auto_play_on_select", v.autoPlayOnSelect)
             .putString("headphone_eq_preset", v.headphoneEqPreset.name)
             .putFloat("source_radius_m", v.sourceRadiusM)
             .putFloat("reverb_decay_scale", v.reverbDecayScale)
@@ -582,6 +608,8 @@ object SoundstagePreferences {
                 else putString("custom_brir_path", v.customBrirPath)
                 if (v.selectedBrirRoomId == null) remove("selected_brir_room_id")
                 else putString("selected_brir_room_id", v.selectedBrirRoomId)
+                if (v.preferredStemModelId == null) remove("preferred_stem_model_id")
+                else putString("preferred_stem_model_id", v.preferredStemModelId)
                 if (v.customEqPath == null) remove("custom_eq_path")
                 else putString("custom_eq_path", v.customEqPath)
             }

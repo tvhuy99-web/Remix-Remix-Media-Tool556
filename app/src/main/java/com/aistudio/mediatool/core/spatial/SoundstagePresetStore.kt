@@ -18,6 +18,9 @@ data class SavedSoundstagePreset(
         brirPreset = current.brirPreset,
         customBrirPath = current.customBrirPath,
         selectedBrirRoomId = current.selectedBrirRoomId,
+        preferredStemModelId = current.preferredStemModelId,
+        exportFormat = current.exportFormat,
+        autoPlayOnSelect = current.autoPlayOnSelect,
         headphoneEqPreset = current.headphoneEqPreset,
         customEqPath = current.customEqPath,
     ).normalized()

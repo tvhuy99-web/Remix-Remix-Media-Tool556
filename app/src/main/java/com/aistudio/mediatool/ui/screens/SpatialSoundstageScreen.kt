@@ -84,6 +84,7 @@ import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
+import com.aistudio.mediatool.core.spatial.SoundstageExportFormat
 import com.aistudio.mediatool.core.spatial.SoundstageExporter
 import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
@@ -264,6 +265,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         val uri = sourceUri ?: return@LaunchedEffect
         player.setMediaItem(MediaItem.fromUri(uri))
         player.prepare()
+        player.playWhenReady = config.autoPlayOnSelect
         exoPosMs = 0L
         exoDurMs = 0L
         sourceHasVideo = withContext(Dispatchers.IO) {
@@ -333,15 +335,24 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             MediaProcessingForegroundController.acquire(context, sepTaskId, "Đang tách lớp cho Không gian 3D")
             try {
                 val downloader = ModelDownloader(context)
-                // Prefer downloaded 4-stem (SCNet Small -> Demucs), then 2-stem (Mel-Band RoFormer -> UVR MDX-Net).
-                val preferredOrder = listOf(
-                    StemModelRegistry.scnetSmallFourStem,
-                    StemModelRegistry.demucsFourStem,
-                    StemModelRegistry.melBandRoFormerInt8,
-                    StemModelRegistry.uvrMdxVocFtLiteRt,
-                )
-                val readyModel = preferredOrder.firstOrNull { downloader.isModelDownloaded(it.modelSpec) }
-                    ?: error("Hãy tải trước một mô hình trong mục Tách nhạc")
+                val chosenModel = config.preferredStemModelId?.let(StemModelRegistry::find)
+                val readyModel = if (chosenModel != null) {
+                    if (downloader.isModelDownloaded(chosenModel.modelSpec)) {
+                        chosenModel
+                    } else {
+                        error("Mô hình ${chosenModel.displayName} chưa được tải. Hãy tải trong mục Tách nhạc hoặc chọn Tự động.")
+                    }
+                } else {
+                    val preferredOrder = listOf(
+                        StemModelRegistry.scnetSmallFourStem,
+                        StemModelRegistry.demucsFourStem,
+                        StemModelRegistry.melBandRoFormerInt8,
+                        StemModelRegistry.uvrMdxVocFtLiteRt,
+                        StemModelRegistry.demucsTwoStemLite,
+                    )
+                    preferredOrder.firstOrNull { downloader.isModelDownloaded(it.modelSpec) }
+                        ?: error("Hãy tải trước một mô hình trong mục Tách nhạc")
+                }
                 val modelFile = downloader.modelFile(readyModel.modelSpec)
                 val router = StemEngineRouter(context, modelFile, readyModel, UUID.randomUUID().toString())
                 activeSeparator = router
@@ -708,6 +719,131 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // 0. Cấu hình nâng cao (đưa lên đầu, thu gọn mặc định, không chứa thanh trượt)
+            ToolSectionCard(
+                title = "Cấu hình nâng cao",
+                trailing = {
+                    IconButton(onClick = { showAdvanced = !showAdvanced }) {
+                        Icon(
+                            imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (showAdvanced) "Thu gọn Cấu hình nâng cao" else "Mở Cấu hình nâng cao",
+                        )
+                    }
+                },
+            ) {
+                if (showAdvanced) {
+                    CompactDropdown(
+                        label = "Bù tai nghe (EQ)",
+                        values = HeadphoneEqPreset.entries.map { it.label },
+                        selectedIndex = config.headphoneEqPreset.ordinal,
+                        onSelected = { idx ->
+                            val selected = HeadphoneEqPreset.entries[idx]
+                            updateConfig(config.copy(headphoneEqPreset = selected))
+                            if (selected == HeadphoneEqPreset.CUSTOM_AUTOEQ && config.customEqPath == null) {
+                                eqPicker.launch(arrayOf("text/*", "*/*"))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (config.headphoneEqPreset == HeadphoneEqPreset.CUSTOM_AUTOEQ) {
+                        OutlinedButton(
+                            onClick = { eqPicker.launch(arrayOf("text/*", "*/*")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (config.customEqPath == null) "Chọn tệp AutoEQ (.txt)" else "Đổi tệp AutoEQ (.txt)")
+                        }
+                    }
+
+                    val stemModelOptions = remember {
+                        listOf<Pair<String?, String>>(null to "Tự động (ưu tiên đã tải)") +
+                            StemModelRegistry.all.map { m ->
+                                m.id to "${m.displayName} (${m.mode.stemCount} lớp)"
+                            }
+                    }
+                    val selectedStemIdx = stemModelOptions
+                        .indexOfFirst { it.first == config.preferredStemModelId }
+                        .coerceAtLeast(0)
+                    CompactDropdown(
+                        label = "Mô hình tách nhạc (Đa lớp)",
+                        values = stemModelOptions.map { it.second },
+                        selectedIndex = selectedStemIdx,
+                        onSelected = { idx ->
+                            updateConfig(config.copy(preferredStemModelId = stemModelOptions[idx].first))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (!isBrirActive) {
+                        CompactDropdown(
+                            label = "Chế độ vận động 3D (8D)",
+                            values = SoundstageMotionMode.entries.map { it.label },
+                            selectedIndex = config.motionMode.ordinal,
+                            onSelected = { idx ->
+                                val nextMotion = SoundstageMotionMode.entries[idx]
+                                if (nextMotion == SoundstageMotionMode.HEAD_TRACKING && !headTracker.isAvailable) {
+                                    Toast.makeText(context, "Thiết bị không có cảm biến xoay", Toast.LENGTH_SHORT).show()
+                                    return@CompactDropdown
+                                }
+                                updateConfig(config.copy(motionMode = nextMotion))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        CompactDropdown(
+                            label = "Hiệu ứng phụ EFX",
+                            values = SpatialAuxEffect.entries.map { it.label },
+                            selectedIndex = config.auxEffect.ordinal,
+                            onSelected = { idx ->
+                                updateConfig(config.copy(auxEffect = SpatialAuxEffect.entries[idx]))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    AccessibleSwitchRow(
+                        checked = config.preserveBass,
+                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
+                        text = "Giữ Bass gốc",
+                    )
+
+                    CompactDropdown(
+                        label = "Định dạng xuất âm thanh",
+                        values = SoundstageExportFormat.entries.map { it.label },
+                        selectedIndex = config.exportFormat.ordinal,
+                        onSelected = { idx ->
+                            updateConfig(config.copy(exportFormat = SoundstageExportFormat.entries[idx]))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    AccessibleSwitchRow(
+                        checked = config.autoPlayOnSelect,
+                        onCheckedChange = { updateConfig(config.copy(autoPlayOnSelect = it)) },
+                        text = "Tự động phát khi chọn tệp",
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            selectedPresetId = null
+                            updateConfig(
+                                SoundstageConfig(
+                                    mode = config.mode,
+                                    customSofaPath = config.customSofaPath,
+                                    customBrirPath = config.customBrirPath,
+                                    selectedBrirRoomId = config.selectedBrirRoomId,
+                                    preferredStemModelId = config.preferredStemModelId,
+                                    exportFormat = config.exportFormat,
+                                    autoPlayOnSelect = config.autoPlayOnSelect,
+                                    customEqPath = config.customEqPath,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Đặt lại mặc định")
+                    }
+                }
+            }
+
             // 1. Nguồn & Nghe trực tiếp
             if (!isSpeakerRoomMode) {
                 MediaInputCard(
@@ -813,11 +949,6 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     ) {
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
-                    AccessibleSwitchRow(
-                        checked = config.preserveBass,
-                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                        text = "Giữ Bass gốc",
-                    )
                 } else {
                     val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
                     OutlinedButton(
@@ -1059,21 +1190,19 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             )
                         }
                     }
-                } else {
+                } else if (!isBrirActive) {
                     AccessibleSliderColumn(
                         label = "Độ rộng: ${config.widthPercent.roundToInt()}%",
                         value = config.widthPercent,
                         onValueChange = { updateConfig(config.copy(widthPercent = it)) },
                         valueRange = 0f..150f,
                     )
-                    if (!isBrirActive) {
-                        AccessibleSliderColumn(
-                            label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
-                            value = config.elevationDeg,
-                            onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
-                            valueRange = -45f..45f,
-                        )
-                    }
+                    AccessibleSliderColumn(
+                        label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
+                        value = config.elevationDeg,
+                        onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
+                        valueRange = -45f..45f,
+                    )
                     AccessibleSliderColumn(
                         label = "Trái / Phải: ${formatSignedDeg(config.azimuthDeg)}",
                         value = config.azimuthDeg,
@@ -1088,24 +1217,16 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     )
                 }
                 if (!isBrirActive) {
-                    CompactDropdown(
-                        label = "Chuyển động 3D",
-                        values = SoundstageMotionMode.entries.map { it.label },
-                        selectedIndex = config.motionMode.ordinal,
-                        onSelected = { idx ->
-                            val nextMotion = SoundstageMotionMode.entries[idx]
-                            if (nextMotion == SoundstageMotionMode.HEAD_TRACKING && !headTracker.isAvailable) {
-                                Toast.makeText(context, "Thiết bị không có cảm biến xoay", Toast.LENGTH_SHORT).show()
-                                return@CompactDropdown
-                            }
-                            updateConfig(config.copy(motionMode = nextMotion))
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                    AccessibleSliderColumn(
+                        label = "Độ dày nguồn âm: ${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
+                        value = config.sourceRadiusM,
+                        onValueChange = { updateConfig(config.copy(sourceRadiusM = it)) },
+                        valueRange = 0f..1.5f,
                     )
                     if (config.motionMode == SoundstageMotionMode.ORBIT_360 || config.motionMode == SoundstageMotionMode.SWAY_FRONT) {
                         val cycleSec = (1f / config.motionSpeedHz.coerceAtLeast(0.02f))
                         AccessibleSliderColumn(
-                            label = "Tốc độ chuyển động: ${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
+                            label = "Tốc độ chuyển động (${config.motionMode.label}): ${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
                             value = config.motionSpeedHz,
                             onValueChange = { updateConfig(config.copy(motionSpeedHz = it)) },
                             valueRange = 0.02f..0.35f,
@@ -1121,9 +1242,39 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }
 
-            // 3. Phòng nghe (chỉ dùng cho chế độ OpenAL Soft)
+            // 3. Tốc độ, tông & âm sắc (chỉnh trực tiếp cho bài hát, đặt trước Môi trường)
+            ToolSectionCard(title = "Tốc độ, tông & âm sắc") {
+                val semiRounded = config.pitchSemitones.roundToInt()
+                val semiText = if (semiRounded > 0) "+$semiRounded nửa cung" else "$semiRounded nửa cung"
+                AccessibleSliderColumn(
+                    label = "Tông nhạc: $semiText",
+                    value = config.pitchSemitones,
+                    onValueChange = { updateConfig(config.copy(pitchSemitones = it.roundToInt().toFloat())) },
+                    valueRange = -12f..12f,
+                )
+                AccessibleSliderColumn(
+                    label = "Tốc độ: ${String.format(Locale.US, "%.2fx", config.playbackSpeed)}",
+                    value = config.playbackSpeed,
+                    onValueChange = { updateConfig(config.copy(playbackSpeed = it)) },
+                    valueRange = 0.5f..2.0f,
+                )
+                AccessibleSliderColumn(
+                    label = "Tăng Bass: ${formatSignedDb(config.bassBoostDb)}",
+                    value = config.bassBoostDb,
+                    onValueChange = { updateConfig(config.copy(bassBoostDb = it)) },
+                    valueRange = -6f..9f,
+                )
+                AccessibleSliderColumn(
+                    label = "Độ sáng (Treble): ${formatSignedDb(config.trebleBoostDb)}",
+                    value = config.trebleBoostDb,
+                    onValueChange = { updateConfig(config.copy(trebleBoostDb = it)) },
+                    valueRange = -6f..6f,
+                )
+            }
+
+            // 4. Môi trường & Phòng nghe (chỉ dùng cho chế độ OpenAL Soft)
             if (!isBrirActive) {
-                ToolSectionCard(title = "Phòng nghe") {
+                ToolSectionCard(title = "Môi trường & Phòng nghe") {
                     CompactDropdown(
                         label = "Không gian",
                         values = AcousticRoomPreset.entries.map { it.label },
@@ -1159,119 +1310,13 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             valueRange = 0f..1f,
                         )
                     }
-                    AccessibleSwitchRow(
-                        checked = config.preserveBass,
-                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                        text = "Giữ Bass gốc",
-                    )
-                }
-            }
-
-            // 4. Tốc độ, tông & âm sắc (thời gian thực)
-            ToolSectionCard(title = "Tốc độ, tông & âm sắc") {
-                val semiRounded = config.pitchSemitones.roundToInt()
-                val semiText = if (semiRounded > 0) "+$semiRounded nửa cung" else "$semiRounded nửa cung"
-                AccessibleSliderColumn(
-                    label = "Tông nhạc: $semiText",
-                    value = config.pitchSemitones,
-                    onValueChange = { updateConfig(config.copy(pitchSemitones = it.roundToInt().toFloat())) },
-                    valueRange = -12f..12f,
-                )
-                AccessibleSliderColumn(
-                    label = "Tốc độ: ${String.format(Locale.US, "%.2fx", config.playbackSpeed)}",
-                    value = config.playbackSpeed,
-                    onValueChange = { updateConfig(config.copy(playbackSpeed = it)) },
-                    valueRange = 0.5f..2.0f,
-                )
-                AccessibleSliderColumn(
-                    label = "Tăng Bass: ${formatSignedDb(config.bassBoostDb)}",
-                    value = config.bassBoostDb,
-                    onValueChange = { updateConfig(config.copy(bassBoostDb = it)) },
-                    valueRange = -6f..9f,
-                )
-                AccessibleSliderColumn(
-                    label = "Độ sáng (Treble): ${formatSignedDb(config.trebleBoostDb)}",
-                    value = config.trebleBoostDb,
-                    onValueChange = { updateConfig(config.copy(trebleBoostDb = it)) },
-                    valueRange = -6f..6f,
-                )
-            }
-
-            // 5. Nâng cao (thu gọn mặc định)
-            ToolSectionCard(
-                title = "Nâng cao",
-                trailing = {
-                    IconButton(onClick = { showAdvanced = !showAdvanced }) {
-                        Icon(
-                            imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = if (showAdvanced) "Thu gọn Nâng cao" else "Mở Nâng cao",
-                        )
-                    }
-                },
-            ) {
-                if (showAdvanced) {
-                    CompactDropdown(
-                        label = "Bù tai nghe (EQ)",
-                        values = HeadphoneEqPreset.entries.map { it.label },
-                        selectedIndex = config.headphoneEqPreset.ordinal,
-                        onSelected = { idx ->
-                            val selected = HeadphoneEqPreset.entries[idx]
-                            updateConfig(config.copy(headphoneEqPreset = selected))
-                            if (selected == HeadphoneEqPreset.CUSTOM_AUTOEQ && config.customEqPath == null) {
-                                eqPicker.launch(arrayOf("text/*", "*/*"))
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (config.headphoneEqPreset == HeadphoneEqPreset.CUSTOM_AUTOEQ) {
-                        OutlinedButton(
-                            onClick = { eqPicker.launch(arrayOf("text/*", "*/*")) },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(if (config.customEqPath == null) "Chọn tệp AutoEQ (.txt)" else "Đổi tệp AutoEQ (.txt)")
-                        }
-                    }
-                    if (!isBrirActive) {
+                    if (config.auxEffect != SpatialAuxEffect.OFF) {
                         AccessibleSliderColumn(
-                            label = "Độ dày nguồn âm: ${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
-                            value = config.sourceRadiusM,
-                            onValueChange = { updateConfig(config.copy(sourceRadiusM = it)) },
-                            valueRange = 0f..1.5f,
+                            label = "Mức ${config.auxEffect.label}: ${(config.auxEffectMix * 100f).roundToInt()}%",
+                            value = config.auxEffectMix,
+                            onValueChange = { updateConfig(config.copy(auxEffectMix = it)) },
+                            valueRange = 0f..0.8f,
                         )
-                        CompactDropdown(
-                            label = "Hiệu ứng phụ EFX",
-                            values = SpatialAuxEffect.entries.map { it.label },
-                            selectedIndex = config.auxEffect.ordinal,
-                            onSelected = { idx ->
-                                updateConfig(config.copy(auxEffect = SpatialAuxEffect.entries[idx]))
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (config.auxEffect != SpatialAuxEffect.OFF) {
-                            AccessibleSliderColumn(
-                                label = "Mức hiệu ứng phụ: ${(config.auxEffectMix * 100f).roundToInt()}%",
-                                value = config.auxEffectMix,
-                                onValueChange = { updateConfig(config.copy(auxEffectMix = it)) },
-                                valueRange = 0f..0.8f,
-                            )
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            selectedPresetId = null
-                            updateConfig(
-                                SoundstageConfig(
-                                    mode = config.mode,
-                                    customSofaPath = config.customSofaPath,
-                                    customBrirPath = config.customBrirPath,
-                                    selectedBrirRoomId = config.selectedBrirRoomId,
-                                    customEqPath = config.customEqPath,
-                                ),
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Đặt lại mặc định")
                     }
                 }
             }

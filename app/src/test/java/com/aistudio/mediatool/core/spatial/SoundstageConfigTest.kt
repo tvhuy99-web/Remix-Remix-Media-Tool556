@@ -164,5 +164,7 @@ class SoundstageConfigTest {
         assertEquals(4, defaults.size)
         val roundTripped = BrirRoomStore.fromJsonArray(BrirRoomStore.toJsonArray(defaults))
         assertEquals(defaults, roundTripped)
+        assertEquals(SoundstageExportFormat.FLAC, SoundstageExportFormat.fromName("FLAC"))
+        assertEquals("flac", SoundstageExportFormat.FLAC.ext)
     }
 }

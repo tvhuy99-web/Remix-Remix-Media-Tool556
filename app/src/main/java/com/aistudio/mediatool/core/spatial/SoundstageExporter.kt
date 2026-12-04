@@ -58,7 +58,7 @@ class SoundstageExporter(
         val localSource = File(workDir, "source.bin")
         val decodedPcm = File(workDir, "decoded_48k.f32")
         val renderedPcm = File(workDir, "rendered_48k.f32")
-        val ext = if (hasVideo) "mp4" else SettingsManager.getAudioFormatExt(context)
+        val ext = if (hasVideo) "mp4" else (config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context))
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d", ext)
         var committed = false
 
@@ -122,7 +122,7 @@ class SoundstageExporter(
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                    "${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
@@ -154,7 +154,7 @@ class SoundstageExporter(
             .apply { mkdirs() }
         val localVideo = File(workDir, "source_video.bin")
         val renderedPcm = File(workDir, "rendered_multi_48k.f32")
-        val ext = if (hasVideo) "mp4" else SettingsManager.getAudioFormatExt(context)
+        val ext = if (hasVideo) "mp4" else (config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context))
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_da_lop", ext)
         var committed = false
 
@@ -210,7 +210,7 @@ class SoundstageExporter(
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "$multiAfArg${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                    "$multiAfArg${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
@@ -241,7 +241,7 @@ class SoundstageExporter(
         val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs() }
         val renderedPcm = File(workDir, "rendered_speakers_48k.f32")
-        val ext = SettingsManager.getAudioFormatExt(context)
+        val ext = config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context)
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_nhieu_loa", ext)
         var committed = false
 
@@ -270,7 +270,7 @@ class SoundstageExporter(
             val speedPitch = buildSpeedPitchAudioFilter(config)
             val afArg = if (speedPitch != null) "-af \"$speedPitch\" " else ""
             val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                "$afArg${SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                "$afArg${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
                 "Không thể mã hóa tệp đầu ra nhiều loa"

@@ -248,11 +248,101 @@ inline float computeMotionAzimuthOffsetDeg(int motionMode, double phaseRad) {
     return 0.0f;
 }
 
+// Compute angular velocity (rad/s) for subtle physical Doppler during 3D orbit/sway.
+inline float computeMotionAngularVelRadPerSec(int motionMode, double phaseRad, float speedHz) {
+    const float omega = 2.0f * kPi * clampFinite(speedHz, 0.02f, 0.35f, 0.08f);
+    if (motionMode == 1) return omega;
+    if (motionMode == 2) {
+        constexpr float kSwayAmpRad = 55.0f * kPi / 180.0f;
+        return static_cast<float>(kSwayAmpRad * static_cast<double>(omega) * std::cos(phaseRad));
+    }
+    return 0.0f;
+}
+
+inline void applySourceVelocityForOrbit(
+    ALuint source,
+    float azimuthDeg,
+    float elevationDeg,
+    float distM,
+    float angularVelRadPerSec
+) {
+    if (!source) return;
+    if (std::fabs(angularVelRadPerSec) < 1e-4f) {
+        alSource3f(source, AL_VELOCITY, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const float az = azimuthDeg * kPi / 180.0f;
+    const float el = elevationDeg * kPi / 180.0f;
+    const float horizRadius = distM * std::cos(el);
+    // d/d(az) of (sin(az), 0, -cos(az)) = (cos(az), 0, sin(az))
+    const float tangentialSpeed = clampFinite(horizRadius * angularVelRadPerSec, -6.0f, 6.0f, 0.0f);
+    const float vx = tangentialSpeed * std::cos(az);
+    const float vz = tangentialSpeed * std::sin(az);
+    alSource3f(source, AL_VELOCITY, vx, 0.0f, vz);
+}
+
+// Automatically attenuate upper frequencies when a source moves behind the listener's head
+// to strengthen front-back localization without adding UI complexity.
+inline void applyRearHeadDirectFilter(
+    ALuint source,
+    ALuint filter,
+    const Vec3& sourceDir,
+    float listenerYawDeg,
+    float listenerPitchDeg
+) {
+    if (!source || !filter) return;
+    const float yaw = clampFinite(listenerYawDeg, -180.0f, 180.0f, 0.0f) * kPi / 180.0f;
+    const float pitch = clampFinite(listenerPitchDeg, -60.0f, 60.0f, 0.0f) * kPi / 180.0f;
+    const float cosP = std::cos(pitch);
+    const float fwdX = cosP * std::sin(yaw);
+    const float fwdY = std::sin(pitch);
+    const float fwdZ = -cosP * std::cos(yaw);
+    const float dotFwd = sourceDir.x * fwdX + sourceDir.y * fwdY + sourceDir.z * fwdZ;
+    const float rearFactor = clampFinite(-dotFwd, 0.0f, 1.0f, 0.0f);
+    const float gainHf = 1.0f - 0.42f * rearFactor;
+    alFilterf(filter, AL_LOWPASS_GAIN, 1.0f);
+    alFilterf(filter, AL_LOWPASS_GAINHF, gainHf);
+    alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(filter));
+}
+
+inline float airAbsorptionForRoom(int roomPreset) {
+    switch (roomPreset) {
+        case 1: return 1.2f;
+        case 2: return 1.5f;
+        case 3: return 2.1f;
+        case 4: return 2.0f;
+        case 5: return 2.4f;
+        default: return 1.0f;
+    }
+}
+
+inline void applySpatialAuxEffect(ALuint effect, int auxEffectType) {
+    if (!effect) return;
+    if (auxEffectType == 1) { // ECHO_3D
+        alEffecti(effect, AL_EFFECT_TYPE, AL_EFFECT_ECHO);
+        alEffectf(effect, AL_ECHO_DELAY, 0.18f);
+        alEffectf(effect, AL_ECHO_LRDELAY, 0.24f);
+        alEffectf(effect, AL_ECHO_DAMPING, 0.45f);
+        alEffectf(effect, AL_ECHO_FEEDBACK, 0.30f);
+        alEffectf(effect, AL_ECHO_SPREAD, -0.8f);
+    } else if (auxEffectType == 2) { // CHORUS
+        alEffecti(effect, AL_EFFECT_TYPE, AL_EFFECT_CHORUS);
+        alEffecti(effect, AL_CHORUS_WAVEFORM, AL_CHORUS_WAVEFORM_SINUSOID);
+        alEffectf(effect, AL_CHORUS_RATE, 0.85f);
+        alEffectf(effect, AL_CHORUS_DEPTH, 0.14f);
+        alEffectf(effect, AL_CHORUS_FEEDBACK, 0.15f);
+        alEffectf(effect, AL_CHORUS_DELAY, 0.014f);
+    } else {
+        alEffecti(effect, AL_EFFECT_TYPE, AL_EFFECT_NULL);
+    }
+}
+
 inline void applyEaxReverbPreset(
     ALuint effect,
     int roomPreset,
     float decayScale = 1.0f,
-    float brightness = 1.0f
+    float brightness = 1.0f,
+    float externalization = 0.5f
 ) {
     EFXEAXREVERBPROPERTIES props = EFX_REVERB_PRESET_ROOM;
     switch (roomPreset) {
@@ -298,8 +388,12 @@ inline void applyEaxReverbPreset(
     alEffectf(effect, AL_EAXREVERB_DECAY_TIME, safeDecay);
     alEffectf(effect, AL_EAXREVERB_DECAY_HFRATIO, props.flDecayHFRatio);
     alEffectf(effect, AL_EAXREVERB_DECAY_LFRATIO, props.flDecayLFRatio);
-    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_GAIN, props.flReflectionsGain);
-    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_DELAY, props.flReflectionsDelay);
+    const float ext = clampFinite(externalization, 0.0f, 1.0f, 0.5f);
+    const float reflScale = 0.55f + 1.15f * ext;
+    const float safeReflGain = clampFinite(props.flReflectionsGain * reflScale, 0.0f, 3.16f, props.flReflectionsGain);
+    const float safeReflDelay = clampFinite(props.flReflectionsDelay * (0.85f + 0.35f * ext), 0.0f, 0.3f, props.flReflectionsDelay);
+    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_GAIN, safeReflGain);
+    alEffectf(effect, AL_EAXREVERB_REFLECTIONS_DELAY, safeReflDelay);
     alEffectfv(effect, AL_EAXREVERB_REFLECTIONS_PAN, props.flReflectionsPan);
     alEffectf(effect, AL_EAXREVERB_LATE_REVERB_GAIN, props.flLateReverbGain);
     alEffectf(effect, AL_EAXREVERB_LATE_REVERB_DELAY, props.flLateReverbDelay);

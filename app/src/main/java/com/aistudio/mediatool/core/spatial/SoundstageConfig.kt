@@ -42,6 +42,137 @@ enum class SpatialMotionMode(val label: String) {
     }
 }
 
+enum class SpatialAuxEffect(val label: String) {
+    OFF("Tắt"),
+    ECHO_3D("Echo 3D"),
+    CHORUS("Chorus dày tiếng"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): SpatialAuxEffect =
+            entries.firstOrNull { it.name == value } ?: OFF
+    }
+}
+
+enum class SoundstageQuickPreset(val label: String) {
+    CUSTOM("Tùy chỉnh"),
+    STUDIO_NEAR("Phòng thu gần"),
+    VOCAL_FOCUS("Vocal nổi bật"),
+    LIVE_STAGE("Sân khấu Live"),
+    ORBIT_8D("8D Quay vòng"),
+    CONCERT_HALL("Rạp hòa nhạc"),
+    ;
+
+    fun applyTo(base: SoundstageConfig): SoundstageConfig = when (this) {
+        CUSTOM -> base
+        STUDIO_NEAR -> base.copy(
+            enabled = true,
+            widthPercent = 100f,
+            elevationDeg = 0f,
+            azimuthDeg = 0f,
+            distanceM = 1.4f,
+            roomPreset = AcousticRoomPreset.STUDIO,
+            roomWet = 0.20f,
+            reverbDecayScale = 0.85f,
+            reverbBrightness = 1.0f,
+            externalization = 0.65f,
+            sourceRadiusM = 0.35f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.OFF,
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 40f, elevationDeg = 4f, distanceM = 1.25f, reverbSend = 0.45f),
+                SoundstageLayer.DRUMS to LayerSpatialPose(widthPercent = 90f, elevationDeg = -4f, distanceM = 1.85f, reverbSend = 0.75f),
+                SoundstageLayer.BASS to LayerSpatialPose(widthPercent = 45f, elevationDeg = -8f, distanceM = 1.6f, reverbSend = 0.20f),
+                SoundstageLayer.OTHER to LayerSpatialPose(widthPercent = 115f, elevationDeg = 4f, distanceM = 1.75f, reverbSend = 0.90f),
+                SoundstageLayer.MUSIC to LayerSpatialPose(widthPercent = 110f, elevationDeg = 0f, distanceM = 1.75f, reverbSend = 0.80f),
+            ),
+        )
+        VOCAL_FOCUS -> base.copy(
+            enabled = true,
+            widthPercent = 110f,
+            elevationDeg = 4f,
+            azimuthDeg = 0f,
+            distanceM = 1.2f,
+            roomPreset = AcousticRoomPreset.STUDIO,
+            roomWet = 0.22f,
+            reverbDecayScale = 0.95f,
+            reverbBrightness = 1.05f,
+            externalization = 0.60f,
+            sourceRadiusM = 0.30f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.OFF,
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 30f, elevationDeg = 6f, distanceM = 1.05f, gainDb = 1.5f, reverbSend = 0.30f),
+                SoundstageLayer.DRUMS to LayerSpatialPose(widthPercent = 100f, elevationDeg = -6f, distanceM = 2.2f, gainDb = -0.5f, reverbSend = 0.90f),
+                SoundstageLayer.BASS to LayerSpatialPose(widthPercent = 50f, elevationDeg = -10f, distanceM = 1.9f, reverbSend = 0.20f),
+                SoundstageLayer.OTHER to LayerSpatialPose(widthPercent = 135f, elevationDeg = 8f, distanceM = 2.3f, gainDb = -1.0f, reverbSend = 1.0f),
+                SoundstageLayer.MUSIC to LayerSpatialPose(widthPercent = 130f, elevationDeg = 2f, distanceM = 2.2f, gainDb = -1.0f, reverbSend = 0.95f),
+            ),
+        )
+        LIVE_STAGE -> base.copy(
+            enabled = true,
+            widthPercent = 120f,
+            elevationDeg = 6f,
+            azimuthDeg = 0f,
+            distanceM = 1.9f,
+            roomPreset = AcousticRoomPreset.CLUB_STAGE,
+            roomWet = 0.34f,
+            reverbDecayScale = 1.15f,
+            reverbBrightness = 1.05f,
+            externalization = 0.78f,
+            sourceRadiusM = 0.55f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.CHORUS,
+            auxEffectMix = 0.16f,
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 45f, elevationDeg = 6f, distanceM = 1.45f, reverbSend = 0.60f),
+                SoundstageLayer.DRUMS to LayerSpatialPose(widthPercent = 105f, elevationDeg = -4f, distanceM = 2.3f, reverbSend = 0.95f),
+                SoundstageLayer.BASS to LayerSpatialPose(widthPercent = 55f, elevationDeg = -8f, distanceM = 2.0f, reverbSend = 0.30f),
+                SoundstageLayer.OTHER to LayerSpatialPose(widthPercent = 135f, elevationDeg = 8f, distanceM = 2.1f, reverbSend = 1.0f),
+                SoundstageLayer.MUSIC to LayerSpatialPose(widthPercent = 130f, elevationDeg = 4f, distanceM = 2.1f, reverbSend = 0.95f),
+            ),
+        )
+        ORBIT_8D -> base.copy(
+            enabled = true,
+            widthPercent = 105f,
+            elevationDeg = 4f,
+            azimuthDeg = 0f,
+            distanceM = 1.6f,
+            roomPreset = AcousticRoomPreset.CONCERT_HALL,
+            roomWet = 0.30f,
+            reverbDecayScale = 1.0f,
+            reverbBrightness = 1.0f,
+            externalization = 0.75f,
+            sourceRadiusM = 0.40f,
+            motionMode = SpatialMotionMode.ORBIT_360,
+            motionSpeedHz = 0.08f,
+            auxEffect = SpatialAuxEffect.OFF,
+        )
+        CONCERT_HALL -> base.copy(
+            enabled = true,
+            widthPercent = 130f,
+            elevationDeg = 10f,
+            azimuthDeg = 0f,
+            distanceM = 2.4f,
+            roomPreset = AcousticRoomPreset.CONCERT_HALL,
+            roomWet = 0.42f,
+            reverbDecayScale = 1.30f,
+            reverbBrightness = 0.92f,
+            externalization = 0.85f,
+            sourceRadiusM = 0.70f,
+            motionMode = SpatialMotionMode.STATIC,
+            auxEffect = SpatialAuxEffect.OFF,
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(widthPercent = 50f, elevationDeg = 8f, distanceM = 1.8f, reverbSend = 0.65f),
+                SoundstageLayer.DRUMS to LayerSpatialPose(widthPercent = 110f, elevationDeg = -2f, distanceM = 2.8f, reverbSend = 1.0f),
+                SoundstageLayer.BASS to LayerSpatialPose(widthPercent = 60f, elevationDeg = -6f, distanceM = 2.4f, reverbSend = 0.35f),
+                SoundstageLayer.OTHER to LayerSpatialPose(widthPercent = 140f, elevationDeg = 12f, distanceM = 2.6f, reverbSend = 1.0f),
+                SoundstageLayer.MUSIC to LayerSpatialPose(widthPercent = 135f, elevationDeg = 8f, distanceM = 2.5f, reverbSend = 1.0f),
+            ),
+        )
+    }.normalized()
+}
+
 enum class HoaOrder(val order: Int, val label: String) {
     ORDER_2(2, "Tiêu chuẩn (HOA bậc 2)"),
     ORDER_3(3, "Tối đa (HOA bậc 3)"),
@@ -120,6 +251,9 @@ data class SoundstageConfig(
     val reverbBrightness: Float = 1.0f,
     val motionMode: SpatialMotionMode = SpatialMotionMode.STATIC,
     val motionSpeedHz: Float = 0.08f,
+    val externalization: Float = 0.50f,
+    val auxEffect: SpatialAuxEffect = SpatialAuxEffect.OFF,
+    val auxEffectMix: Float = 0.25f,
     val layerPoses: Map<SoundstageLayer, LayerSpatialPose> = emptyMap(),
 ) {
     fun normalized(): SoundstageConfig {
@@ -134,6 +268,8 @@ data class SoundstageConfig(
             reverbDecayScale = finite(reverbDecayScale, 1.0f).coerceIn(0.4f, 2.0f),
             reverbBrightness = finite(reverbBrightness, 1.0f).coerceIn(0.2f, 1.5f),
             motionSpeedHz = finite(motionSpeedHz, 0.08f).coerceIn(0.02f, 0.35f),
+            externalization = finite(externalization, 0.50f).coerceIn(0f, 1f),
+            auxEffectMix = finite(auxEffectMix, 0.25f).coerceIn(0f, 0.8f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
             customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
@@ -230,6 +366,9 @@ object SoundstagePreferences {
             reverbBrightness = prefs.getFloat("reverb_brightness", 1.0f),
             motionMode = SpatialMotionMode.fromName(prefs.getString("motion_mode", null)),
             motionSpeedHz = prefs.getFloat("motion_speed_hz", 0.08f),
+            externalization = prefs.getFloat("externalization", 0.50f),
+            auxEffect = SpatialAuxEffect.fromName(prefs.getString("aux_effect", null)),
+            auxEffectMix = prefs.getFloat("aux_effect_mix", 0.25f),
             layerPoses = buildMap {
                 for (layer in SoundstageLayer.entries) {
                     val keyPrefix = "layer_${layer.name}_"
@@ -298,6 +437,9 @@ object SoundstagePreferences {
             .putFloat("reverb_brightness", v.reverbBrightness)
             .putString("motion_mode", v.motionMode.name)
             .putFloat("motion_speed_hz", v.motionSpeedHz)
+            .putFloat("externalization", v.externalization)
+            .putString("aux_effect", v.auxEffect.name)
+            .putFloat("aux_effect_mix", v.auxEffectMix)
             .apply {
                 if (v.customSofaPath == null) remove("custom_sofa_path")
                 else putString("custom_sofa_path", v.customSofaPath)

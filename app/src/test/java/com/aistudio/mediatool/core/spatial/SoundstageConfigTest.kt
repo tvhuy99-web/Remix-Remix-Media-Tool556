@@ -92,4 +92,21 @@ class SoundstageConfigTest {
         assertEquals(AcousticRoomPreset.CLUB_STAGE, AcousticRoomPreset.fromName("CLUB_STAGE"))
         assertEquals(SpatialMotionMode.HEAD_TRACKING, SpatialMotionMode.fromName("HEAD_TRACKING"))
     }
+
+    @Test
+    fun quickPresetsAndAuxEffectClampCleanly() {
+        val base = SoundstageConfig(mode = SoundstageMode.MULTI_LAYER, headphoneEqPreset = HeadphoneEqPreset.HARMAN_OVER_EAR)
+        val live = SoundstageQuickPreset.LIVE_STAGE.applyTo(base)
+        assertEquals(SoundstageMode.MULTI_LAYER, live.mode)
+        assertEquals(HeadphoneEqPreset.HARMAN_OVER_EAR, live.headphoneEqPreset)
+        assertEquals(AcousticRoomPreset.CLUB_STAGE, live.roomPreset)
+        assertEquals(SpatialAuxEffect.CHORUS, live.auxEffect)
+
+        val orbit = SoundstageQuickPreset.ORBIT_8D.applyTo(base)
+        assertEquals(SpatialMotionMode.ORBIT_360, orbit.motionMode)
+
+        val clamped = SoundstageConfig(externalization = 5f, auxEffectMix = 2f).normalized()
+        assertEquals(1f, clamped.externalization, 0f)
+        assertEquals(0.8f, clamped.auxEffectMix, 0f)
+    }
 }

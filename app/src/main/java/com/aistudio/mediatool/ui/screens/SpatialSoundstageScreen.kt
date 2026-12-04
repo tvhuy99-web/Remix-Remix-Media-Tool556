@@ -72,6 +72,8 @@ import com.aistudio.mediatool.core.spatial.SoundstageExporter
 import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
+import com.aistudio.mediatool.core.spatial.SoundstageQuickPreset
+import com.aistudio.mediatool.core.spatial.SpatialAuxEffect
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
 import com.aistudio.mediatool.core.spatial.SpatialMotionMode
 import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
@@ -132,6 +134,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     var exoPosMs by remember { mutableLongStateOf(0L) }
     var exoDurMs by remember { mutableLongStateOf(0L) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var activeQuickPreset by rememberSaveable { mutableStateOf(SoundstageQuickPreset.CUSTOM) }
 
     var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
     var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
@@ -540,6 +543,21 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!isBrirActive) {
+                    CompactDropdown(
+                        label = "Cấu hình nhanh",
+                        values = SoundstageQuickPreset.entries.map { it.label },
+                        selectedIndex = activeQuickPreset.ordinal,
+                        onSelected = { idx ->
+                            val preset = SoundstageQuickPreset.entries[idx]
+                            activeQuickPreset = preset
+                            if (preset != SoundstageQuickPreset.CUSTOM) {
+                                updateConfig(preset.applyTo(config))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 if (isMultiMode) {
                     if (isSeparating) {
@@ -735,6 +753,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             onValueChange = { updateConfig(config.copy(reverbBrightness = it)) },
                             valueRange = 0.2f..1.5f,
                         )
+                        AccessibleSliderColumn(
+                            label = "Độ nổi ngoài đầu: ${(config.externalization * 100f).roundToInt()}%",
+                            value = config.externalization,
+                            onValueChange = { updateConfig(config.copy(externalization = it)) },
+                            valueRange = 0f..1f,
+                        )
                     }
                 }
                 AccessibleSwitchRow(
@@ -808,9 +832,27 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             onValueChange = { updateConfig(config.copy(sourceRadiusM = it)) },
                             valueRange = 0f..1.5f,
                         )
+                        CompactDropdown(
+                            label = "Hiệu ứng phụ EFX",
+                            values = SpatialAuxEffect.entries.map { it.label },
+                            selectedIndex = config.auxEffect.ordinal,
+                            onSelected = { idx ->
+                                updateConfig(config.copy(auxEffect = SpatialAuxEffect.entries[idx]))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (config.auxEffect != SpatialAuxEffect.OFF) {
+                            AccessibleSliderColumn(
+                                label = "Mức hiệu ứng phụ: ${(config.auxEffectMix * 100f).roundToInt()}%",
+                                value = config.auxEffectMix,
+                                onValueChange = { updateConfig(config.copy(auxEffectMix = it)) },
+                                valueRange = 0f..0.8f,
+                            )
+                        }
                     }
                     OutlinedButton(
                         onClick = {
+                            activeQuickPreset = SoundstageQuickPreset.CUSTOM
                             updateConfig(
                                 SoundstageConfig(
                                     mode = config.mode,

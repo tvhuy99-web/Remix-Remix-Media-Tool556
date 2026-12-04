@@ -432,6 +432,11 @@ struct SoundstageParams {
     float roomWet = 0.25f;
     bool preserveBass = true;
     int hoaOrder = 2;
+    float sourceRadiusM = 0.35f;
+    float reverbDecayScale = 1.0f;
+    float reverbBrightness = 1.0f;
+    int motionMode = 0;
+    float motionSpeedHz = 0.08f;
 };
 
 class RealtimeSpatialSession {
@@ -550,16 +555,43 @@ public:
 
     void updateParams(const SoundstageParams& next) {
         std::lock_guard<std::mutex> lock(audioMutex_);
-        const bool roomChanged = next.roomPreset != params_.roomPreset || std::fabs(next.roomWet - params_.roomWet) > 0.005f;
+        const bool roomChanged =
+            next.roomPreset != params_.roomPreset ||
+            std::fabs(next.roomWet - params_.roomWet) > 0.005f ||
+            std::fabs(next.reverbDecayScale - params_.reverbDecayScale) > 0.01f ||
+            std::fabs(next.reverbBrightness - params_.reverbBrightness) > 0.01f;
         const bool poseChanged =
             std::fabs(next.widthPercent - params_.widthPercent) > 0.25f ||
             std::fabs(next.elevationDeg - params_.elevationDeg) > 0.25f ||
             std::fabs(next.azimuthDeg - params_.azimuthDeg) > 0.25f ||
-            std::fabs(next.distanceM - params_.distanceM) > 0.01f;
+            std::fabs(next.distanceM - params_.distanceM) > 0.01f ||
+            std::fabs(next.sourceRadiusM - params_.sourceRadiusM) > 0.01f ||
+            next.motionMode != params_.motionMode;
+        const bool motionReset = next.motionMode != params_.motionMode;
         params_ = next;
+        if (motionReset) {
+            motionPhaseRad_ = 0.0;
+            if (params_.motionMode != 3) {
+                listenerYawDeg_ = 0.0f;
+                listenerPitchDeg_ = 0.0f;
+            }
+        }
         if (initialized_ && (roomChanged || poseChanged)) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            if (motionReset && params_.motionMode != 3) {
+                mediatool_openal::applyListenerOrientation(0.0f, 0.0f);
+            }
             applyOpenAlParamsLocked();
+        }
+    }
+
+    void updateListenerOrientation(float yawDeg, float pitchDeg) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        listenerYawDeg_ = clampFinite(yawDeg, -180.0f, 180.0f, 0.0f);
+        listenerPitchDeg_ = clampFinite(pitchDeg, -60.0f, 60.0f, 0.0f);
+        if (initialized_ && params_.motionMode == 3) {
+            mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            mediatool_openal::applyListenerOrientation(listenerYawDeg_, listenerPitchDeg_);
         }
     }
 
@@ -587,6 +619,7 @@ public:
             }
             alSourcePlayv(2, sources_);
         }
+        motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
     }
 
@@ -617,24 +650,43 @@ public:
     bool hasTail() const { return brirConvolver_.isLoaded() || (efxAvailable_ && params_.roomPreset > 0 && params_.roomWet > 0.001f); }
 
 private:
-    void applyOpenAlParamsLocked() {
-        if (!context_) return;
+    void applySourcePositionsLocked(float azimuthOffsetDeg) {
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
         const float distM = clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f);
+        const float centerAz = params_.azimuthDeg + azimuthOffsetDeg;
 
-        const auto posL = directionFromAngles(params_.azimuthDeg - halfAngleDeg, params_.elevationDeg);
-        const auto posR = directionFromAngles(params_.azimuthDeg + halfAngleDeg, params_.elevationDeg);
+        const auto posL = directionFromAngles(centerAz - halfAngleDeg, params_.elevationDeg);
+        const auto posR = directionFromAngles(centerAz + halfAngleDeg, params_.elevationDeg);
         alSource3f(sources_[0], AL_POSITION, posL.x * distM, posL.y * distM, posL.z * distM);
         alSource3f(sources_[1], AL_POSITION, posR.x * distM, posR.y * distM, posR.z * distM);
+        mediatool_openal::applySourceRadius(sources_[0], params_.sourceRadiusM);
+        mediatool_openal::applySourceRadius(sources_[1], params_.sourceRadiusM);
+    }
+
+    void applyOpenAlParamsLocked() {
+        if (!context_) return;
+        const float azOffset = mediatool_openal::computeMotionAzimuthOffsetDeg(params_.motionMode, motionPhaseRad_);
+        applySourcePositionsLocked(azOffset);
 
         if (efxAvailable_ && effectSlot_ && reverbEffect_) {
             const bool wantRoom = params_.roomPreset > 0 && params_.roomWet > 0.001f;
             if (wantRoom) {
-                if (lastAppliedRoomPreset_ != params_.roomPreset) {
-                    mediatool_openal::applyEaxReverbPreset(reverbEffect_, params_.roomPreset);
+                const bool reverbDirty =
+                    lastAppliedRoomPreset_ != params_.roomPreset ||
+                    std::fabs(lastAppliedDecayScale_ - params_.reverbDecayScale) > 0.01f ||
+                    std::fabs(lastAppliedBrightness_ - params_.reverbBrightness) > 0.01f;
+                if (reverbDirty) {
+                    mediatool_openal::applyEaxReverbPreset(
+                        reverbEffect_,
+                        params_.roomPreset,
+                        params_.reverbDecayScale,
+                        params_.reverbBrightness
+                    );
                     alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(reverbEffect_));
                     lastAppliedRoomPreset_ = params_.roomPreset;
+                    lastAppliedDecayScale_ = params_.reverbDecayScale;
+                    lastAppliedBrightness_ = params_.reverbBrightness;
                 }
                 const float wetGain = clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f);
                 alAuxiliaryEffectSlotf(effectSlot_, AL_EFFECTSLOT_GAIN, wetGain);
@@ -705,6 +757,15 @@ private:
         }
 
         // OpenAL Soft 3D Binaural + EFX EAX Reverb path
+        if (params_.motionMode == 1 || params_.motionMode == 2) {
+            const double speed = static_cast<double>(clampFinite(params_.motionSpeedHz, 0.02f, 0.35f, 0.08f));
+            motionPhaseRad_ += 2.0 * static_cast<double>(kPi) * speed * (static_cast<double>(count) / static_cast<double>(sampleRate_));
+            if (motionPhaseRad_ > 2.0 * static_cast<double>(kPi) * 1000.0) {
+                motionPhaseRad_ = std::fmod(motionPhaseRad_, 2.0 * static_cast<double>(kPi));
+            }
+            const float azOffset = mediatool_openal::computeMotionAzimuthOffsetDeg(params_.motionMode, motionPhaseRad_);
+            applySourcePositionsLocked(azOffset);
+        }
         for (int i = 0; i < count; ++i) {
             const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
             const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
@@ -803,6 +864,11 @@ private:
     bool initialized_ = false;
     bool efxAvailable_ = false;
     int lastAppliedRoomPreset_ = -1;
+    float lastAppliedDecayScale_ = -1.0f;
+    float lastAppliedBrightness_ = -1.0f;
+    double motionPhaseRad_ = 0.0;
+    float listenerYawDeg_ = 0.0f;
+    float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
 
     SoundstageParams params_{};
@@ -867,7 +933,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder
+    jint hoaOrder,
+    jfloat sourceRadiusM,
+    jfloat reverbDecayScale,
+    jfloat reverbBrightness,
+    jint motionMode,
+    jfloat motionSpeedHz
 ) {
     if (handle == 0L) return;
     auto* session = reinterpret_cast<RealtimeSpatialSession*>(handle);
@@ -877,11 +948,28 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     next.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
     next.azimuthDeg = clampFinite(azimuthDeg, -90.0f, 90.0f, 0.0f);
     next.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
-    next.roomPreset = std::max(0, std::min(3, static_cast<int>(roomPreset)));
+    next.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     next.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
     next.preserveBass = (preserveBass == JNI_TRUE);
     next.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
+    next.sourceRadiusM = clampFinite(sourceRadiusM, 0.0f, 1.5f, 0.35f);
+    next.reverbDecayScale = clampFinite(reverbDecayScale, 0.4f, 2.0f, 1.0f);
+    next.reverbBrightness = clampFinite(reverbBrightness, 0.2f, 1.5f, 1.0f);
+    next.motionMode = std::max(0, std::min(3, static_cast<int>(motionMode)));
+    next.motionSpeedHz = clampFinite(motionSpeedHz, 0.02f, 0.35f, 0.08f);
     session->updateParams(next);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateListenerOrientation(
+    JNIEnv*,
+    jobject,
+    jlong handle,
+    jfloat yawDeg,
+    jfloat pitchDeg
+) {
+    if (handle == 0L) return;
+    reinterpret_cast<RealtimeSpatialSession*>(handle)->updateListenerOrientation(yawDeg, pitchDeg);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -943,6 +1031,11 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jfloat roomWet,
     jboolean preserveBass,
     jint hoaOrder,
+    jfloat sourceRadiusM,
+    jfloat reverbDecayScale,
+    jfloat reverbBrightness,
+    jint motionMode,
+    jfloat motionSpeedHz,
     jfloat eqPreampDb,
     jintArray eqTypesJ,
     jfloatArray eqFreqsJ,
@@ -965,10 +1058,16 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     params.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
     params.azimuthDeg = clampFinite(azimuthDeg, -90.0f, 90.0f, 0.0f);
     params.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
-    params.roomPreset = std::max(0, std::min(3, static_cast<int>(roomPreset)));
+    params.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     params.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
     params.preserveBass = (preserveBass == JNI_TRUE);
     params.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
+    params.sourceRadiusM = clampFinite(sourceRadiusM, 0.0f, 1.5f, 0.35f);
+    params.reverbDecayScale = clampFinite(reverbDecayScale, 0.4f, 2.0f, 1.0f);
+    params.reverbBrightness = clampFinite(reverbBrightness, 0.2f, 1.5f, 1.0f);
+    // Offline export keeps head-tracking (3) static while rendering orbit/sway (1, 2).
+    params.motionMode = (motionMode == 1 || motionMode == 2) ? static_cast<int>(motionMode) : 0;
+    params.motionSpeedHz = clampFinite(motionSpeedHz, 0.02f, 0.35f, 0.08f);
     session.updateParams(params);
     const int eqCount = eqTypesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(eqTypesJ)) : 0;
     if (eqCount > 0 && eqFreqsJ && eqGainsJ && eqQsJ) {

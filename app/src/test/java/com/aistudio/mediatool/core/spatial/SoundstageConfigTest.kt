@@ -69,4 +69,27 @@ class SoundstageConfigTest {
         assertEquals("ku100_anechoic_stereo.wav", BundledBrirPreset.KU100_STUDIO.assetFileName)
         assertEquals("fabian_studio_stereo.wav", BundledBrirPreset.FABIAN_STUDIO.assetFileName)
     }
+
+    @Test
+    fun openAlExtendedParamsClampAndDefaultSafely() {
+        val raw = SoundstageConfig(
+            sourceRadiusM = 5.0f,
+            reverbDecayScale = 0.1f,
+            reverbBrightness = 3.0f,
+            motionMode = SpatialMotionMode.ORBIT_360,
+            motionSpeedHz = 2.0f,
+            layerPoses = mapOf(
+                SoundstageLayer.VOCALS to LayerSpatialPose(reverbSend = -1.0f),
+            ),
+        ).normalized()
+
+        assertEquals(1.5f, raw.sourceRadiusM, 0f)
+        assertEquals(0.4f, raw.reverbDecayScale, 0f)
+        assertEquals(1.5f, raw.reverbBrightness, 0f)
+        assertEquals(0.35f, raw.motionSpeedHz, 0f)
+        assertEquals(0f, raw.poseFor(SoundstageLayer.VOCALS).reverbSend, 0f)
+        assertEquals(0.25f, raw.poseFor(SoundstageLayer.BASS).reverbSend, 0f)
+        assertEquals(AcousticRoomPreset.CLUB_STAGE, AcousticRoomPreset.fromName("CLUB_STAGE"))
+        assertEquals(SpatialMotionMode.HEAD_TRACKING, SpatialMotionMode.fromName("HEAD_TRACKING"))
+    }
 }

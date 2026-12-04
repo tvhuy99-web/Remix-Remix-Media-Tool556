@@ -64,6 +64,7 @@ import com.aistudio.mediatool.core.ml.StemModelRegistry
 import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BundledBrirPreset
+import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
@@ -72,6 +73,7 @@ import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
+import com.aistudio.mediatool.core.spatial.SpatialMotionMode
 import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
 import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import com.aistudio.mediatool.ui.components.CompactDropdown
@@ -108,6 +110,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
     val multiPlayer = remember { MultiLayerAudioPlayer(context, config) }
+    val headTracker = remember {
+        HeadTrackingController(context) { yawDeg, pitchDeg ->
+            spatialProcessor.updateListenerOrientation(yawDeg, pitchDeg)
+            multiPlayer.updateListenerOrientation(yawDeg, pitchDeg)
+        }
+    }
 
     val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
     val multiPosMs by multiPlayer.positionMs.collectAsStateWithLifecycle()
@@ -180,8 +188,21 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         }
     }
 
+    DisposableEffect(config.motionMode, isBrirActive) {
+        val wantHeadTracking = !isBrirActive && config.motionMode == SpatialMotionMode.HEAD_TRACKING
+        if (wantHeadTracking) {
+            headTracker.start()
+        } else {
+            headTracker.stop()
+        }
+        onDispose {
+            headTracker.stop()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            headTracker.stop()
             activeSeparator?.cancel()
             separationJob?.cancel()
             exportJob?.cancel()
@@ -595,6 +616,14 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(gainDb = it))) },
                             valueRange = -12f..6f,
                         )
+                        if (config.roomPreset != AcousticRoomPreset.OFF) {
+                            AccessibleSliderColumn(
+                                label = "Độ vang lớp: ${(pose.reverbSend * 100f).roundToInt()}%",
+                                value = pose.reverbSend,
+                                onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(reverbSend = it))) },
+                                valueRange = 0f..1f,
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -641,6 +670,38 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         valueRange = 0.8f..5.0f,
                     )
                 }
+                if (!isBrirActive) {
+                    CompactDropdown(
+                        label = "Chuyển động 3D",
+                        values = SpatialMotionMode.entries.map { it.label },
+                        selectedIndex = config.motionMode.ordinal,
+                        onSelected = { idx ->
+                            val nextMotion = SpatialMotionMode.entries[idx]
+                            if (nextMotion == SpatialMotionMode.HEAD_TRACKING && !headTracker.isAvailable) {
+                                Toast.makeText(context, "Thiết bị không có cảm biến xoay", Toast.LENGTH_SHORT).show()
+                                return@CompactDropdown
+                            }
+                            updateConfig(config.copy(motionMode = nextMotion))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (config.motionMode == SpatialMotionMode.ORBIT_360 || config.motionMode == SpatialMotionMode.SWAY_FRONT) {
+                        val cycleSec = (1f / config.motionSpeedHz.coerceAtLeast(0.02f))
+                        AccessibleSliderColumn(
+                            label = "Tốc độ chuyển động: ${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
+                            value = config.motionSpeedHz,
+                            onValueChange = { updateConfig(config.copy(motionSpeedHz = it)) },
+                            valueRange = 0.02f..0.35f,
+                        )
+                    } else if (config.motionMode == SpatialMotionMode.HEAD_TRACKING) {
+                        OutlinedButton(
+                            onClick = { headTracker.recenter() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Căn giữa hướng đầu")
+                        }
+                    }
+                }
             }
 
             // 3. Phòng nghe
@@ -661,6 +722,18 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             value = config.roomWet,
                             onValueChange = { updateConfig(config.copy(roomWet = it)) },
                             valueRange = 0f..1f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Thời gian ngân: ${String.format(Locale.US, "%.1fx", config.reverbDecayScale)}",
+                            value = config.reverbDecayScale,
+                            onValueChange = { updateConfig(config.copy(reverbDecayScale = it)) },
+                            valueRange = 0.4f..2.0f,
+                        )
+                        AccessibleSliderColumn(
+                            label = "Độ sáng phòng: ${(config.reverbBrightness * 100f).roundToInt()}%",
+                            value = config.reverbBrightness,
+                            onValueChange = { updateConfig(config.copy(reverbBrightness = it)) },
+                            valueRange = 0.2f..1.5f,
                         )
                     }
                 }
@@ -727,6 +800,14 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         ) {
                             Text(if (config.customEqPath == null) "Chọn tệp AutoEQ (.txt)" else "Đổi tệp AutoEQ (.txt)")
                         }
+                    }
+                    if (!isBrirActive) {
+                        AccessibleSliderColumn(
+                            label = "Độ dày nguồn âm: ${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
+                            value = config.sourceRadiusM,
+                            onValueChange = { updateConfig(config.copy(sourceRadiusM = it)) },
+                            valueRange = 0f..1.5f,
+                        )
                     }
                     OutlinedButton(
                         onClick = {

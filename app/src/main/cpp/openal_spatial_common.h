@@ -206,7 +206,54 @@ private:
     size_t writePos_ = 0;
 };
 
-inline void applyEaxReverbPreset(ALuint effect, int roomPreset) {
+inline void applySourceRadius(ALuint source, float radiusM) {
+#ifdef AL_SOURCE_RADIUS
+    if (source && alIsExtensionPresent("AL_EXT_SOURCE_RADIUS") == AL_TRUE) {
+        alSourcef(source, AL_SOURCE_RADIUS, clampFinite(radiusM, 0.0f, 2.0f, 0.0f));
+    }
+#else
+    (void)source;
+    (void)radiusM;
+#endif
+}
+
+inline void applyListenerOrientation(float yawDeg, float pitchDeg) {
+    const float yaw = clampFinite(yawDeg, -180.0f, 180.0f, 0.0f) * kPi / 180.0f;
+    const float pitch = clampFinite(pitchDeg, -60.0f, 60.0f, 0.0f) * kPi / 180.0f;
+    const float cosP = std::cos(pitch);
+    const float sinP = std::sin(pitch);
+    const float sinY = std::sin(yaw);
+    const float cosY = std::cos(yaw);
+
+    // OpenAL right-handed coordinates: forward = (0, 0, -1), up = (0, 1, 0)
+    const ALfloat ori[6] = {
+        cosP * sinY,
+        sinP,
+        -cosP * cosY,
+        -sinP * sinY,
+        cosP,
+        sinP * cosY
+    };
+    alListenerfv(AL_ORIENTATION, ori);
+}
+
+inline float computeMotionAzimuthOffsetDeg(int motionMode, double phaseRad) {
+    if (motionMode == 1) { // ORBIT_360
+        const double deg = std::fmod(phaseRad * (180.0 / static_cast<double>(kPi)), 360.0);
+        return static_cast<float>(deg);
+    }
+    if (motionMode == 2) { // SWAY_FRONT
+        return static_cast<float>(55.0 * std::sin(phaseRad));
+    }
+    return 0.0f;
+}
+
+inline void applyEaxReverbPreset(
+    ALuint effect,
+    int roomPreset,
+    float decayScale = 1.0f,
+    float brightness = 1.0f
+) {
     EFXEAXREVERBPROPERTIES props = EFX_REVERB_PRESET_ROOM;
     switch (roomPreset) {
         case 1: // STUDIO
@@ -218,18 +265,37 @@ inline void applyEaxReverbPreset(ALuint effect, int roomPreset) {
         case 3: // CONCERT_HALL
             props = EFX_REVERB_PRESET_CONCERTHALL;
             break;
+        case 4: // CLUB_STAGE
+            props = EFX_REVERB_PRESET_AUDITORIUM;
+            break;
+        case 5: // ARENA
+            props = EFX_REVERB_PRESET_ARENA;
+            break;
         default:
             props = EFX_REVERB_PRESET_ROOM;
             break;
     }
 
+    const float safeDecay = clampFinite(
+        props.flDecayTime * clampFinite(decayScale, 0.4f, 2.0f, 1.0f),
+        0.1f,
+        20.0f,
+        props.flDecayTime
+    );
+    const float safeGainHf = clampFinite(
+        props.flGainHF * clampFinite(brightness, 0.2f, 1.5f, 1.0f),
+        0.05f,
+        1.0f,
+        props.flGainHF
+    );
+
     alEffecti(effect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
     alEffectf(effect, AL_EAXREVERB_DENSITY, props.flDensity);
     alEffectf(effect, AL_EAXREVERB_DIFFUSION, props.flDiffusion);
     alEffectf(effect, AL_EAXREVERB_GAIN, props.flGain);
-    alEffectf(effect, AL_EAXREVERB_GAINHF, props.flGainHF);
+    alEffectf(effect, AL_EAXREVERB_GAINHF, safeGainHf);
     alEffectf(effect, AL_EAXREVERB_GAINLF, props.flGainLF);
-    alEffectf(effect, AL_EAXREVERB_DECAY_TIME, props.flDecayTime);
+    alEffectf(effect, AL_EAXREVERB_DECAY_TIME, safeDecay);
     alEffectf(effect, AL_EAXREVERB_DECAY_HFRATIO, props.flDecayHFRatio);
     alEffectf(effect, AL_EAXREVERB_DECAY_LFRATIO, props.flDecayLFRatio);
     alEffectf(effect, AL_EAXREVERB_REFLECTIONS_GAIN, props.flReflectionsGain);

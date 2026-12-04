@@ -42,6 +42,7 @@ struct ObjectPoseParams {
     float gainDb = 0.0f;
     bool muted = false;
     bool solo = false;
+    float reverbSend = 1.0f;
 };
 
 struct MultiGlobalParams {
@@ -50,6 +51,11 @@ struct MultiGlobalParams {
     float roomWet = 0.25f;
     bool preserveBass = true;
     int hoaOrder = 2;
+    float sourceRadiusM = 0.35f;
+    float reverbDecayScale = 1.0f;
+    float reverbBrightness = 1.0f;
+    int motionMode = 0;
+    float motionSpeedHz = 0.08f;
 };
 
 /**
@@ -130,8 +136,16 @@ public:
         if (alcIsExtensionPresent(device_, "ALC_EXT_EFX") == ALC_TRUE) {
             alGenAuxiliaryEffectSlots(1, &effectSlot_);
             alGenEffects(1, &reverbEffect_);
+            alGenFilters(numObjects_, sendFilters_);
             if (alGetError() == AL_NO_ERROR && effectSlot_ && reverbEffect_) {
                 alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
+                for (int obj = 0; obj < numObjects_; ++obj) {
+                    if (sendFilters_[obj]) {
+                        alFilteri(sendFilters_[obj], AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+                        alFilterf(sendFilters_[obj], AL_LOWPASS_GAIN, 1.0f);
+                        alFilterf(sendFilters_[obj], AL_LOWPASS_GAINHF, 0.85f);
+                    }
+                }
                 efxAvailable_ = true;
             }
         }
@@ -160,11 +174,38 @@ public:
 
     void updateGlobal(const MultiGlobalParams& next) {
         std::lock_guard<std::mutex> lock(audioMutex_);
-        const bool roomChanged = next.roomPreset != global_.roomPreset || std::fabs(next.roomWet - global_.roomWet) > 0.005f;
+        const bool changed =
+            next.roomPreset != global_.roomPreset ||
+            std::fabs(next.roomWet - global_.roomWet) > 0.005f ||
+            std::fabs(next.sourceRadiusM - global_.sourceRadiusM) > 0.01f ||
+            std::fabs(next.reverbDecayScale - global_.reverbDecayScale) > 0.01f ||
+            std::fabs(next.reverbBrightness - global_.reverbBrightness) > 0.01f ||
+            next.motionMode != global_.motionMode;
+        const bool motionReset = next.motionMode != global_.motionMode;
         global_ = next;
-        if (initialized_ && roomChanged) {
+        if (motionReset) {
+            motionPhaseRad_ = 0.0;
+            if (global_.motionMode != 3) {
+                listenerYawDeg_ = 0.0f;
+                listenerPitchDeg_ = 0.0f;
+            }
+        }
+        if (initialized_ && changed) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            if (motionReset && global_.motionMode != 3) {
+                mediatool_openal::applyListenerOrientation(0.0f, 0.0f);
+            }
             applyOpenAlParamsLocked();
+        }
+    }
+
+    void updateListenerOrientation(float yawDeg, float pitchDeg) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        listenerYawDeg_ = clampF(yawDeg, -180.0f, 180.0f, 0.0f);
+        listenerPitchDeg_ = clampF(pitchDeg, -60.0f, 60.0f, 0.0f);
+        if (initialized_ && global_.motionMode == 3) {
+            mediatool_openal::ScopedThreadContext ctxGuard(context_);
+            mediatool_openal::applyListenerOrientation(listenerYawDeg_, listenerPitchDeg_);
         }
     }
 
@@ -177,10 +218,17 @@ public:
             std::fabs(next.elevationDeg - prev.elevationDeg) > 0.25f ||
             std::fabs(next.azimuthDeg - prev.azimuthDeg) > 0.25f ||
             std::fabs(next.distanceM - prev.distanceM) > 0.01f;
+        const bool reverbSendChanged = std::fabs(next.reverbSend - prev.reverbSend) > 0.005f;
         objects_[index] = next;
-        if (initialized_ && poseChanged) {
+        if (initialized_ && (poseChanged || reverbSendChanged)) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
-            applyObjectPoseLocked(index);
+            if (poseChanged) {
+                const float azOff = mediatool_openal::computeMotionAzimuthOffsetDeg(global_.motionMode, motionPhaseRad_);
+                applyObjectPoseLocked(index, azOff);
+            }
+            if (reverbSendChanged) {
+                applyObjectReverbSendLocked(index);
+            }
         }
     }
 
@@ -198,6 +246,7 @@ public:
         bassDelayL_.reset();
         bassDelayR_.reset();
         headphoneEq_.reset();
+        motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = global_.enabled ? 1.0f : 0.0f;
         bool anySolo = false;
         for (int obj = 0; obj < numObjects_; ++obj) {
@@ -241,39 +290,69 @@ public:
     bool hasTail() const { return efxAvailable_ && global_.roomPreset > 0 && global_.roomWet > 0.001f; }
 
 private:
-    void applyObjectPoseLocked(int obj) {
+    void applyObjectPoseLocked(int obj, float azimuthOffsetDeg = 0.0f) {
         const auto& op = objects_[obj];
         const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         const float halfAngle = std::min(85.0f, 48.0f * widthNorm);
         const float dist = clampF(op.distanceM, 0.5f, 5.0f, 1.5f);
-        const auto pL = mediatool_openal::directionFromAngles(op.azimuthDeg - halfAngle, op.elevationDeg);
-        const auto pR = mediatool_openal::directionFromAngles(op.azimuthDeg + halfAngle, op.elevationDeg);
+        const float centerAz = op.azimuthDeg + azimuthOffsetDeg;
+        const auto pL = mediatool_openal::directionFromAngles(centerAz - halfAngle, op.elevationDeg);
+        const auto pR = mediatool_openal::directionFromAngles(centerAz + halfAngle, op.elevationDeg);
         alSource3f(sources_[obj * 2], AL_POSITION, pL.x * dist, pL.y * dist, pL.z * dist);
         alSource3f(sources_[obj * 2 + 1], AL_POSITION, pR.x * dist, pR.y * dist, pR.z * dist);
+        mediatool_openal::applySourceRadius(sources_[obj * 2], global_.sourceRadiusM);
+        mediatool_openal::applySourceRadius(sources_[obj * 2 + 1], global_.sourceRadiusM);
+    }
+
+    void applyObjectReverbSendLocked(int obj) {
+        if (!efxAvailable_ || !effectSlot_) return;
+        const bool wantRoom = global_.roomPreset > 0 && global_.roomWet > 0.001f;
+        const float sendGain = clampF(objects_[obj].reverbSend, 0.0f, 1.0f, 1.0f);
+        if (wantRoom && sendGain > 0.001f) {
+            const ALuint flt = sendFilters_[obj];
+            if (flt) {
+                alFilterf(flt, AL_LOWPASS_GAIN, sendGain);
+                alFilterf(flt, AL_LOWPASS_GAINHF, 0.85f);
+            }
+            const ALint filterId = flt ? static_cast<ALint>(flt) : AL_FILTER_NULL;
+            alSource3i(sources_[obj * 2], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, filterId);
+            alSource3i(sources_[obj * 2 + 1], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, filterId);
+        } else {
+            alSource3i(sources_[obj * 2], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+            alSource3i(sources_[obj * 2 + 1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+        }
     }
 
     void applyOpenAlParamsLocked() {
         if (!context_) return;
+        const float azOff = mediatool_openal::computeMotionAzimuthOffsetDeg(global_.motionMode, motionPhaseRad_);
         for (int obj = 0; obj < numObjects_; ++obj) {
-            applyObjectPoseLocked(obj);
+            applyObjectPoseLocked(obj, azOff);
         }
         if (efxAvailable_ && effectSlot_ && reverbEffect_) {
             const bool wantRoom = global_.roomPreset > 0 && global_.roomWet > 0.001f;
             if (wantRoom) {
-                if (lastAppliedRoomPreset_ != global_.roomPreset) {
-                    mediatool_openal::applyEaxReverbPreset(reverbEffect_, global_.roomPreset);
+                const bool reverbDirty =
+                    lastAppliedRoomPreset_ != global_.roomPreset ||
+                    std::fabs(lastAppliedDecayScale_ - global_.reverbDecayScale) > 0.01f ||
+                    std::fabs(lastAppliedBrightness_ - global_.reverbBrightness) > 0.01f;
+                if (reverbDirty) {
+                    mediatool_openal::applyEaxReverbPreset(
+                        reverbEffect_,
+                        global_.roomPreset,
+                        global_.reverbDecayScale,
+                        global_.reverbBrightness
+                    );
                     alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(reverbEffect_));
                     lastAppliedRoomPreset_ = global_.roomPreset;
+                    lastAppliedDecayScale_ = global_.reverbDecayScale;
+                    lastAppliedBrightness_ = global_.reverbBrightness;
                 }
                 const float wetGain = clampF(global_.roomWet, 0.0f, 1.0f, 0.25f);
                 alAuxiliaryEffectSlotf(effectSlot_, AL_EFFECTSLOT_GAIN, wetGain);
-                for (int i = 0; i < numObjects_ * 2; ++i) {
-                    alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
-                }
-            } else {
-                for (int i = 0; i < numObjects_ * 2; ++i) {
-                    alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-                }
+            }
+            for (int obj = 0; obj < numObjects_; ++obj) {
+                applyObjectReverbSendLocked(obj);
             }
         }
     }
@@ -328,6 +407,19 @@ private:
                 const float side = 0.5f * (procL - procR) * sideGain;
                 ringsL_[obj].pushSample(mid + side);
                 ringsR_[obj].pushSample(mid - side);
+            }
+        }
+
+        if (global_.motionMode == 1 || global_.motionMode == 2) {
+            const double speed = static_cast<double>(clampF(global_.motionSpeedHz, 0.02f, 0.35f, 0.08f));
+            motionPhaseRad_ += 2.0 * static_cast<double>(mediatool_openal::kPi) * speed *
+                (static_cast<double>(count) / static_cast<double>(sampleRate_));
+            if (motionPhaseRad_ > 2.0 * static_cast<double>(mediatool_openal::kPi) * 1000.0) {
+                motionPhaseRad_ = std::fmod(motionPhaseRad_, 2.0 * static_cast<double>(mediatool_openal::kPi));
+            }
+            const float azOff = mediatool_openal::computeMotionAzimuthOffsetDeg(global_.motionMode, motionPhaseRad_);
+            for (int obj = 0; obj < numObjects_; ++obj) {
+                applyObjectPoseLocked(obj, azOff);
             }
         }
 
@@ -396,6 +488,14 @@ private:
                 alDeleteEffects(1, &reverbEffect_);
                 reverbEffect_ = 0;
             }
+            bool hasFilter = false;
+            for (int obj = 0; obj < numObjects_; ++obj) {
+                if (sendFilters_[obj]) { hasFilter = true; break; }
+            }
+            if (hasFilter) {
+                alDeleteFilters(numObjects_, sendFilters_);
+                std::fill(std::begin(sendFilters_), std::end(sendFilters_), 0);
+            }
         }
         if (alcGetCurrentContext() == context_) {
             alcMakeContextCurrent(nullptr);
@@ -419,6 +519,11 @@ private:
     bool initialized_ = false;
     bool efxAvailable_ = false;
     int lastAppliedRoomPreset_ = -1;
+    float lastAppliedDecayScale_ = -1.0f;
+    float lastAppliedBrightness_ = -1.0f;
+    double motionPhaseRad_ = 0.0;
+    float listenerYawDeg_ = 0.0f;
+    float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
     float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f};
 
@@ -438,6 +543,7 @@ private:
     ALuint sources_[kMaxObjects * 2]{};
     ALuint effectSlot_ = 0;
     ALuint reverbEffect_ = 0;
+    ALuint sendFilters_[kMaxObjects]{};
     mediatool_openal::MonoRingBuffer ringsL_[kMaxObjects]{};
     mediatool_openal::MonoRingBuffer ringsR_[kMaxObjects]{};
 };
@@ -472,16 +578,38 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder
+    jint hoaOrder,
+    jfloat sourceRadiusM,
+    jfloat reverbDecayScale,
+    jfloat reverbBrightness,
+    jint motionMode,
+    jfloat motionSpeedHz
 ) {
     if (handle == 0L) return;
     MultiGlobalParams p{};
     p.enabled = (enabled == JNI_TRUE);
-    p.roomPreset = std::max(0, std::min(3, static_cast<int>(roomPreset)));
+    p.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     p.roomWet = clampF(roomWet, 0.0f, 1.0f, 0.25f);
     p.preserveBass = (preserveBass == JNI_TRUE);
     p.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
+    p.sourceRadiusM = clampF(sourceRadiusM, 0.0f, 1.5f, 0.35f);
+    p.reverbDecayScale = clampF(reverbDecayScale, 0.4f, 2.0f, 1.0f);
+    p.reverbBrightness = clampF(reverbBrightness, 0.2f, 1.5f, 1.0f);
+    p.motionMode = std::max(0, std::min(3, static_cast<int>(motionMode)));
+    p.motionSpeedHz = clampF(motionSpeedHz, 0.02f, 0.35f, 0.08f);
     reinterpret_cast<MultiObjectSpatialSession*>(handle)->updateGlobal(p);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMultiListenerOrientation(
+    JNIEnv*,
+    jobject,
+    jlong handle,
+    jfloat yawDeg,
+    jfloat pitchDeg
+) {
+    if (handle == 0L) return;
+    reinterpret_cast<MultiObjectSpatialSession*>(handle)->updateListenerOrientation(yawDeg, pitchDeg);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -496,7 +624,8 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     jfloat distanceM,
     jfloat gainDb,
     jboolean muted,
-    jboolean solo
+    jboolean solo,
+    jfloat reverbSend
 ) {
     if (handle == 0L) return;
     ObjectPoseParams op{};
@@ -507,6 +636,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     op.gainDb = clampF(gainDb, -24.0f, 12.0f, 0.0f);
     op.muted = (muted == JNI_TRUE);
     op.solo = (solo == JNI_TRUE);
+    op.reverbSend = clampF(reverbSend, 0.0f, 1.0f, 1.0f);
     reinterpret_cast<MultiObjectSpatialSession*>(handle)->updateObject(objIndex, op);
 }
 
@@ -594,6 +724,11 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jfloat roomWet,
     jboolean preserveBass,
     jint hoaOrder,
+    jfloat sourceRadiusM,
+    jfloat reverbDecayScale,
+    jfloat reverbBrightness,
+    jint motionMode,
+    jfloat motionSpeedHz,
     jfloatArray widthsJ,
     jfloatArray elevationsJ,
     jfloatArray azimuthsJ,
@@ -601,6 +736,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jfloatArray gainsJ,
     jbooleanArray mutesJ,
     jbooleanArray solosJ,
+    jfloatArray reverbSendsJ,
     jfloat eqPreampDb,
     jintArray eqTypesJ,
     jfloatArray eqFreqsJ,
@@ -626,10 +762,15 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
 
     MultiGlobalParams gp{};
     gp.enabled = (enabled == JNI_TRUE);
-    gp.roomPreset = std::max(0, std::min(3, static_cast<int>(roomPreset)));
+    gp.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     gp.roomWet = clampF(roomWet, 0.0f, 1.0f, 0.25f);
     gp.preserveBass = (preserveBass == JNI_TRUE);
     gp.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
+    gp.sourceRadiusM = clampF(sourceRadiusM, 0.0f, 1.5f, 0.35f);
+    gp.reverbDecayScale = clampF(reverbDecayScale, 0.4f, 2.0f, 1.0f);
+    gp.reverbBrightness = clampF(reverbBrightness, 0.2f, 1.5f, 1.0f);
+    gp.motionMode = (motionMode == 1 || motionMode == 2) ? static_cast<int>(motionMode) : 0;
+    gp.motionSpeedHz = clampF(motionSpeedHz, 0.02f, 0.35f, 0.08f);
     session.updateGlobal(gp);
 
     jfloat* w = widthsJ ? env->GetFloatArrayElements(widthsJ, nullptr) : nullptr;
@@ -639,6 +780,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jfloat* g = gainsJ ? env->GetFloatArrayElements(gainsJ, nullptr) : nullptr;
     jboolean* m = mutesJ ? env->GetBooleanArrayElements(mutesJ, nullptr) : nullptr;
     jboolean* so = solosJ ? env->GetBooleanArrayElements(solosJ, nullptr) : nullptr;
+    jfloat* rs = reverbSendsJ ? env->GetFloatArrayElements(reverbSendsJ, nullptr) : nullptr;
     for (int i = 0; i < numObjects; ++i) {
         ObjectPoseParams op{};
         if (w) op.widthPercent = w[i];
@@ -648,6 +790,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         if (g) op.gainDb = g[i];
         if (m) op.muted = (m[i] == JNI_TRUE);
         if (so) op.solo = (so[i] == JNI_TRUE);
+        if (rs) op.reverbSend = clampF(rs[i], 0.0f, 1.0f, 1.0f);
         session.updateObject(i, op);
     }
     if (w) env->ReleaseFloatArrayElements(widthsJ, w, JNI_ABORT);
@@ -657,6 +800,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     if (g) env->ReleaseFloatArrayElements(gainsJ, g, JNI_ABORT);
     if (m) env->ReleaseBooleanArrayElements(mutesJ, m, JNI_ABORT);
     if (so) env->ReleaseBooleanArrayElements(solosJ, so, JNI_ABORT);
+    if (rs) env->ReleaseFloatArrayElements(reverbSendsJ, rs, JNI_ABORT);
 
     const int eqCount = eqTypesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(eqTypesJ)) : 0;
     if (eqCount > 0 && eqFreqsJ && eqGainsJ && eqQsJ) {

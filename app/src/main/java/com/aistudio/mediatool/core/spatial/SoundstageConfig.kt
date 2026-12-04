@@ -19,11 +19,26 @@ enum class AcousticRoomPreset(val label: String) {
     STUDIO("Phòng thu"),
     LIVING_ROOM("Phòng khách"),
     CONCERT_HALL("Hòa nhạc"),
+    CLUB_STAGE("Sân khấu Live"),
+    ARENA("Đấu trường lớn"),
     ;
 
     companion object {
         fun fromName(value: String?): AcousticRoomPreset =
             entries.firstOrNull { it.name == value } ?: STUDIO
+    }
+}
+
+enum class SpatialMotionMode(val label: String) {
+    STATIC("Cố định"),
+    ORBIT_360("Quay 360° (8D)"),
+    SWAY_FRONT("Lắc sân khấu trước"),
+    HEAD_TRACKING("Xoay theo điện thoại"),
+    ;
+
+    companion object {
+        fun fromName(value: String?): SpatialMotionMode =
+            entries.firstOrNull { it.name == value } ?: STATIC
     }
 }
 
@@ -69,6 +84,7 @@ data class LayerSpatialPose(
     val gainDb: Float = 0f,
     val muted: Boolean = false,
     val solo: Boolean = false,
+    val reverbSend: Float = 1.0f,
 ) {
     fun normalized(): LayerSpatialPose {
         fun finite(v: Float, fallback: Float): Float = if (v.isFinite()) v else fallback
@@ -78,6 +94,7 @@ data class LayerSpatialPose(
             azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-90f, 90f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             gainDb = finite(gainDb, 0f).coerceIn(-12f, 6f),
+            reverbSend = finite(reverbSend, 1.0f).coerceIn(0f, 1f),
         )
     }
 }
@@ -98,6 +115,11 @@ data class SoundstageConfig(
     val customBrirPath: String? = null,
     val headphoneEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF,
     val customEqPath: String? = null,
+    val sourceRadiusM: Float = 0.35f,
+    val reverbDecayScale: Float = 1.0f,
+    val reverbBrightness: Float = 1.0f,
+    val motionMode: SpatialMotionMode = SpatialMotionMode.STATIC,
+    val motionSpeedHz: Float = 0.08f,
     val layerPoses: Map<SoundstageLayer, LayerSpatialPose> = emptyMap(),
 ) {
     fun normalized(): SoundstageConfig {
@@ -108,6 +130,10 @@ data class SoundstageConfig(
             azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-90f, 90f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),
+            sourceRadiusM = finite(sourceRadiusM, 0.35f).coerceIn(0f, 1.5f),
+            reverbDecayScale = finite(reverbDecayScale, 1.0f).coerceIn(0.4f, 2.0f),
+            reverbBrightness = finite(reverbBrightness, 1.0f).coerceIn(0.2f, 1.5f),
+            motionSpeedHz = finite(motionSpeedHz, 0.08f).coerceIn(0.02f, 0.35f),
             customSofaPath = customSofaPath?.trim()?.takeIf(String::isNotEmpty),
             customBrirPath = customBrirPath?.trim()?.takeIf(String::isNotEmpty),
             customEqPath = customEqPath?.trim()?.takeIf(String::isNotEmpty),
@@ -143,11 +169,11 @@ data class SoundstageConfig(
 
     companion object {
         fun defaultLayerPose(layer: SoundstageLayer): LayerSpatialPose = when (layer) {
-            SoundstageLayer.VOCALS -> LayerSpatialPose(widthPercent = 40f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.3f)
-            SoundstageLayer.DRUMS -> LayerSpatialPose(widthPercent = 90f, elevationDeg = -5f, azimuthDeg = 0f, distanceM = 2.0f)
-            SoundstageLayer.BASS -> LayerSpatialPose(widthPercent = 50f, elevationDeg = -10f, azimuthDeg = 0f, distanceM = 1.7f)
-            SoundstageLayer.OTHER -> LayerSpatialPose(widthPercent = 120f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.8f)
-            SoundstageLayer.MUSIC -> LayerSpatialPose(widthPercent = 115f, elevationDeg = 0f, azimuthDeg = 0f, distanceM = 1.8f)
+            SoundstageLayer.VOCALS -> LayerSpatialPose(widthPercent = 40f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.3f, reverbSend = 0.55f)
+            SoundstageLayer.DRUMS -> LayerSpatialPose(widthPercent = 90f, elevationDeg = -5f, azimuthDeg = 0f, distanceM = 2.0f, reverbSend = 0.85f)
+            SoundstageLayer.BASS -> LayerSpatialPose(widthPercent = 50f, elevationDeg = -10f, azimuthDeg = 0f, distanceM = 1.7f, reverbSend = 0.25f)
+            SoundstageLayer.OTHER -> LayerSpatialPose(widthPercent = 120f, elevationDeg = 5f, azimuthDeg = 0f, distanceM = 1.8f, reverbSend = 1.0f)
+            SoundstageLayer.MUSIC -> LayerSpatialPose(widthPercent = 115f, elevationDeg = 0f, azimuthDeg = 0f, distanceM = 1.8f, reverbSend = 0.90f)
             SoundstageLayer.FULL_MIX -> LayerSpatialPose()
         }
     }
@@ -199,6 +225,11 @@ object SoundstagePreferences {
             customBrirPath = prefs.getString("custom_brir_path", null),
             headphoneEqPreset = HeadphoneEqPreset.fromName(prefs.getString("headphone_eq_preset", null)),
             customEqPath = prefs.getString("custom_eq_path", null),
+            sourceRadiusM = prefs.getFloat("source_radius_m", 0.35f),
+            reverbDecayScale = prefs.getFloat("reverb_decay_scale", 1.0f),
+            reverbBrightness = prefs.getFloat("reverb_brightness", 1.0f),
+            motionMode = SpatialMotionMode.fromName(prefs.getString("motion_mode", null)),
+            motionSpeedHz = prefs.getFloat("motion_speed_hz", 0.08f),
             layerPoses = buildMap {
                 for (layer in SoundstageLayer.entries) {
                     val keyPrefix = "layer_${layer.name}_"
@@ -214,6 +245,7 @@ object SoundstagePreferences {
                                 gainDb = prefs.getFloat("${keyPrefix}gain", def.gainDb),
                                 muted = prefs.getBoolean("${keyPrefix}mute", def.muted),
                                 solo = prefs.getBoolean("${keyPrefix}solo", def.solo),
+                                reverbSend = prefs.getFloat("${keyPrefix}reverb", def.reverbSend),
                             ),
                         )
                     }
@@ -236,6 +268,7 @@ object SoundstagePreferences {
                 editor.putFloat("${keyPrefix}gain", pose.gainDb)
                 editor.putBoolean("${keyPrefix}mute", pose.muted)
                 editor.putBoolean("${keyPrefix}solo", pose.solo)
+                editor.putFloat("${keyPrefix}reverb", pose.reverbSend)
             } else {
                 editor.remove("${keyPrefix}width")
                 editor.remove("${keyPrefix}el")
@@ -244,6 +277,7 @@ object SoundstagePreferences {
                 editor.remove("${keyPrefix}gain")
                 editor.remove("${keyPrefix}mute")
                 editor.remove("${keyPrefix}solo")
+                editor.remove("${keyPrefix}reverb")
             }
         }
         editor
@@ -259,6 +293,11 @@ object SoundstagePreferences {
             .putInt("hoa_order", v.hoaOrder.order)
             .putString("brir_preset", v.brirPreset.name)
             .putString("headphone_eq_preset", v.headphoneEqPreset.name)
+            .putFloat("source_radius_m", v.sourceRadiusM)
+            .putFloat("reverb_decay_scale", v.reverbDecayScale)
+            .putFloat("reverb_brightness", v.reverbBrightness)
+            .putString("motion_mode", v.motionMode.name)
+            .putFloat("motion_speed_hz", v.motionSpeedHz)
             .apply {
                 if (v.customSofaPath == null) remove("custom_sofa_path")
                 else putString("custom_sofa_path", v.customSofaPath)

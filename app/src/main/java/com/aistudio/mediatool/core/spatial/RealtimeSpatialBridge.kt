@@ -84,6 +84,11 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            sourceRadiusM = v.sourceRadiusM,
+            reverbDecayScale = v.reverbDecayScale,
+            reverbBrightness = v.reverbBrightness,
+            motionMode = v.motionMode.ordinal,
+            motionSpeedHz = v.motionSpeedHz,
             eqPreampDb = eq.preampDb,
             eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
             eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
@@ -126,6 +131,11 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            sourceRadiusM = v.sourceRadiusM,
+            reverbDecayScale = v.reverbDecayScale,
+            reverbBrightness = v.reverbBrightness,
+            motionMode = v.motionMode.ordinal,
+            motionSpeedHz = v.motionSpeedHz,
             widths = poses.map { it.widthPercent }.toFloatArray(),
             elevations = poses.map { it.elevationDeg }.toFloatArray(),
             azimuths = poses.map { it.azimuthDeg }.toFloatArray(),
@@ -133,6 +143,7 @@ object RealtimeSpatialBridge {
             gains = poses.map { it.gainDb }.toFloatArray(),
             mutes = poses.map { it.muted }.toBooleanArray(),
             solos = poses.map { it.solo }.toBooleanArray(),
+            reverbSends = poses.map { it.reverbSend }.toFloatArray(),
             eqPreampDb = eq.preampDb,
             eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
             eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
@@ -158,7 +169,16 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            sourceRadiusM = v.sourceRadiusM,
+            reverbDecayScale = v.reverbDecayScale,
+            reverbBrightness = v.reverbBrightness,
+            motionMode = v.motionMode.ordinal,
+            motionSpeedHz = v.motionSpeedHz,
         )
+    }
+
+    internal fun updateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float) {
+        nativeUpdateListenerOrientation(handle, yawDeg, pitchDeg)
     }
 
     internal fun setHeadphoneEq(handle: Long, eq: HeadphoneEqProfile) {
@@ -188,7 +208,16 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            sourceRadiusM = v.sourceRadiusM,
+            reverbDecayScale = v.reverbDecayScale,
+            reverbBrightness = v.reverbBrightness,
+            motionMode = v.motionMode.ordinal,
+            motionSpeedHz = v.motionSpeedHz,
         )
+    }
+
+    internal fun updateMultiListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float) {
+        nativeUpdateMultiListenerOrientation(handle, yawDeg, pitchDeg)
     }
 
     internal fun updateMultiObject(handle: Long, index: Int, pose: LayerSpatialPose) {
@@ -203,6 +232,7 @@ object RealtimeSpatialBridge {
             gainDb = p.gainDb,
             muted = p.muted,
             solo = p.solo,
+            reverbSend = p.reverbSend,
         )
     }
 
@@ -228,21 +258,23 @@ object RealtimeSpatialBridge {
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
     private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, sofaPath: String, brirPath: String): Long
-    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int)
+    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float)
+    private external fun nativeUpdateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
     private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
-    private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int)
-    private external fun nativeUpdateMultiObjectParams(handle: Long, objIndex: Int, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, gainDb: Float, muted: Boolean, solo: Boolean)
+    private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float)
+    private external fun nativeUpdateMultiListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
+    private external fun nativeUpdateMultiObjectParams(handle: Long, objIndex: Int, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, gainDb: Float, muted: Boolean, solo: Boolean, reverbSend: Float)
     private external fun nativeSetMultiHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessMultiInterleaved(handle: Long, objectInputsFlat: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetMultiSession(handle: Long)
     private external fun nativeDestroyMultiSession(handle: Long)
-    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 }
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
@@ -251,6 +283,11 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
     fun updateParams(config: SoundstageConfig) {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateParams(ptr, config)
+    }
+
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.updateListenerOrientation(ptr, yawDeg, pitchDeg)
     }
 
     fun setHeadphoneEq(eq: HeadphoneEqProfile) {
@@ -284,6 +321,11 @@ class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Clos
     fun updateGlobal(config: SoundstageConfig) {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateMultiGlobal(ptr, config)
+    }
+
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.updateMultiListenerOrientation(ptr, yawDeg, pitchDeg)
     }
 
     fun updateObject(index: Int, pose: LayerSpatialPose) {

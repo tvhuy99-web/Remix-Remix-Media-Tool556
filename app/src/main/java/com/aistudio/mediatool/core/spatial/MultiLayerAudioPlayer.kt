@@ -43,6 +43,8 @@ class MultiLayerAudioPlayer(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val desiredConfig = AtomicReference(initialConfig.normalized())
+    @Volatile private var desiredYawDeg = 0f
+    @Volatile private var desiredPitchDeg = 0f
     private val playing = AtomicBoolean(false)
     private val seekTargetFrame = AtomicLong(-1L)
 
@@ -64,6 +66,11 @@ class MultiLayerAudioPlayer(
 
     fun updateConfig(config: SoundstageConfig) {
         desiredConfig.set(config.normalized())
+    }
+
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+        desiredYawDeg = yawDeg
+        desiredPitchDeg = pitchDeg
     }
 
     suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = withContext(Dispatchers.IO) {
@@ -179,6 +186,8 @@ class MultiLayerAudioPlayer(
                 .build()
 
             var appliedConfig = desiredConfig.get()
+            var appliedYaw = 0f
+            var appliedPitch = 0f
             var activeSofa = appliedConfig.customSofaPath
             var activeEqPreset = appliedConfig.headphoneEqPreset
             var activeEqPath = appliedConfig.customEqPath
@@ -236,6 +245,13 @@ class MultiLayerAudioPlayer(
                         continue
                     }
 
+                    val curYaw = desiredYawDeg
+                    val curPitch = desiredPitchDeg
+                    if (kotlin.math.abs(curYaw - appliedYaw) > 0.25f || kotlin.math.abs(curPitch - appliedPitch) > 0.25f) {
+                        nativeSession.updateListenerOrientation(curYaw, curPitch)
+                        appliedYaw = curYaw
+                        appliedPitch = curPitch
+                    }
                     val target = desiredConfig.get()
                     if (target != appliedConfig) {
                         if (target.customSofaPath != activeSofa) {

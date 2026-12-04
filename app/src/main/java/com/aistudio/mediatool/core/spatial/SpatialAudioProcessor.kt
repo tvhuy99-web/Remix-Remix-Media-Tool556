@@ -26,6 +26,10 @@ class SpatialAudioProcessor(
 
     private val appContext = context.applicationContext
     private val desiredConfig = AtomicReference(initialConfig.normalized())
+    @Volatile private var desiredYawDeg = 0f
+    @Volatile private var desiredPitchDeg = 0f
+    private var appliedYawDeg = 0f
+    private var appliedPitchDeg = 0f
     private var appliedConfig: SoundstageConfig = initialConfig.normalized()
     private var activeSofaPath: String? = null
     private var activeBrirPath: String? = null
@@ -41,6 +45,11 @@ class SpatialAudioProcessor(
 
     fun updateConfig(config: SoundstageConfig) {
         desiredConfig.set(config.normalized())
+    }
+
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+        desiredYawDeg = yawDeg
+        desiredPitchDeg = pitchDeg
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -181,6 +190,8 @@ class SpatialAudioProcessor(
             created.setHeadphoneEq(HeadphoneEqParser.resolve(target.headphoneEqPreset, target.customEqPath))
             session = created
             appliedConfig = target
+            appliedYawDeg = 0f
+            appliedPitchDeg = 0f
             activeSofaPath = target.customSofaPath
             activeBrirPath = resolvedBrir
             activeEqPreset = target.headphoneEqPreset
@@ -193,6 +204,13 @@ class SpatialAudioProcessor(
     }
 
     private fun syncParamsIfNeeded() {
+        val yaw = desiredYawDeg
+        val pitch = desiredPitchDeg
+        if (kotlin.math.abs(yaw - appliedYawDeg) > 0.25f || kotlin.math.abs(pitch - appliedPitchDeg) > 0.25f) {
+            session?.updateListenerOrientation(yaw, pitch)
+            appliedYawDeg = yaw
+            appliedPitchDeg = pitch
+        }
         val target = desiredConfig.get()
         if (target == appliedConfig) return
         val resolvedBrir = BrirAssetStore.resolveBrirPath(appContext, target)

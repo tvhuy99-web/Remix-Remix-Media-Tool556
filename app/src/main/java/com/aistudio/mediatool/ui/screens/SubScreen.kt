@@ -23,6 +23,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
@@ -48,6 +51,11 @@ fun SubScreen(navController: NavController, subViewModel: SubViewModel = viewMod
     // Khởi tạo Player & TTS
     LaunchedEffect(Unit) {
         subViewModel.initPlayer(context)
+        RecentMediaBuffer.consumePendingHandoff(Route.Sub.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                subViewModel.setVideo(uri, entry.displayName)
+            }
+        }
     }
 
     // Laucher chọn Video
@@ -176,6 +184,12 @@ fun SubScreen(navController: NavController, subViewModel: SubViewModel = viewMod
             Button(onClick = { vidLauncher.launch(arrayOf("video/*", "audio/*")) }, modifier = Modifier.fillMaxWidth()) {
                 Text("Chọn Video")
             }
+            RecentMediaQuickButton(
+                onSelect = { uri, name ->
+                    subViewModel.setVideo(uri, name)
+                    Toast.makeText(context, "Đã nạp bài gần nhất", Toast.LENGTH_SHORT).show()
+                },
+            )
             Text("Video: ${state.videoFileName}", color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             HorizontalDivider()

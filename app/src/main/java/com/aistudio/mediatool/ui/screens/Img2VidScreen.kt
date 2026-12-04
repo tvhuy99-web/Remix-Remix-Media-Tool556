@@ -24,6 +24,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
@@ -92,6 +95,18 @@ fun Img2VidScreen(navController: NavController) {
         outputDisplayName = ""
         outputMimeType = ""
         outputIsPending = false
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Img2Vid.path)?.let { entry ->
+            if (!entry.isVideo) {
+                runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                    audioUriText = uri.toString()
+                    audioName = entry.displayName
+                    clearResultState()
+                }
+            }
+        }
     }
 
     val audioLauncher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri: Uri? ->
@@ -316,6 +331,15 @@ fun Img2VidScreen(navController: NavController) {
                 ) {
                     Text("Chọn Âm thanh")
                 }
+                RecentMediaQuickButton(
+                    audioOnly = true,
+                    enabled = !isProcessing,
+                    onSelect = { uri, name ->
+                        audioUriText = uri.toString()
+                        audioName = name
+                        clearResultState()
+                    },
+                )
                 Text("File đã chọn: $audioName", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 

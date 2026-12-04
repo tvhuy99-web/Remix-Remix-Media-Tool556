@@ -53,8 +53,26 @@ object TrimAudioCommandBuilder {
             outputLabel = "aout"
         }
 
+        val minStartSec = segments.minOf { it.startMs / 1_000.0 }
+        val maxEndSec = segments.maxOf { it.endMs?.div(1_000.0) ?: sourceDurationSec }
+        val seekStartSec = (minStartSec - 1.0).takeIf { it > 0.0 }
+        val seekEndSec = (maxEndSec + 0.5).takeIf { it < sourceDurationSec - 0.5 }
+        val useInputSeek = seekStartSec != null || seekEndSec != null
+
         val command = buildString {
-            append("-y -i \"")
+            append("-y")
+            if (seekStartSec != null) {
+                append(" -ss ")
+                append(formatSeconds(seekStartSec))
+            }
+            if (seekEndSec != null) {
+                append(" -to ")
+                append(formatSeconds(seekEndSec))
+            }
+            if (useInputSeek) {
+                append(" -copyts")
+            }
+            append(" -i \"")
             append(escapeQuoted(inputPath))
             append("\" -filter_complex \"")
             append(filters.joinToString(";"))

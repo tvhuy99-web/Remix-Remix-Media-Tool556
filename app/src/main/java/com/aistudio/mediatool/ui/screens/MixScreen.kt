@@ -587,7 +587,7 @@ fun MixScreen(navController: NavController) {
                         ""
                     }
                     
-                    val vcodec = if (isMixModeVideo) "-c:v mpeg4 -q:v 3 -pix_fmt yuv420p -movflags +faststart" else ""
+                    val vcodec = if (isMixModeVideo) "-c:v copy -movflags +faststart" else ""
                     val maps = if (isMixModeVideo) "-map 0:v? -map \"[outa]\"" else "-map \"[outa]\""
                     
                     val command = "-y $inputArgs -filter_complex \"$filter\" $maps $vcodec $acodec $abitrate \"${outputFile.absolutePath}\""

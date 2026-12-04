@@ -24,6 +24,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
@@ -114,16 +117,29 @@ fun OtherScreen(navController: NavController) {
         }
     }
 
+    fun applyOtherMedia(uri: Uri, name: String, video: Boolean? = null) {
+        if (video != null) isVideoMode = video
+        fileUriText = uri.toString()
+        fileName = name
+        resultPath = null
+        exoPlayer?.release()
+        exoPlayer = null
+        isPlayingBase = false
+        isPlayingResult = false
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Other.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                applyOtherMedia(uri, entry.displayName, entry.isVideo)
+            }
+        }
+    }
+
     val launcher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
         if (uri != null) {
             DocumentUtils.persistReadPermission(context, uri)
-            fileUriText = uri.toString()
-            fileName = DocumentUtils.displayName(context, uri)
-            resultPath = null
-            exoPlayer?.release()
-            exoPlayer = null
-            isPlayingBase = false
-            isPlayingResult = false
+            applyOtherMedia(uri, DocumentUtils.displayName(context, uri))
         }
     }
 
@@ -681,6 +697,13 @@ fun OtherScreen(navController: NavController) {
             Button(onClick = { if (!isProcessing) launcher.launch(arrayOf(if (isVideoMode) "video/*" else "audio/*")) }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (isVideoMode) "Chọn file Video" else "Chọn file Âm thanh")
             }
+            RecentMediaQuickButton(
+                enabled = !isProcessing,
+                onSelect = { uri, name ->
+                    val entryIsVideo = RecentMediaBuffer.latest.value?.isVideo
+                    applyOtherMedia(uri, name, entryIsVideo)
+                },
+            )
 
             Text("File: $fileName", color = MaterialTheme.colorScheme.onSurfaceVariant)
 

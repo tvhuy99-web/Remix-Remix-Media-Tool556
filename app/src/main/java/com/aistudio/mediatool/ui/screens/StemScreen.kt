@@ -41,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.SettingsManager
@@ -120,6 +122,16 @@ fun StemScreen(onNavigateBack: () -> Unit) {
         resultSelectionId = "source"
         separationProgress = 0f
         StemService.clearState(context)
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Stem.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                selectedAudioUriText = uri.toString()
+                selectedAudioName = entry.displayName
+                resetResult()
+            }
+        }
     }
 
     val audioPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
@@ -237,6 +249,11 @@ fun StemScreen(onNavigateBack: () -> Unit) {
             } else {
                 MediaInputCard(
                     fileName = selectedAudioName,
+                    onUseRecent = { uri, name ->
+                        selectedAudioUriText = uri.toString()
+                        selectedAudioName = name
+                        resetResult()
+                    },
                     onChoose = { audioPicker.launch(arrayOf("audio/*", "video/*")) },
                 )
 

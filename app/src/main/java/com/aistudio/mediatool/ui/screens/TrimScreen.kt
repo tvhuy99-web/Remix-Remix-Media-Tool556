@@ -54,6 +54,9 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
@@ -187,16 +190,28 @@ fun TrimScreen(navController: NavController) {
         }
     }
 
+    fun applyTrimMedia(uri: Uri, name: String) {
+        stopSelectedPreview()
+        discardPendingResult()
+        selectedUriText = uri.toString()
+        fileName = name
+        startMs = ""
+        endMs = ""
+        progressMsg = ""
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Trim.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                applyTrimMedia(uri, entry.displayName)
+            }
+        }
+    }
+
     val launcher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri: Uri? ->
         uri?.let {
-            stopSelectedPreview()
-            discardPendingResult()
             DocumentUtils.persistReadPermission(context, it)
-            selectedUriText = it.toString()
-            fileName = DocumentUtils.displayName(context, it)
-            startMs = ""
-            endMs = ""
-            progressMsg = ""
+            applyTrimMedia(it, DocumentUtils.displayName(context, it))
         }
     }
 
@@ -564,6 +579,13 @@ fun TrimScreen(navController: NavController) {
             ) {
                 Text("Chọn file cần cắt")
             }
+            RecentMediaQuickButton(
+                enabled = !isProcessing,
+                onSelect = { uri, name ->
+                    dismissKeyboard()
+                    applyTrimMedia(uri, name)
+                },
+            )
 
             Text(
                 text = "File: $fileName",

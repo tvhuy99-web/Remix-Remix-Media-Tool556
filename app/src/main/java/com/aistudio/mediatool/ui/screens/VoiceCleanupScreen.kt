@@ -41,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
@@ -135,6 +137,16 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
         progress = 0f
         phase = "Sẵn sàng"
         VoiceCleanupService.clearState(context)
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.VoiceCleanup.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                selectedUriText = uri.toString()
+                selectedName = entry.displayName
+                resetResult()
+            }
+        }
     }
 
     val picker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
@@ -283,6 +295,11 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
             } else {
                 MediaInputCard(
                     fileName = selectedName,
+                    onUseRecent = { uri, name ->
+                        selectedUriText = uri.toString()
+                        selectedName = name
+                        resetResult()
+                    },
                     onChoose = { picker.launch(arrayOf("audio/*", "video/*")) },
                 )
 

@@ -34,6 +34,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.GetMultipleContentsWithMimeTypes
 import com.aistudio.mediatool.core.DocumentUtils
@@ -219,6 +222,16 @@ fun MixScreen(navController: NavController) {
                     }
                 }
                 kotlinx.coroutines.delay(100)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Mix.path)?.let { entry ->
+            runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                isMixModeVideo = entry.isVideo
+                baseUriText = uri.toString()
+                baseName = entry.displayName
             }
         }
     }
@@ -696,6 +709,14 @@ fun MixScreen(navController: NavController) {
             }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (isMixModeVideo) "Chọn Video gốc" else "Chọn Âm thanh gốc")
             }
+            RecentMediaQuickButton(
+                actionLabelPrefix = "Dùng bài vừa làm làm gốc",
+                onSelect = { uri, name ->
+                    RecentMediaBuffer.latest.value?.let { isMixModeVideo = it.isVideo }
+                    baseUriText = uri.toString()
+                    baseName = name
+                },
+            )
             
             Text("Tệp: $baseName", fontWeight = FontWeight.Bold)
             

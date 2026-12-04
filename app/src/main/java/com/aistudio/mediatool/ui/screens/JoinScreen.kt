@@ -24,6 +24,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.navigation.Route
+import com.aistudio.mediatool.ui.components.RecentMediaQuickButton
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetMultipleContentsWithMimeTypes
@@ -71,6 +74,17 @@ fun JoinScreen(navController: NavController) {
         outputDisplayName = ""
         outputMimeType = ""
         outputIsPending = false
+    }
+
+    LaunchedEffect(Unit) {
+        RecentMediaBuffer.consumePendingHandoff(Route.Join.path)?.let { entry ->
+            if (!entry.isVideo) {
+                runCatching { entry.contentUri(context) }.onSuccess { uri ->
+                    if (uri !in selectedUris) selectedUris.add(uri)
+                    clearResultState()
+                }
+            }
+        }
     }
 
     val launcher = rememberLauncherForActivityResult(GetMultipleContentsWithMimeTypes()) { uris ->
@@ -294,6 +308,15 @@ fun JoinScreen(navController: NavController) {
             ) {
                 Text("Chọn Thêm File Audio (Chọn nhiều được)")
             }
+            RecentMediaQuickButton(
+                actionLabelPrefix = "Thêm bài vừa làm",
+                audioOnly = true,
+                enabled = !isProcessing,
+                onSelect = { uri, _ ->
+                    if (uri !in selectedUris) selectedUris.add(uri)
+                    clearResultState()
+                },
+            )
 
             Card(
                 modifier = Modifier.fillMaxWidth(),

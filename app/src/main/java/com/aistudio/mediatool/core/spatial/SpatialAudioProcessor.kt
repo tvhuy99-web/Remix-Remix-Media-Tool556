@@ -7,12 +7,17 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Media3 ExoPlayer real-time AudioProcessor backed by Steam Audio 4.8.1 (splayed-wall dual-source
  * HOA room + LR4 bass management + optional True-Stereo BRIR convolution).
+ *
+ * Accumulates arbitrary codec packet sizes (e.g., MP3 1152, Opus 960, FLAC 4608) into exact
+ * 512-frame blocks before invoking native DSP so overlap-add and filter states stay bit-continuous.
  */
 @OptIn(UnstableApi::class)
 class SpatialAudioProcessor(
@@ -27,8 +32,10 @@ class SpatialAudioProcessor(
     private var activeBrirPath: String? = null
     private var session: RealtimeSpatialSessionHandle? = null
 
-    private var inputFloatScratch = FloatArray(RealtimeSpatialBridge.DEFAULT_FRAME_SIZE * 2)
-    private var outputFloatScratch = FloatArray(RealtimeSpatialBridge.DEFAULT_FRAME_SIZE * 2)
+    private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
+    private val pendingInput = FloatArray(blockFrames * 2)
+    private val blockOutput = FloatArray(blockFrames * 2)
+    private var pendingFrames = 0
     private var isPcmFloat = false
 
     fun updateConfig(config: SoundstageConfig) {
@@ -50,12 +57,33 @@ class SpatialAudioProcessor(
     }
 
     override fun onFlush() {
+        pendingFrames = 0
         ensureSession()
         session?.reset()
     }
 
     override fun onReset() {
+        pendingFrames = 0
         releaseSession()
+    }
+
+    override fun onQueueEndOfStream() {
+        if (pendingFrames <= 0) return
+        ensureSession()
+        syncParamsIfNeeded()
+        val remainingFrames = pendingFrames
+        Arrays.fill(pendingInput, remainingFrames * 2, blockFrames * 2, 0f)
+        val active = session
+        if (active != null) {
+            active.processInterleaved(pendingInput, blockOutput, blockFrames)
+        } else {
+            pendingInput.copyInto(blockOutput, 0, 0, remainingFrames * 2)
+        }
+        pendingFrames = 0
+        val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
+        val outBuffer = replaceOutputBuffer(remainingFrames * 2 * bytesPerSample)
+        writeFramesToBuffer(blockOutput, remainingFrames, outBuffer)
+        outBuffer.flip()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -64,54 +92,72 @@ class SpatialAudioProcessor(
 
         val inChannels = inputAudioFormat.channelCount
         val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
-        val frames = remaining / (inChannels * bytesPerSample)
-        if (frames <= 0) return
+        val incomingFrames = remaining / (inChannels * bytesPerSample)
+        if (incomingFrames <= 0) return
 
         ensureSession()
         syncParamsIfNeeded()
 
-        val requiredSamples = frames * 2
-        if (inputFloatScratch.size < requiredSamples) {
-            inputFloatScratch = FloatArray(requiredSamples)
-            outputFloatScratch = FloatArray(requiredSamples)
+        val totalFramesAvailable = pendingFrames + incomingFrames
+        val completeBlocks = totalFramesAvailable / blockFrames
+        val outBuffer = if (completeBlocks > 0) {
+            replaceOutputBuffer(completeBlocks * blockFrames * 2 * bytesPerSample)
+        } else {
+            null
         }
 
+        var framesLeft = incomingFrames
+        while (framesLeft > 0) {
+            val spaceInBlock = blockFrames - pendingFrames
+            val take = min(spaceInBlock, framesLeft)
+            var dst = pendingFrames * 2
+            if (isPcmFloat) {
+                for (i in 0 until take) {
+                    val l = inputBuffer.float
+                    val r = if (inChannels == 2) inputBuffer.float else l
+                    pendingInput[dst++] = l
+                    pendingInput[dst++] = r
+                }
+            } else {
+                for (i in 0 until take) {
+                    val l = inputBuffer.short / 32768f
+                    val r = if (inChannels == 2) inputBuffer.short / 32768f else l
+                    pendingInput[dst++] = l
+                    pendingInput[dst++] = r
+                }
+            }
+            pendingFrames += take
+            framesLeft -= take
+
+            if (pendingFrames == blockFrames) {
+                val active = session
+                if (active != null) {
+                    active.processInterleaved(pendingInput, blockOutput, blockFrames)
+                } else {
+                    pendingInput.copyInto(blockOutput, 0, 0, blockFrames * 2)
+                }
+                if (outBuffer != null) {
+                    writeFramesToBuffer(blockOutput, blockFrames, outBuffer)
+                }
+                pendingFrames = 0
+            }
+        }
+
+        outBuffer?.flip()
+    }
+
+    private fun writeFramesToBuffer(samples: FloatArray, frameCount: Int, outBuffer: ByteBuffer) {
+        val sampleCount = frameCount * 2
         if (isPcmFloat) {
-            for (i in 0 until frames) {
-                val l = inputBuffer.float
-                val r = if (inChannels == 2) inputBuffer.float else l
-                inputFloatScratch[i * 2] = l
-                inputFloatScratch[i * 2 + 1] = r
+            for (i in 0 until sampleCount) {
+                outBuffer.putFloat(samples[i])
             }
         } else {
-            for (i in 0 until frames) {
-                val l = inputBuffer.short / 32768f
-                val r = if (inChannels == 2) inputBuffer.short / 32768f else l
-                inputFloatScratch[i * 2] = l
-                inputFloatScratch[i * 2 + 1] = r
-            }
-        }
-
-        val active = session
-        if (active != null) {
-            active.processInterleaved(inputFloatScratch, outputFloatScratch, frames)
-        } else {
-            inputFloatScratch.copyInto(outputFloatScratch, 0, 0, requiredSamples)
-        }
-
-        val outBytes = frames * 2 * bytesPerSample
-        val outBuffer = replaceOutputBuffer(outBytes)
-        if (isPcmFloat) {
-            for (i in 0 until requiredSamples) {
-                outBuffer.putFloat(outputFloatScratch[i])
-            }
-        } else {
-            for (i in 0 until requiredSamples) {
-                val sample = (outputFloatScratch[i].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
+            for (i in 0 until sampleCount) {
+                val sample = (samples[i].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
                 outBuffer.putShort(sample)
             }
         }
-        outBuffer.flip()
     }
 
     private fun ensureSession() {
@@ -126,7 +172,7 @@ class SpatialAudioProcessor(
         runCatching {
             val created = RealtimeSpatialBridge.createSession(
                 sampleRate = sampleRate,
-                frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                frameSize = blockFrames,
                 sofaPath = target.customSofaPath,
                 brirPath = resolvedBrir,
             )

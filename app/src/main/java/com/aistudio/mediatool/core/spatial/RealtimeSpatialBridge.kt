@@ -36,6 +36,7 @@ object RealtimeSpatialBridge {
         brirPath: String? = null,
         sampleRate: Int = 48_000,
         frameSize: Int = 1_024,
+        flushTail: Boolean = true,
     ) {
         loadResult.getOrThrow()
         require(inputPcm.isFile && inputPcm.length() >= 8L) { "PCM stereo đầu vào không hợp lệ" }
@@ -58,6 +59,7 @@ object RealtimeSpatialBridge {
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
             hoaOrder = v.hoaOrder.order,
+            flushTail = flushTail,
         )
         check(ok && outputPcm.isFile && outputPcm.length() > 0L) {
             "Không thể render Không gian 3D ra tệp"
@@ -141,6 +143,7 @@ object RealtimeSpatialBridge {
         roomWet: Float,
         preserveBass: Boolean,
         hoaOrder: Int,
+        flushTail: Boolean,
     ): Boolean
 }
 

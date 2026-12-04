@@ -89,6 +89,7 @@ class SoundstageExporter(
                 brirPath = brirPath,
                 sampleRate = 48_000,
                 frameSize = 1_024,
+                flushTail = !hasVideo,
             )
             coroutineContext.ensureActive()
 

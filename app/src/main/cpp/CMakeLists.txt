@@ -27,7 +27,7 @@ endif()
 
 FetchContent_Declare(
     openal_soft
-    URL https://github.com/kcat/openal-soft/archive/refs/tags/1.25.2.tar.gz
+    URL https://github.com/kcat/openal-soft/archive/refs/tags/1.23.1.tar.gz
 )
 FetchContent_MakeAvailable(openal_soft)
 

@@ -168,7 +168,7 @@ class SpectrogramOnnxSeparator(
 
             val env = OrtEnvironment.getEnvironment()
             val requestedThreads = SettingsManager.getNumThreads(context)
-            val accelIndex = SettingsManager.getHardwareAccelerationIndex(context)
+            val accelIndex = SettingsManager.getHardwareAccelIndex(context)
             val useXnnpack = accelIndex == 2
 
             fun buildOptions(enableXnnpack: Boolean): Pair<OrtSession.SessionOptions, OnnxThreadingConfig> {
@@ -344,7 +344,6 @@ class SpectrogramOnnxSeparator(
                     } finally {
                         streams.forEach { runCatching { it.close() } }
                     }
-                }
                 }
             }
 

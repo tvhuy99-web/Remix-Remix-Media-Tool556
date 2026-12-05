@@ -1,10 +1,18 @@
 package com.aistudio.mediatool.core.spatial.environment
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -13,6 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +52,8 @@ import kotlinx.coroutines.withContext
 class EnvironmentAudioPlayer(
     context: Context,
     initialPreset: SavedEnvironmentPreset,
+    private val sofaHrtfPath: String? = null,
+    private val headphoneEq: HeadphoneEqProfile? = null,
 ) {
     data class PlacedAudioDevice(
         val id: String,
@@ -61,6 +72,7 @@ class EnvironmentAudioPlayer(
         val radiusM: Float = 0.25f,
         val directivityWeight: Float = 0.0f,
         val yawDeg: Float = 180.0f,
+        val stereoGroupId: String? = null,
     ) {
         val durationSeconds: Float
             get() = totalFrames.toFloat() / SAMPLE_RATE.toFloat()
@@ -72,6 +84,49 @@ class EnvironmentAudioPlayer(
         var gain: Float = 1.0f
         val isActive: Boolean
             get() = samples != null && cursor < (samples?.size ?: 0)
+    }
+
+    private class BufferedPcmReader(private val raf: RandomAccessFile) {
+        private val buffer = ByteArray(65536)
+        private val byteBuf = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN)
+        private var bufPos = 0
+        private var bufLimit = 0
+
+        fun seekFrame(frame: Long) {
+            bufPos = 0
+            bufLimit = 0
+            raf.seek(frame * 4L)
+        }
+
+        fun readFrames(dst: FloatArray, dstOffset: Int, maxFrames: Int): Int {
+            var totalRead = 0
+            while (totalRead < maxFrames) {
+                val availBytes = bufLimit - bufPos
+                if (availBytes < 4) {
+                    if (availBytes > 0) {
+                        System.arraycopy(buffer, bufPos, buffer, 0, availBytes)
+                    }
+                    val n = raf.read(buffer, availBytes, buffer.size - availBytes)
+                    if (n <= 0) break
+                    bufPos = 0
+                    bufLimit = availBytes + n
+                }
+                val availFrames = (bufLimit - bufPos) / 4
+                if (availFrames <= 0) break
+                val take = minOf(maxFrames - totalRead, availFrames)
+                byteBuf.position(bufPos)
+                for (i in 0 until take) {
+                    dst[dstOffset + totalRead + i] = byteBuf.float
+                }
+                bufPos += take * 4
+                totalRead += take
+            }
+            return totalRead
+        }
+
+        fun close() {
+            raf.close()
+        }
     }
 
     companion object {
@@ -90,7 +145,40 @@ class EnvironmentAudioPlayer(
     private val released = AtomicBoolean(false)
     private val globalPlaying = AtomicBoolean(false)
     private val deviceLock = Any()
+    private val slotIoLocks = Array(MAX_DEVICES) { Any() }
     private val sfxLock = Any()
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    @Volatile private var hasAudioFocus = false
+    @Volatile private var focusDuckGain = 1.0f
+    private var noisyReceiverRegistered = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> {
+                hasAudioFocus = false
+                focusDuckGain = 1.0f
+                pauseAll()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusDuckGain = 0.25f
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                focusDuckGain = 1.0f
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                pauseAll()
+            }
+        }
+    }
 
     private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
         mkdirs()
@@ -100,14 +188,17 @@ class EnvironmentAudioPlayer(
         sampleRate = SAMPLE_RATE,
         frameSize = FRAME_SIZE,
         maxSources = TOTAL_BRIDGE_SOURCES,
-        maxOrder = 1,
-        maxDurationSec = 2.0f,
+        maxOrder = 2,
+        maxDurationSec = 2.5f,
+        sofaPath = sofaHrtfPath,
     )
 
     private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
+    @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions()
     private val devices = mutableListOf<PlacedAudioDevice>()
-    private val deviceReaders = arrayOfNulls<RandomAccessFile>(MAX_DEVICES)
-    private val deviceCursorFrames = LongArray(MAX_DEVICES)
+    private val deviceReaders = arrayOfNulls<BufferedPcmReader>(MAX_DEVICES)
+    private val deviceCursorFrames = Array(MAX_DEVICES) { AtomicLong(0L) }
+    private val pendingSeekFrames = Array(MAX_DEVICES) { AtomicLong(-1L) }
 
     // Preloaded 48 kHz mono float32 PCM clips for spatial 3D SFX
     @Volatile private var pcmFootstepHard: FloatArray? = null
@@ -133,7 +224,8 @@ class EnvironmentAudioPlayer(
 
     init {
         bridge?.let { b ->
-            val cfg = roomPreset.toEnvironmentConfig()
+            val cfg = roomPreset.toEnvironmentConfig().copy(options = simulationOptions)
+            headphoneEq?.let { b.setHeadphoneEq(it) }
             b.applyConfig(cfg, runSync = true)
             for (i in 0 until TOTAL_BRIDGE_SOURCES) {
                 b.updateSource(
@@ -149,9 +241,60 @@ class EnvironmentAudioPlayer(
                 )
             }
         }
-        // Preload spatial 3D SFX clips in background and start the low-latency audio engine immediately.
+        runCatching {
+            ContextCompat.registerReceiver(
+                appContext,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            noisyReceiverRegistered = true
+        }
         scope.launch { preloadSpatialSfxAssets() }
         startAudioEngine()
+    }
+
+    private fun requestPlaybackAudioFocus() {
+        val am = audioManager ?: return
+        if (hasAudioFocus) return
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+                .also { focusRequest = it }
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+        if (granted) {
+            hasAudioFocus = true
+            focusDuckGain = 1.0f
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() {
+        val am = audioManager ?: return
+        if (!hasAudioFocus) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusListener) }
+        }
+        hasAudioFocus = false
+        focusDuckGain = 1.0f
     }
 
     val isNativeReady: Boolean
@@ -170,15 +313,34 @@ class EnvironmentAudioPlayer(
         pcmFootstepCarpet = decodeAssetViaFfmpegToMonoFloat("env_sfx/footstep_carpet.ogg")
     }
 
+    private fun resampleLinear(input: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
+        if (input.isEmpty() || srcRate <= 0 || dstRate <= 0 || srcRate == dstRate) return input
+        val outLen = ((input.size.toLong() * dstRate.toLong()) / srcRate.toLong()).toInt().coerceAtLeast(1)
+        val out = FloatArray(outLen)
+        val ratio = srcRate.toDouble() / dstRate.toDouble()
+        val lastIdx = input.lastIndex
+        for (i in 0 until outLen) {
+            val pos = i * ratio
+            val idx0 = pos.toInt().coerceIn(0, lastIdx)
+            val idx1 = (idx0 + 1).coerceAtMost(lastIdx)
+            val frac = (pos - idx0).toFloat()
+            out[i] = input[idx0] + (input[idx1] - input[idx0]) * frac
+        }
+        return out
+    }
+
     private fun loadWavAssetMonoFloat(assetPath: String): FloatArray? = runCatching {
         val bytes = appContext.assets.open(assetPath).use { it.readBytes() }
         if (bytes.size < 44) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val audioFormat = buf.getShort(20).toInt()
         val channels = buf.getShort(22).toInt().coerceAtLeast(1)
+        val wavSampleRate = buf.getInt(24)
         val bitsPerSample = buf.getShort(34).toInt()
-        if (bitsPerSample != 16) return decodeAssetViaFfmpegToMonoFloat(assetPath)
+        if (audioFormat != 1 || bitsPerSample != 16 || wavSampleRate <= 0) {
+            return decodeAssetViaFfmpegToMonoFloat(assetPath)
+        }
 
-        // Find "data" chunk
         var pos = 12
         var dataStart = -1
         var dataSize = 0
@@ -204,7 +366,7 @@ class EnvironmentAudioPlayer(
             }
             out[i] = sum / channels
         }
-        out
+        if (wavSampleRate != SAMPLE_RATE) resampleLinear(out, wavSampleRate, SAMPLE_RATE) else out
     }.getOrNull()
 
     private fun decodeAssetViaFfmpegToMonoFloat(assetPath: String): FloatArray? = runCatching {
@@ -260,6 +422,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
+        bridge?.runDirectSimulationSync()
         synchronized(sfxLock) {
             sfxFootstepState.samples = clip
             sfxFootstepState.cursor = 0
@@ -287,6 +450,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
+        bridge?.runDirectSimulationSync()
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -313,6 +477,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
+        bridge?.runDirectSimulationSync()
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -338,6 +503,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
+        bridge?.runDirectSimulationSync()
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -371,6 +537,16 @@ class EnvironmentAudioPlayer(
 
     fun updateListenerPose(pose: ListenerPose) {
         bridge?.updateListenerPose(pose.clampedTo(roomDims()))
+    }
+
+    fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
+        val sanitized = options.copy(
+            directMix = options.directMix.coerceIn(0.5f, 1.5f),
+            reflectionsMix = options.reflectionsMix.coerceIn(0.0f, 1.5f),
+            enableReflections = options.reflectionsMix > 0.001f,
+        )
+        simulationOptions = sanitized
+        bridge?.updateSimulationOptions(sanitized)
     }
 
     suspend fun addDeviceFromFile(
@@ -471,20 +647,157 @@ class EnvironmentAudioPlayer(
                 isPlaying = autoPlay,
             )
 
+            synchronized(slotIoLocks[slotIndex]) {
+                runCatching { deviceReaders[slotIndex]?.close() }
+                deviceReaders[slotIndex] = BufferedPcmReader(RandomAccessFile(pcmFile, "r"))
+                deviceCursorFrames[slotIndex].set(0L)
+                pendingSeekFrames[slotIndex].set(-1L)
+            }
             synchronized(deviceLock) {
                 devices.add(device)
-                deviceReaders[slotIndex] = RandomAccessFile(pcmFile, "r")
-                deviceCursorFrames[slotIndex] = 0L
                 _placedDevices.value = devices.toList()
                 syncAllSourcesLocked()
             }
 
             if (autoPlay) {
+                requestPlaybackAudioFocus()
                 globalPlaying.set(true)
                 _isPlaying.value = true
                 tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
             }
             device
+        }
+    }
+
+    suspend fun addStereoPairAt(
+        uri: Uri,
+        displayName: String,
+        listenerPose: ListenerPose,
+        autoPlay: Boolean = false,
+    ): Result<Pair<PlacedAudioDevice, PlacedAudioDevice>> = withContext(Dispatchers.IO) {
+        val tempId = UUID.randomUUID().toString().take(8)
+        val srcCopy = File(cacheDir, "env_stereo_src_$tempId.tmp")
+        val copied = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                srcCopy.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("Không mở được tệp âm thanh")
+        }
+        if (copied.isFailure) {
+            runCatching { srcCopy.delete() }
+            return@withContext Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
+        }
+
+        runCatching {
+            val freeSlots = synchronized(deviceLock) {
+                val avail = (0 until MAX_DEVICES).filter { idx -> devices.none { it.slotIndex == idx } }
+                if (avail.size < 2) error("Cần ít nhất 2 vị trí loa trống để đặt cặp Stereo")
+                avail.take(2)
+            }
+            val slotL = freeSlots[0]
+            val slotR = freeSlots[1]
+            val groupId = "stereo_${UUID.randomUUID().toString().take(8)}"
+            val idL = "dev_${UUID.randomUUID().toString().take(8)}"
+            val idR = "dev_${UUID.randomUUID().toString().take(8)}"
+            val pcmFileL = File(cacheDir, "$idL.f32")
+            val pcmFileR = File(cacheDir, "$idR.f32")
+
+            try {
+                val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
+                val cmd = "-y -i "${srcCopy.absolutePath}" -vn -filter_complex "$filter" -map "[L]" -f f32le "${pcmFileL.absolutePath}" -map "[R]" -f f32le "${pcmFileR.absolutePath}""
+                val session = FFmpegKit.execute(cmd)
+                if (!ReturnCode.isSuccess(session.returnCode) || !pcmFileL.isFile || !pcmFileR.isFile || pcmFileL.length() < 4L || pcmFileR.length() < 4L) {
+                    runCatching { pcmFileL.delete() }
+                    runCatching { pcmFileR.delete() }
+                    error("Không tách được 2 kênh Stereo từ tệp âm thanh")
+                }
+            } finally {
+                runCatching { srcCopy.delete() }
+            }
+
+            val frames = minOf(pcmFileL.length(), pcmFileR.length()) / 4L
+            val yawRad = Math.toRadians(listenerPose.yawDeg.toDouble())
+            val fwdX = sin(yawRad).toFloat()
+            val fwdY = cos(yawRad).toFloat()
+            val rightX = cos(yawRad).toFloat()
+            val rightY = -sin(yawRad).toFloat()
+            val dims = roomDims()
+            val forwardDist = minOf(1.5f, minOf(dims.widthX, dims.lengthY) * 0.28f).coerceAtLeast(0.6f)
+            val halfSpan = minOf(1.0f, minOf(dims.widthX, dims.lengthY) * 0.20f).coerceAtLeast(0.45f)
+            val speakerYaw = ((listenerPose.yawDeg + 180f) + 540f) % 360f - 180f
+
+            val clampedL = EnvironmentSource(
+                index = slotL,
+                label = "$displayName (Trái)",
+                x = listenerPose.x + fwdX * forwardDist - rightX * halfSpan,
+                y = listenerPose.y + fwdY * forwardDist - rightY * halfSpan,
+                z = listenerPose.z,
+                yawDeg = speakerYaw,
+                active = true,
+            ).clampedTo(dims)
+
+            val clampedR = EnvironmentSource(
+                index = slotR,
+                label = "$displayName (Phải)",
+                x = listenerPose.x + fwdX * forwardDist + rightX * halfSpan,
+                y = listenerPose.y + fwdY * forwardDist + rightY * halfSpan,
+                z = listenerPose.z,
+                yawDeg = speakerYaw,
+                active = true,
+            ).clampedTo(dims)
+
+            val devL = PlacedAudioDevice(
+                id = idL,
+                slotIndex = slotL,
+                displayName = "$displayName (Trái)",
+                x = clampedL.x,
+                y = clampedL.y,
+                z = clampedL.z,
+                pcmFile = pcmFileL,
+                totalFrames = frames,
+                isPlaying = autoPlay,
+                yawDeg = speakerYaw,
+                stereoGroupId = groupId,
+            )
+            val devR = PlacedAudioDevice(
+                id = idR,
+                slotIndex = slotR,
+                displayName = "$displayName (Phải)",
+                x = clampedR.x,
+                y = clampedR.y,
+                z = clampedR.z,
+                pcmFile = pcmFileR,
+                totalFrames = frames,
+                isPlaying = autoPlay,
+                yawDeg = speakerYaw,
+                stereoGroupId = groupId,
+            )
+
+            synchronized(slotIoLocks[slotL]) {
+                runCatching { deviceReaders[slotL]?.close() }
+                deviceReaders[slotL] = BufferedPcmReader(RandomAccessFile(pcmFileL, "r"))
+                deviceCursorFrames[slotL].set(0L)
+                pendingSeekFrames[slotL].set(-1L)
+            }
+            synchronized(slotIoLocks[slotR]) {
+                runCatching { deviceReaders[slotR]?.close() }
+                deviceReaders[slotR] = BufferedPcmReader(RandomAccessFile(pcmFileR, "r"))
+                deviceCursorFrames[slotR].set(0L)
+                pendingSeekFrames[slotR].set(-1L)
+            }
+            synchronized(deviceLock) {
+                devices.add(devL)
+                devices.add(devR)
+                _placedDevices.value = devices.toList()
+                syncAllSourcesLocked()
+            }
+
+            if (autoPlay) {
+                requestPlaybackAudioFocus()
+                globalPlaying.set(true)
+                _isPlaying.value = true
+                tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
+            }
+            devL to devR
         }
     }
 
@@ -503,8 +816,11 @@ class EnvironmentAudioPlayer(
     }
 
     fun toggleDevicePlayback(deviceId: String): PlacedAudioDevice? {
-        val updated = updateDevice(deviceId) { it.copy(isPlaying = !it.isPlaying) }
+        val updated = updateDeviceOrGroup(deviceId) { target, item ->
+            item.copy(isPlaying = !target.isPlaying)
+        }
         if (updated != null && updated.isPlaying && !globalPlaying.get()) {
+            requestPlaybackAudioFocus()
             globalPlaying.set(true)
             _isPlaying.value = true
         }
@@ -513,36 +829,43 @@ class EnvironmentAudioPlayer(
     }
 
     fun seekDeviceBySeconds(deviceId: String, deltaSeconds: Float): Pair<Float, Float>? {
-        return synchronized(deviceLock) {
-            val dev = devices.firstOrNull { it.id == deviceId } ?: return null
-            if (dev.totalFrames <= 0L) return 0f to 0f
-            val deltaFrames = (deltaSeconds * SAMPLE_RATE.toFloat()).toLong()
-            val nextFrame = (deviceCursorFrames[dev.slotIndex] + deltaFrames).coerceIn(0L, dev.totalFrames - 1L)
-            deviceCursorFrames[dev.slotIndex] = nextFrame
-            runCatching { deviceReaders[dev.slotIndex]?.seek(nextFrame * 4L) }
-            (nextFrame.toFloat() / SAMPLE_RATE.toFloat()) to dev.durationSeconds
+        val groupDevs = synchronized(deviceLock) {
+            val target = devices.firstOrNull { it.id == deviceId } ?: return null
+            val gId = target.stereoGroupId
+            if (gId != null) devices.filter { it.stereoGroupId == gId } else listOf(target)
         }
+        val dev = groupDevs.firstOrNull { it.id == deviceId } ?: groupDevs.first()
+        if (dev.totalFrames <= 0L) return 0f to 0f
+        val deltaFrames = (deltaSeconds * SAMPLE_RATE.toFloat()).toLong()
+        val current = deviceCursorFrames[dev.slotIndex].get()
+        val nextFrame = (current + deltaFrames).coerceIn(0L, dev.totalFrames - 1L)
+        for (member in groupDevs) {
+            val clampedFrame = nextFrame.coerceIn(0L, (member.totalFrames - 1L).coerceAtLeast(0L))
+            deviceCursorFrames[member.slotIndex].set(clampedFrame)
+            pendingSeekFrames[member.slotIndex].set(clampedFrame)
+        }
+        return (nextFrame.toFloat() / SAMPLE_RATE.toFloat()) to dev.durationSeconds
     }
 
     fun getDeviceTimeSeconds(deviceId: String): Pair<Float, Float>? {
-        return synchronized(deviceLock) {
-            val dev = devices.firstOrNull { it.id == deviceId } ?: return null
-            val posSec = deviceCursorFrames[dev.slotIndex].toFloat() / SAMPLE_RATE.toFloat()
-            posSec to dev.durationSeconds
-        }
+        val dev = synchronized(deviceLock) { devices.firstOrNull { it.id == deviceId } } ?: return null
+        val posSec = deviceCursorFrames[dev.slotIndex].get().toFloat() / SAMPLE_RATE.toFloat()
+        return posSec to dev.durationSeconds
     }
 
     fun toggleDeviceLoop(deviceId: String): PlacedAudioDevice? =
-        updateDevice(deviceId) { it.copy(looping = !it.looping) }
+        updateDeviceOrGroup(deviceId) { target, item -> item.copy(looping = !target.looping) }
 
     fun adjustDeviceGain(deviceId: String, delta: Float): PlacedAudioDevice? =
-        updateDevice(deviceId) { it.copy(gain = (it.gain + delta).coerceIn(0.0f, 1.5f)) }
+        updateDeviceOrGroup(deviceId) { target, item ->
+            item.copy(gain = (target.gain + delta).coerceIn(0.0f, 1.5f))
+        }
 
     fun toggleDeviceMute(deviceId: String): PlacedAudioDevice? =
-        updateDevice(deviceId) { it.copy(muted = !it.muted) }
+        updateDeviceOrGroup(deviceId) { target, item -> item.copy(muted = !target.muted) }
 
     fun toggleDeviceSolo(deviceId: String): PlacedAudioDevice? =
-        updateDevice(deviceId) { it.copy(solo = !it.solo) }
+        updateDeviceOrGroup(deviceId) { target, item -> item.copy(solo = !target.solo) }
 
     fun adjustDeviceRadius(deviceId: String, deltaMeters: Float): PlacedAudioDevice? =
         updateDevice(deviceId) { it.copy(radiusM = (it.radiusM + deltaMeters).coerceIn(0.05f, 1.5f)) }
@@ -557,13 +880,31 @@ class EnvironmentAudioPlayer(
         }
 
     fun removeDevice(deviceId: String): PlacedAudioDevice? {
-        return synchronized(deviceLock) {
-            val idx = devices.indexOfFirst { it.id == deviceId }
-            if (idx < 0) return null
-            val removed = devices.removeAt(idx)
-            runCatching { deviceReaders[removed.slotIndex]?.close() }
-            deviceReaders[removed.slotIndex] = null
-            deviceCursorFrames[removed.slotIndex] = 0L
+        val removedList = synchronized(deviceLock) {
+            val target = devices.firstOrNull { it.id == deviceId } ?: return null
+            val gId = target.stereoGroupId
+            val toRemove = if (gId != null) {
+                devices.filter { it.stereoGroupId == gId }
+            } else {
+                listOf(target)
+            }
+            devices.removeAll { rem -> toRemove.any { it.id == rem.id } }
+            _placedDevices.value = devices.toList()
+            syncAllSourcesLocked()
+            if (devices.isEmpty()) {
+                globalPlaying.set(false)
+                _isPlaying.value = false
+                abandonPlaybackAudioFocus()
+            }
+            toRemove
+        }
+        for (removed in removedList) {
+            synchronized(slotIoLocks[removed.slotIndex]) {
+                runCatching { deviceReaders[removed.slotIndex]?.close() }
+                deviceReaders[removed.slotIndex] = null
+                deviceCursorFrames[removed.slotIndex].set(0L)
+                pendingSeekFrames[removed.slotIndex].set(-1L)
+            }
             runCatching { removed.pcmFile.delete() }
             bridge?.updateSource(
                 EnvironmentSource(
@@ -576,14 +917,8 @@ class EnvironmentAudioPlayer(
                     active = false,
                 ),
             )
-            _placedDevices.value = devices.toList()
-            syncAllSourcesLocked()
-            if (devices.isEmpty()) {
-                globalPlaying.set(false)
-                _isPlaying.value = false
-            }
-            removed
         }
+        return removedList.firstOrNull { it.id == deviceId } ?: removedList.firstOrNull()
     }
 
     private fun updateDevice(
@@ -598,6 +933,28 @@ class EnvironmentAudioPlayer(
             _placedDevices.value = devices.toList()
             syncAllSourcesLocked()
             next
+        }
+    }
+
+    private fun updateDeviceOrGroup(
+        deviceId: String,
+        transform: (target: PlacedAudioDevice, member: PlacedAudioDevice) -> PlacedAudioDevice,
+    ): PlacedAudioDevice? {
+        return synchronized(deviceLock) {
+            val target = devices.firstOrNull { it.id == deviceId } ?: return null
+            val gId = target.stereoGroupId
+            var updatedTarget: PlacedAudioDevice? = null
+            for (i in devices.indices) {
+                val cur = devices[i]
+                if (cur.id == target.id || (gId != null && cur.stereoGroupId == gId)) {
+                    val next = transform(target, cur)
+                    devices[i] = next
+                    if (cur.id == target.id) updatedTarget = next
+                }
+            }
+            _placedDevices.value = devices.toList()
+            syncAllSourcesLocked()
+            updatedTarget
         }
     }
 
@@ -628,12 +985,14 @@ class EnvironmentAudioPlayer(
                     syncAllSourcesLocked()
                 }
             }
+            requestPlaybackAudioFocus()
             globalPlaying.set(true)
             _isPlaying.value = true
             tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         } else {
             globalPlaying.set(false)
             _isPlaying.value = false
+            abandonPlaybackAudioFocus()
             tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         }
         return globalPlaying.get()
@@ -642,6 +1001,8 @@ class EnvironmentAudioPlayer(
     fun pauseAll() {
         globalPlaying.set(false)
         _isPlaying.value = false
+        abandonPlaybackAudioFocus()
+        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
     }
 
     fun readDeviceTelemetry(deviceId: String): SourceAcousticTelemetry? {
@@ -709,8 +1070,6 @@ class EnvironmentAudioPlayer(
 
         val planarIn = FloatArray(TOTAL_BRIDGE_SOURCES * BLOCK_FRAMES)
         val stereoOut = FloatArray(BLOCK_FRAMES * 2)
-        val rawBytes = ByteArray(BLOCK_FRAMES * 4)
-        val byteBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
 
         try {
             track.play()
@@ -725,42 +1084,46 @@ class EnvironmentAudioPlayer(
                 java.util.Arrays.fill(planarIn, 0f)
 
                 if (musicActive) {
-                    synchronized(deviceLock) {
-                        val anySolo = devices.any { it.solo }
-                        for (dev in devices) {
-                            if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
-                            val slot = dev.slotIndex
-                            val reader = deviceReaders[slot] ?: continue
-                            if (dev.totalFrames <= 0L) continue
-
+                    val snapshot = synchronized(deviceLock) { devices.toList() }
+                    val anySolo = snapshot.any { it.solo }
+                    for (dev in snapshot) {
+                        if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
+                        if (dev.totalFrames <= 0L) continue
+                        val slot = dev.slotIndex
+                        synchronized(slotIoLocks[slot]) {
+                            val reader = deviceReaders[slot] ?: return@synchronized
+                            val pendingSeek = pendingSeekFrames[slot].getAndSet(-1L)
+                            if (pendingSeek >= 0L) {
+                                val clampedSeek = pendingSeek.coerceIn(0L, dev.totalFrames - 1L)
+                                runCatching { reader.seekFrame(clampedSeek) }
+                                deviceCursorFrames[slot].set(clampedSeek)
+                            }
                             var written = 0
                             val baseOffset = slot * BLOCK_FRAMES
                             while (written < BLOCK_FRAMES) {
-                                val remainInFile = (dev.totalFrames - deviceCursorFrames[slot]).toInt()
+                                val cursor = deviceCursorFrames[slot].get()
+                                val remainInFile = (dev.totalFrames - cursor).toInt()
                                 if (remainInFile <= 0) {
                                     if (dev.looping) {
-                                        deviceCursorFrames[slot] = 0L
-                                        reader.seek(0L)
+                                        deviceCursorFrames[slot].set(0L)
+                                        runCatching { reader.seekFrame(0L) }
                                         continue
                                     } else {
                                         break
                                     }
                                 }
                                 val toRead = minOf(BLOCK_FRAMES - written, remainInFile)
-                                val readBytes = reader.read(rawBytes, 0, toRead * 4)
-                                if (readBytes <= 0) {
+                                val readFrames = runCatching {
+                                    reader.readFrames(planarIn, baseOffset + written, toRead)
+                                }.getOrDefault(0)
+                                if (readFrames <= 0) {
                                     if (dev.looping) {
-                                        deviceCursorFrames[slot] = 0L
-                                        reader.seek(0L)
+                                        deviceCursorFrames[slot].set(0L)
+                                        runCatching { reader.seekFrame(0L) }
                                     }
                                     break
                                 }
-                                val readFrames = readBytes / 4
-                                byteBuf.position(0)
-                                for (i in 0 until readFrames) {
-                                    planarIn[baseOffset + written + i] = byteBuf.float
-                                }
-                                deviceCursorFrames[slot] += readFrames.toLong()
+                                deviceCursorFrames[slot].addAndGet(readFrames.toLong())
                                 written += readFrames
                             }
                         }
@@ -768,7 +1131,6 @@ class EnvironmentAudioPlayer(
                     tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
                 }
 
-                // Mix 3D spatial footsteps (slot 6) & 3D wall/world impacts (slot 7) into the exact same Steam Audio room!
                 synchronized(sfxLock) {
                     val fActive = fillOneShotIntoPlanar(sfxFootstepState, planarIn, SLOT_SFX_FOOTSTEP)
                     val wActive = fillOneShotIntoPlanar(sfxWorldState, planarIn, SLOT_SFX_WORLD)
@@ -782,6 +1144,12 @@ class EnvironmentAudioPlayer(
                 }
 
                 if (b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)) {
+                    val duck = focusDuckGain
+                    if (duck < 0.999f) {
+                        for (i in stereoOut.indices) {
+                            stereoOut[i] *= duck
+                        }
+                    }
                     track.write(stereoOut, 0, stereoOut.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
@@ -798,13 +1166,20 @@ class EnvironmentAudioPlayer(
         if (!released.compareAndSet(false, true)) return
         globalPlaying.set(false)
         _isPlaying.value = false
+        abandonPlaybackAudioFocus()
+        if (noisyReceiverRegistered) {
+            noisyReceiverRegistered = false
+            runCatching { appContext.unregisterReceiver(becomingNoisyReceiver) }
+        }
         tailHoldBlocksRemaining = 0
         playbackJob?.cancelAndJoin()
-        synchronized(deviceLock) {
-            for (i in 0 until MAX_DEVICES) {
+        for (i in 0 until MAX_DEVICES) {
+            synchronized(slotIoLocks[i]) {
                 runCatching { deviceReaders[i]?.close() }
                 deviceReaders[i] = null
             }
+        }
+        synchronized(deviceLock) {
             devices.clear()
             _placedDevices.value = emptyList()
         }

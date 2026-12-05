@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.contentDescription
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioExporter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import androidx.activity.compose.BackHandler
@@ -73,14 +74,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioPlayer
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGesture
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureClassifier
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentQualityTier
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentSimulationOptions
 import com.aistudio.mediatool.core.spatial.environment.GesturePoint
 import com.aistudio.mediatool.core.spatial.environment.ListenerPose
 import com.aistudio.mediatool.core.spatial.environment.RoomDimensions
 import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
+import com.aistudio.mediatool.core.spatial.environment.WallObstacle
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -91,8 +97,22 @@ private enum class EnvironmentMenuState {
     ROOM,
     SPEAKER_LIST,
     SPEAKER_DETAIL,
+    ENVIRONMENT_SETTINGS,
     FILE_BROWSER,
+    ADD_MODE_MENU,
     SAVE_MENU,
+}
+
+private enum class AddSpeakerModeOption(val labelVi: String) {
+    MONO("Đặt 1 loa đơn Mono"),
+    STEREO_PAIR("Đặt cặp loa Stereo Trái và Phải"),
+}
+
+private enum class EnvironmentSettingItem(val titleVi: String) {
+    REFLECTIONS_MIX("Độ vang phòng"),
+    DIRECT_MIX("Âm trực tiếp"),
+    LIVE_QUALITY("Chất lượng nghe trực tiếp"),
+    EXPORT_QUALITY("Chất lượng xuất tệp"),
 }
 
 private enum class SaveMenuOption(val labelVi: String) {
@@ -135,6 +155,8 @@ private enum class SpeakerControlItem(val titleVi: String) {
 @Composable
 fun InteractiveEnvironmentOverlay(
     preset: SavedEnvironmentPreset,
+    sofaHrtfPath: String? = null,
+    headphoneEq: HeadphoneEqProfile? = null,
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -144,7 +166,14 @@ fun InteractiveEnvironmentOverlay(
     val safePreset = remember(preset) { preset.normalized() }
     val roomDims = remember(safePreset) { RoomDimensions(safePreset.widthX, safePreset.lengthY, safePreset.heightZ) }
 
-    val player = remember(safePreset.id) { EnvironmentAudioPlayer(context, safePreset) }
+    val player = remember(safePreset.id, sofaHrtfPath, headphoneEq) {
+        EnvironmentAudioPlayer(
+            context = context,
+            initialPreset = safePreset,
+            sofaHrtfPath = sofaHrtfPath,
+            headphoneEq = headphoneEq,
+        )
+    }
     val sfx = remember { EnvironmentSoundEffects(context) }
     val hostView = LocalView.current
     val floorMat = safePreset.floorMaterial ?: safePreset.defaultMaterial
@@ -174,6 +203,7 @@ fun InteractiveEnvironmentOverlay(
     var saveFileNameInput by remember { mutableStateOf("") }
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
+    var exportJob by remember { mutableStateOf<Job?>(null) }
     var showGestureGuideDialog by remember { mutableStateOf(false) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
 
@@ -185,13 +215,19 @@ fun InteractiveEnvironmentOverlay(
 
     // Eyes-free 3-option save menu state (Lưu / Nhập thủ công / Hủy)
     var focusedSaveOptionIdx by remember { mutableIntStateOf(0) }
+    var pendingAddUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingAddName by remember { mutableStateOf("") }
+    var focusedAddModeIdx by remember { mutableIntStateOf(0) }
 
     // Eyes-free per-speaker menu state
     var menuState by remember { mutableStateOf(EnvironmentMenuState.ROOM) }
     var focusedSpeakerListIdx by remember { mutableIntStateOf(0) }
     var selectedSpeakerId by remember { mutableStateOf<String?>(null) }
     var focusedControlIdx by remember { mutableIntStateOf(0) }
+    var focusedEnvSettingIdx by remember { mutableIntStateOf(0) }
     var deleteConfirmArmedForId by remember { mutableStateOf<String?>(null) }
+    var liveSimOptions by remember { mutableStateOf(EnvironmentSimulationOptions()) }
+    var exportQualityTier by remember { mutableStateOf(EnvironmentQualityTier.HIGH_FIDELITY) }
 
     val accessibilityManager = remember {
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -261,6 +297,7 @@ fun InteractiveEnvironmentOverlay(
 
     DisposableEffect(Unit) {
         onDispose {
+            exportJob?.cancel()
             sfx.close()
             runCatching {
                 tts.stop()
@@ -281,6 +318,68 @@ fun InteractiveEnvironmentOverlay(
         }
     }
 
+    fun loadSelectedAudioFile(uri: Uri, displayName: String, asStereoPair: Boolean) {
+        val pos = listenerPose
+        menuState = EnvironmentMenuState.ROOM
+        isLoadingDevice = true
+        vibrate(35L, 160)
+        speak(if (asStereoPair) "Đang nạp cặp loa Stereo $displayName." else "Đang nạp $displayName.")
+        scope.launch {
+            if (asStereoPair) {
+                val result = player.addStereoPairAt(
+                    uri = uri,
+                    displayName = displayName,
+                    listenerPose = pos,
+                    autoPlay = false,
+                )
+                isLoadingDevice = false
+                result.onSuccess { (devL, devR) ->
+                    vibrate(45L, 200)
+                    player.play3dDeviceCue(devL.x, devL.y, devL.z, isPickup = false)
+                    speak("Đã đặt cặp loa Stereo: $displayName, loa ${devL.slotIndex + 1} bên trái và loa ${devR.slotIndex + 1} bên phải trước mặt.")
+                }.onFailure { err ->
+                    vibrate(90L, 255)
+                    sfx.playLimitError()
+                    speak(err.message ?: "Không nạp được cặp loa Stereo.")
+                }
+            } else {
+                val result = player.addDeviceAt(
+                    uri = uri,
+                    displayName = displayName,
+                    x = pos.x,
+                    y = pos.y,
+                    z = pos.z,
+                    autoPlay = false,
+                )
+                isLoadingDevice = false
+                result.onSuccess { dev ->
+                    vibrate(45L, 200)
+                    player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
+                    speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
+                }.onFailure { err ->
+                    vibrate(90L, 255)
+                    sfx.playLimitError()
+                    speak(err.message ?: "Không nạp được tệp âm thanh.")
+                }
+            }
+        }
+    }
+
+    fun promptOrAddAudioFile(uri: Uri, displayName: String) {
+        val freeSlots = EnvironmentAudioPlayer.MAX_DEVICES - placedDevices.size
+        if (freeSlots >= 2) {
+            pendingAddUri = uri
+            pendingAddName = displayName
+            focusedAddModeIdx = 0
+            menuState = EnvironmentMenuState.ADD_MODE_MENU
+            vibrate(30L, 150)
+            sfx.playMenuOpen()
+            speak("Chọn kiểu đặt loa. ${AddSpeakerModeOption.entries[0].labelVi}.")
+        } else {
+            loadSelectedAudioFile(uri, displayName, asStereoPair = false)
+        }
+    }
+
     val audioPickerLauncher = rememberLauncherForActivityResult(
         GetContentWithMimeTypes(),
     ) { uri: Uri? ->
@@ -290,22 +389,7 @@ fun InteractiveEnvironmentOverlay(
         }
         DocumentUtils.persistReadPermission(context, uri)
         val displayName = DocumentUtils.displayName(context, uri).substringBeforeLast('.').ifBlank { "Loa" }
-        val pos = listenerPose
-        isLoadingDevice = true
-        speak("Đang nạp $displayName...")
-        scope.launch {
-            val result = player.addDeviceAt(uri, displayName, pos.x, pos.y, pos.z, autoPlay = false)
-            isLoadingDevice = false
-            result.onSuccess { dev ->
-                vibrate(45L, 200)
-                player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
-                speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
-            }.onFailure { err ->
-                vibrate(90L, 255)
-                sfx.playLimitError()
-                speak(err.message ?: "Không nạp được tệp âm thanh.")
-            }
-        }
+        promptOrAddAudioFile(uri, displayName)
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
@@ -319,29 +403,50 @@ fun InteractiveEnvironmentOverlay(
         }
     }
 
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
+        if (isExporting) {
+            isExporting = false
+            exportProgress = 0f
+            sfx.playMenuClose()
+            speak("Đã hủy lưu.")
+        }
+    }
+
     fun startExportWithName(customName: String?) {
         showSaveDialog = false
+        exportJob?.cancel()
         isExporting = true
         exportProgress = 0f
         speak("Đang lưu.")
-        scope.launch {
-            val result = EnvironmentAudioExporter.exportFromListenerPose(
-                context = context,
-                preset = safePreset,
-                listenerPose = listenerPose,
-                devices = placedDevices,
-                customFileName = customName,
-                onProgress = { exportProgress = it },
-            )
-            isExporting = false
-            result.onSuccess { res ->
-                sfx.playDevicePlace()
-                Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
-                speak("Đã lưu ${res.savedDisplayName}.")
-            }.onFailure { err ->
-                sfx.playLimitError()
-                Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
-                speak(err.message ?: "Lưu thất bại.")
+        exportJob = scope.launch {
+            try {
+                val result = EnvironmentAudioExporter.exportFromListenerPose(
+                    context = context,
+                    preset = safePreset,
+                    listenerPose = listenerPose,
+                    devices = placedDevices,
+                    customFileName = customName,
+                    simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
+                    sofaHrtfPath = sofaHrtfPath,
+                    headphoneEq = headphoneEq,
+                    onProgress = { exportProgress = it },
+                )
+                isExporting = false
+                exportJob = null
+                result.onSuccess { res ->
+                    sfx.playDevicePlace()
+                    Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
+                    speak("Đã lưu ${res.savedDisplayName}.")
+                }.onFailure { err ->
+                    sfx.playLimitError()
+                    Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
+                    speak(err.message ?: "Lưu thất bại.")
+                }
+            } catch (_: CancellationException) {
+                isExporting = false
+                exportJob = null
             }
         }
     }
@@ -399,8 +504,12 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun announceFocusedSpeakerItem(list: List<EnvironmentAudioPlayer.PlacedAudioDevice>, idx: Int) {
-        if (list.isEmpty()) return
-        val safeIdx = idx.coerceIn(0, list.lastIndex)
+        val total = list.size + 1
+        val safeIdx = idx.coerceIn(0, total - 1)
+        if (safeIdx == list.size) {
+            speak("Thiết lập môi trường.")
+            return
+        }
         val dev = list[safeIdx]
         val state = when {
             dev.muted -> "đang tắt tiếng"
@@ -409,6 +518,76 @@ fun InteractiveEnvironmentOverlay(
             else -> "đang phát"
         }
         speak("Loa ${dev.slotIndex + 1}, ${dev.displayName}, $state.")
+    }
+
+    fun describeEnvSetting(item: EnvironmentSettingItem): String = when (item) {
+        EnvironmentSettingItem.REFLECTIONS_MIX ->
+            "Độ vang phòng: ${(liveSimOptions.reflectionsMix * 100f).roundToInt()}%"
+        EnvironmentSettingItem.DIRECT_MIX ->
+            "Âm trực tiếp: ${(liveSimOptions.directMix * 100f).roundToInt()}%"
+        EnvironmentSettingItem.LIVE_QUALITY -> {
+            val label = if (liveSimOptions.qualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
+                "Chi tiết cao"
+            } else {
+                "Cân bằng, nhẹ pin"
+            }
+            "Chất lượng nghe trực tiếp: $label"
+        }
+        EnvironmentSettingItem.EXPORT_QUALITY -> {
+            val label = if (exportQualityTier == EnvironmentQualityTier.ULTRA_OFFLINE) {
+                "Tối đa Offline"
+            } else {
+                "Cao"
+            }
+            "Chất lượng xuất tệp: $label"
+        }
+    }
+
+    fun handleEnvSettingAdjust(item: EnvironmentSettingItem, isUp: Boolean) {
+        val sign = if (isUp) 1f else -1f
+        when (item) {
+            EnvironmentSettingItem.REFLECTIONS_MIX -> {
+                val nextVal = (round((liveSimOptions.reflectionsMix + sign * 0.10f) * 10f) / 10f).coerceIn(0.0f, 1.5f)
+                val nextOpts = liveSimOptions.copy(reflectionsMix = nextVal, enableReflections = nextVal > 0.001f)
+                liveSimOptions = nextOpts
+                player.updateSimulationOptions(nextOpts)
+                vibrate(20L, 120)
+                sfx.playAdjustTick(isUp)
+                speak("Độ vang phòng ${(nextVal * 100f).roundToInt()} phần trăm.")
+            }
+            EnvironmentSettingItem.DIRECT_MIX -> {
+                val nextVal = (round((liveSimOptions.directMix + sign * 0.10f) * 10f) / 10f).coerceIn(0.5f, 1.5f)
+                val nextOpts = liveSimOptions.copy(directMix = nextVal)
+                liveSimOptions = nextOpts
+                player.updateSimulationOptions(nextOpts)
+                vibrate(20L, 120)
+                sfx.playAdjustTick(isUp)
+                speak("Âm trực tiếp ${(nextVal * 100f).roundToInt()} phần trăm.")
+            }
+            EnvironmentSettingItem.LIVE_QUALITY -> {
+                val nextTier = if (liveSimOptions.qualityTier == EnvironmentQualityTier.MOBILE_BALANCED) {
+                    EnvironmentQualityTier.HIGH_FIDELITY
+                } else {
+                    EnvironmentQualityTier.MOBILE_BALANCED
+                }
+                val nextOpts = liveSimOptions.copy(qualityTier = nextTier)
+                liveSimOptions = nextOpts
+                player.updateSimulationOptions(nextOpts)
+                vibrate(25L, 140)
+                sfx.playAdjustTick(nextTier == EnvironmentQualityTier.HIGH_FIDELITY)
+                speak(describeEnvSetting(item))
+            }
+            EnvironmentSettingItem.EXPORT_QUALITY -> {
+                exportQualityTier = if (exportQualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
+                    EnvironmentQualityTier.ULTRA_OFFLINE
+                } else {
+                    EnvironmentQualityTier.HIGH_FIDELITY
+                }
+                vibrate(25L, 140)
+                sfx.playAdjustTick(exportQualityTier == EnvironmentQualityTier.ULTRA_OFFLINE)
+                speak(describeEnvSetting(item))
+            }
+        }
     }
 
     fun describeSpeakerControl(
@@ -458,19 +637,18 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun openSpeakerMenu() {
-        if (placedDevices.isEmpty()) {
-            vibrate(70L, 220)
-            sfx.playLimitError()
-            speak("Chưa có loa nào.")
-            return
-        }
         menuState = EnvironmentMenuState.SPEAKER_LIST
-        focusedSpeakerListIdx = focusedSpeakerListIdx.coerceIn(0, placedDevices.lastIndex)
+        val total = placedDevices.size + 1
+        focusedSpeakerListIdx = focusedSpeakerListIdx.coerceIn(0, total - 1)
         deleteConfirmArmedForId = null
         vibrate(35L, 160)
         sfx.playMenuOpen()
-        val dev = placedDevices[focusedSpeakerListIdx]
-        speak("Menu loa. Loa ${dev.slotIndex + 1}, ${dev.displayName}.")
+        if (focusedSpeakerListIdx == placedDevices.size) {
+            speak("Menu. Thiết lập môi trường.")
+        } else {
+            val dev = placedDevices[focusedSpeakerListIdx]
+            speak("Menu loa. Loa ${dev.slotIndex + 1}, ${dev.displayName}.")
+        }
     }
 
     fun moveListener(dx: Float, dy: Float, dz: Float, dirName: String) {
@@ -484,11 +662,23 @@ fun InteractiveEnvironmentOverlay(
         val rawZ = listenerPose.z + dz
 
         val hitWall = rawX < -halfX || rawX > halfX || rawY < -halfY || rawY > halfY || rawZ < minZ || rawZ > maxZ
-        val next = listenerPose.copy(
+        val candidate = listenerPose.copy(
             x = rawX.coerceIn(-halfX, halfX),
             y = rawY.coerceIn(-halfY, halfY),
             z = rawZ.coerceIn(minZ, maxZ),
         )
+        val hitObstacle = if (!hitWall) {
+            findCollidingWallObstacle(safePreset.walls, candidate.x, candidate.y, candidate.z)
+        } else {
+            null
+        }
+        if (hitObstacle != null) {
+            vibrate(75L, 240)
+            player.play3dWallBump(candidate.x, candidate.y, candidate.z)
+            speak("Chạm ${hitObstacle.label}")
+            return
+        }
+        val next = candidate
         listenerPose = next
         player.updateListenerPose(next)
 
@@ -646,7 +836,8 @@ fun InteractiveEnvironmentOverlay(
                 if (deleteConfirmArmedForId != dev.id) {
                     deleteConfirmArmedForId = dev.id
                     vibrate(40L, 180)
-                    speak("Chạm đúp lần nữa để xóa loa ${dev.slotIndex + 1}.")
+                    val delMsg = if (dev.stereoGroupId != null) "Chạm đúp lần nữa để xóa cả cặp loa Stereo ${dev.displayName}." else "Chạm đúp lần nữa để xóa loa ${dev.slotIndex + 1}."
+                    speak(delMsg)
                 } else {
                     deleteConfirmArmedForId = null
                     if (heldDeviceId == dev.id) heldDeviceId = null
@@ -680,24 +871,47 @@ fun InteractiveEnvironmentOverlay(
 
         if (menuState == EnvironmentMenuState.SPEAKER_LIST) {
             val list = placedDevices
-            if (list.isEmpty()) {
-                closeMenuToRoom()
-                return
-            }
+            val total = list.size + 1
             when (gesture) {
                 EnvironmentGesture.MOVE_EAST -> {
-                    focusedSpeakerListIdx = (focusedSpeakerListIdx + 1) % list.size
+                    focusedSpeakerListIdx = (focusedSpeakerListIdx + 1) % total
                     vibrate(20L, 110)
                     sfx.playMenuTick()
                     announceFocusedSpeakerItem(list, focusedSpeakerListIdx)
                 }
                 EnvironmentGesture.MOVE_WEST -> {
-                    focusedSpeakerListIdx = (focusedSpeakerListIdx - 1 + list.size) % list.size
+                    focusedSpeakerListIdx = (focusedSpeakerListIdx - 1 + total) % total
                     vibrate(20L, 110)
                     sfx.playMenuTick()
                     announceFocusedSpeakerItem(list, focusedSpeakerListIdx)
                 }
                 EnvironmentGesture.EXIT_ENVIRONMENT -> closeMenuToRoom()
+                else -> Unit
+            }
+        } else if (menuState == EnvironmentMenuState.ENVIRONMENT_SETTINGS) {
+            val items = EnvironmentSettingItem.entries
+            val currentItem = items[focusedEnvSettingIdx.coerceIn(0, items.lastIndex)]
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    focusedEnvSettingIdx = (focusedEnvSettingIdx + 1) % items.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeEnvSetting(items[focusedEnvSettingIdx]))
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    focusedEnvSettingIdx = (focusedEnvSettingIdx - 1 + items.size) % items.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeEnvSetting(items[focusedEnvSettingIdx]))
+                }
+                EnvironmentGesture.MOVE_NORTH -> handleEnvSettingAdjust(currentItem, isUp = true)
+                EnvironmentGesture.MOVE_SOUTH -> handleEnvSettingAdjust(currentItem, isUp = false)
+                EnvironmentGesture.EXIT_ENVIRONMENT -> {
+                    menuState = EnvironmentMenuState.SPEAKER_LIST
+                    vibrate(25L, 130)
+                    sfx.playMenuTick()
+                    announceFocusedSpeakerItem(placedDevices, focusedSpeakerListIdx)
+                }
                 else -> Unit
             }
         } else if (menuState == EnvironmentMenuState.FILE_BROWSER) {
@@ -727,6 +941,27 @@ fun InteractiveEnvironmentOverlay(
                     } else {
                         closeMenuToRoom()
                     }
+                }
+                else -> Unit
+            }
+        } else if (menuState == EnvironmentMenuState.ADD_MODE_MENU) {
+            val options = AddSpeakerModeOption.entries
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    focusedAddModeIdx = (focusedAddModeIdx + 1) % options.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(options[focusedAddModeIdx].labelVi)
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    focusedAddModeIdx = (focusedAddModeIdx - 1 + options.size) % options.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(options[focusedAddModeIdx].labelVi)
+                }
+                EnvironmentGesture.EXIT_ENVIRONMENT -> {
+                    pendingAddUri = null
+                    closeMenuToRoom()
                 }
                 else -> Unit
             }
@@ -798,17 +1033,34 @@ fun InteractiveEnvironmentOverlay(
             }
             EnvironmentMenuState.SPEAKER_LIST -> {
                 val list = placedDevices
-                if (list.isEmpty()) {
-                    closeMenuToRoom()
+                val total = list.size + 1
+                val safeIdx = focusedSpeakerListIdx.coerceIn(0, total - 1)
+                if (safeIdx == list.size) {
+                    focusedEnvSettingIdx = 0
+                    menuState = EnvironmentMenuState.ENVIRONMENT_SETTINGS
+                    vibrate(35L, 160)
+                    sfx.playMenuOpen()
+                    speak("Thiết lập môi trường. ${describeEnvSetting(EnvironmentSettingItem.entries[0])}")
                     return
                 }
-                val dev = list[focusedSpeakerListIdx.coerceIn(0, list.lastIndex)]
+                val dev = list[safeIdx]
                 selectedSpeakerId = dev.id
                 focusedControlIdx = 0
                 deleteConfirmArmedForId = null
                 menuState = EnvironmentMenuState.SPEAKER_DETAIL
                 vibrate(35L, 160)
                 speak("Loa ${dev.slotIndex + 1}. ${describeSpeakerControl(dev, SpeakerControlItem.entries[0])}")
+            }
+            EnvironmentMenuState.ENVIRONMENT_SETTINGS -> {
+                val items = EnvironmentSettingItem.entries
+                val currentItem = items[focusedEnvSettingIdx.coerceIn(0, items.lastIndex)]
+                if (currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
+                    currentItem == EnvironmentSettingItem.EXPORT_QUALITY
+                ) {
+                    handleEnvSettingAdjust(currentItem, isUp = true)
+                } else {
+                    speak(describeEnvSetting(currentItem))
+                }
             }
             EnvironmentMenuState.FILE_BROWSER -> {
                 val list = browserEntries
@@ -824,32 +1076,19 @@ fun InteractiveEnvironmentOverlay(
                 } else {
                     val chosenUri = entry.contentUri ?: return
                     val displayName = entry.displayName.substringBeforeLast('.').ifBlank { "Loa" }
-                    val pos = listenerPose
-                    menuState = EnvironmentMenuState.ROOM
-                    isLoadingDevice = true
-                    vibrate(35L, 160)
-                    speak("Đang nạp $displayName.")
-                    scope.launch {
-                        val result = player.addDeviceAt(
-                            uri = chosenUri,
-                            displayName = displayName,
-                            x = pos.x,
-                            y = pos.y,
-                            z = pos.z,
-                            autoPlay = false,
-                        )
-                        isLoadingDevice = false
-                        result.onSuccess { dev ->
-                            vibrate(45L, 200)
-                            player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
-                            speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
-                        }.onFailure { err ->
-                            vibrate(90L, 255)
-                            sfx.playLimitError()
-                            speak(err.message ?: "Không nạp được tệp.")
-                        }
-                    }
+                    promptOrAddAudioFile(chosenUri, displayName)
                 }
+            }
+            EnvironmentMenuState.ADD_MODE_MENU -> {
+                val uri = pendingAddUri
+                val name = pendingAddName
+                pendingAddUri = null
+                if (uri == null) {
+                    closeMenuToRoom()
+                    return
+                }
+                val option = AddSpeakerModeOption.entries[focusedAddModeIdx.coerceIn(0, AddSpeakerModeOption.entries.lastIndex)]
+                loadSelectedAudioFile(uri, name, asStereoPair = option == AddSpeakerModeOption.STEREO_PAIR)
             }
             EnvironmentMenuState.SAVE_MENU -> {
                 val option = SaveMenuOption.entries[focusedSaveOptionIdx.coerceIn(0, SaveMenuOption.entries.lastIndex)]
@@ -1220,7 +1459,9 @@ fun InteractiveEnvironmentOverlay(
                                     val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
                                     if (dev != null) "Loa ${dev.slotIndex + 1} · ${dev.displayName}" else "Điều khiển loa"
                                 }
+                                EnvironmentMenuState.ENVIRONMENT_SETTINGS -> "Thiết lập môi trường"
                                 EnvironmentMenuState.FILE_BROWSER -> "Chọn tệp · $browserTitle"
+                                EnvironmentMenuState.ADD_MODE_MENU -> "Chọn kiểu đặt loa"
                                 EnvironmentMenuState.SAVE_MENU -> "Lưu âm thanh 3D"
                             }
                             Text(
@@ -1273,6 +1514,21 @@ fun InteractiveEnvironmentOverlay(
                                     return Offset(cx, cy)
                                 }
 
+                                safePreset.walls.forEach { wall ->
+                                    val rad = Math.toRadians(wall.yawDeg.toDouble())
+                                    val halfW = wall.width * 0.5f
+                                    val dxW = (cos(rad) * halfW).toFloat()
+                                    val dyW = (sin(rad) * halfW).toFloat()
+                                    val p1 = toCanvas(wall.centerX - dxW, wall.centerY - dyW)
+                                    val p2 = toCanvas(wall.centerX + dxW, wall.centerY + dyW)
+                                    drawLine(
+                                        color = Color(0xFFD29922),
+                                        start = p1,
+                                        end = p2,
+                                        strokeWidth = (wall.thickness * scale).coerceIn(5f, 16f),
+                                    )
+                                }
+
                                 placedDevices.forEach { dev ->
                                     val pt = toCanvas(dev.x, dev.y)
                                     val isHeld = dev.id == heldDeviceId
@@ -1321,6 +1577,16 @@ fun InteractiveEnvironmentOverlay(
                                             color = if (focused) Color(0xFF58A6FF) else Color(0xFF8B949E),
                                         )
                                     }
+                                } else if (menuState == EnvironmentMenuState.ADD_MODE_MENU) {
+                                    AddSpeakerModeOption.entries.forEachIndexed { idx, opt ->
+                                        val focused = idx == focusedAddModeIdx
+                                        Text(
+                                            text = "${if (focused) "▶ " else "   "}${opt.labelVi}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (focused) Color(0xFF58A6FF) else Color(0xFF8B949E),
+                                        )
+                                    }
                                 } else if (menuState == EnvironmentMenuState.SAVE_MENU) {
                                     SaveMenuOption.entries.forEachIndexed { idx, opt ->
                                         val focused = idx == focusedSaveOptionIdx
@@ -1341,6 +1607,27 @@ fun InteractiveEnvironmentOverlay(
                                             color = if (focused) Color(0xFF58A6FF) else Color(0xFF8B949E),
                                         )
                                     }
+                                    val envFocused = focusedSpeakerListIdx == placedDevices.size
+                                    Text(
+                                        text = "${if (envFocused) "▶ " else "   "}Thiết lập môi trường",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (envFocused) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (envFocused) Color(0xFF58A6FF) else Color(0xFF8B949E),
+                                    )
+                                } else if (menuState == EnvironmentMenuState.ENVIRONMENT_SETTINGS) {
+                                    val items = EnvironmentSettingItem.entries
+                                    val focusedItem = items[focusedEnvSettingIdx.coerceIn(0, items.lastIndex)]
+                                    Text(
+                                        text = "Mục ${focusedEnvSettingIdx + 1}/${items.size}: ${focusedItem.titleVi}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF58A6FF),
+                                    )
+                                    Text(
+                                        text = describeEnvSetting(focusedItem),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color(0xFFC9D1D9),
+                                    )
                                 } else {
                                     val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
                                     val items = SpeakerControlItem.entries
@@ -1461,7 +1748,7 @@ fun InteractiveEnvironmentOverlay(
 
             if (isExporting) {
                 AlertDialog(
-                    onDismissRequest = {},
+                    onDismissRequest = { cancelExport() },
                     title = { Text("Đang lưu âm thanh 3D") },
                     text = {
                         Column(
@@ -1476,6 +1763,9 @@ fun InteractiveEnvironmentOverlay(
                         }
                     },
                     confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { cancelExport() }) { Text("Hủy") }
+                    },
                 )
             }
 
@@ -1497,7 +1787,7 @@ fun InteractiveEnvironmentOverlay(
                         "Vuốt xuống hai ngón tay: Nhấc hoặc đặt loa tại vị trí đang đứng",
                         "Nhấn giữ một ngón tay: Lưu bản phối âm thanh 3D từ vị trí đang đứng",
                         "Vuốt sang trái hoặc phải hai ngón tay: Xoay hướng mặt 45 độ",
-                        "Chạm hai lần hai ngón tay: Mở hoặc đóng menu điều khiển từng loa",
+                        "Chạm hai lần hai ngón tay: Mở hoặc đóng menu điều khiển loa và thiết lập môi trường",
                         "Chạm ba lần hai ngón tay: Mở màn hình hướng dẫn cử chỉ này",
                     )
                 }
@@ -1591,4 +1881,31 @@ private fun Modifier.swipeDownLeftToExit(
             }
         }
     }
+}
+
+private fun findCollidingWallObstacle(
+    walls: List<WallObstacle>,
+    x: Float,
+    y: Float,
+    z: Float,
+    listenerRadiusM: Float = 0.22f,
+): WallObstacle? {
+    for (wall in walls) {
+        val minZ = wall.centerZ - wall.height * 0.5f
+        val maxZ = wall.centerZ + wall.height * 0.5f
+        if (z < minZ - 0.1f || z > maxZ + 0.1f) continue
+        val rad = Math.toRadians(wall.yawDeg.toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        val dx = x - wall.centerX
+        val dy = y - wall.centerY
+        val localX = dx * c + dy * s
+        val localY = -dx * s + dy * c
+        if (abs(localX) <= wall.width * 0.5f + listenerRadiusM &&
+            abs(localY) <= wall.thickness * 0.5f + listenerRadiusM
+        ) {
+            return wall
+        }
+    }
+    return null
 }

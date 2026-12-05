@@ -322,6 +322,17 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
 }
 
 JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeRunDirectSimulationSync(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto* session = fromHandle(handle);
+    if (!session) return;
+    session->engine.runDirectSimulationSync();
+}
+
+JNIEXPORT void JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeResetAudioState(
     JNIEnv* /* env */,
     jobject /* thiz */,

@@ -47,6 +47,10 @@ import com.aistudio.mediatool.core.spatial.environment.AcousticMaterialPreset
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentPresetStore
 import com.aistudio.mediatool.core.spatial.environment.RoomDimensions
 import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
+import com.aistudio.mediatool.core.spatial.environment.WallObstacle
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.round
 import com.aistudio.mediatool.ui.components.CompactDropdown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -464,10 +468,28 @@ private fun EnvironmentEditorDialog(
     var hasCeiling by remember(initial) { mutableStateOf(initial.hasCeiling) }
     var hasFloor by remember(initial) { mutableStateOf(initial.hasFloor) }
 
+    var northMaterial by remember(initial) { mutableStateOf(initial.northMaterial) }
+    var southMaterial by remember(initial) { mutableStateOf(initial.southMaterial) }
+    var eastMaterial by remember(initial) { mutableStateOf(initial.eastMaterial) }
+    var westMaterial by remember(initial) { mutableStateOf(initial.westMaterial) }
+    var ceilingMaterial by remember(initial) { mutableStateOf(initial.ceilingMaterial) }
+    var floorMaterial by remember(initial) { mutableStateOf(initial.floorMaterial) }
+
+    var walls by remember(initial) { mutableStateOf(initial.walls) }
+
     var showBoundariesDialog by remember { mutableStateOf(false) }
+    var showWallsDialog by remember { mutableStateOf(false) }
 
     val materialOptions = EnvironmentPresetStore.selectableMaterials
     val builtCount = listOf(hasNorth, hasSouth, hasEast, hasWest, hasCeiling, hasFloor).count { it }
+    val customMatCount = listOf(
+        hasNorth to northMaterial,
+        hasSouth to southMaterial,
+        hasEast to eastMaterial,
+        hasWest to westMaterial,
+        hasCeiling to ceilingMaterial,
+        hasFloor to floorMaterial,
+    ).count { (enabled, mat) -> enabled && mat != null && mat != defaultMaterial }
 
     fun parseMeters(raw: String, fallback: Float, min: Float, max: Float): Float =
         raw.trim().replace(',', '.').toFloatOrNull()?.coerceIn(min, max) ?: fallback
@@ -529,11 +551,22 @@ private fun EnvironmentEditorDialog(
                     onSelected = { idx -> defaultMaterial = materialOptions[idx] },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val boundariesLabel = if (customMatCount > 0) {
+                    "Tường, Trần/Sàn & Vật liệu ($builtCount/6 mặt · $customMatCount tùy biến)"
+                } else {
+                    "Tường, Trần/Sàn & Vật liệu ($builtCount/6 mặt)"
+                }
                 OutlinedButton(
                     onClick = { showBoundariesDialog = true },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Cấu trúc tường & Trần/Sàn ($builtCount/6 mặt)")
+                    Text(boundariesLabel)
+                }
+                OutlinedButton(
+                    onClick = { showWallsDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Vách ngăn nội thất (${walls.size} vách)")
                 }
             }
         },
@@ -552,6 +585,13 @@ private fun EnvironmentEditorDialog(
                         hasCeiling = hasCeiling,
                         hasFloor = hasFloor,
                         defaultMaterial = defaultMaterial,
+                        northMaterial = northMaterial,
+                        southMaterial = southMaterial,
+                        eastMaterial = eastMaterial,
+                        westMaterial = westMaterial,
+                        ceilingMaterial = ceilingMaterial,
+                        floorMaterial = floorMaterial,
+                        walls = walls,
                     ).normalized()
                     onSave(result)
                 },
@@ -564,22 +604,49 @@ private fun EnvironmentEditorDialog(
 
     if (showBoundariesDialog) {
         RoomBoundariesDialog(
+            defaultMaterial = defaultMaterial,
             initialNorth = hasNorth,
             initialSouth = hasSouth,
             initialEast = hasEast,
             initialWest = hasWest,
             initialCeiling = hasCeiling,
             initialFloor = hasFloor,
+            initialNorthMat = northMaterial,
+            initialSouthMat = southMaterial,
+            initialEastMat = eastMaterial,
+            initialWestMat = westMaterial,
+            initialCeilingMat = ceilingMaterial,
+            initialFloorMat = floorMaterial,
             onCancel = { showBoundariesDialog = false },
-            onConfirm = { n, s, e, w, c, f ->
+            onConfirm = { n, s, e, w, c, f, nm, sm, em, wm, cm, fm ->
                 hasNorth = n
                 hasSouth = s
                 hasEast = e
                 hasWest = w
                 hasCeiling = c
                 hasFloor = f
+                northMaterial = nm
+                southMaterial = sm
+                eastMaterial = em
+                westMaterial = wm
+                ceilingMaterial = cm
+                floorMaterial = fm
                 showBoundariesDialog = false
             },
+        )
+    }
+
+    if (showWallsDialog) {
+        val currentDims = RoomDimensions(
+            widthX = parseMeters(widthText, initial.widthX, RoomDimensions.MIN_SPAN_M, RoomDimensions.MAX_SPAN_M),
+            lengthY = parseMeters(lengthText, initial.lengthY, RoomDimensions.MIN_SPAN_M, RoomDimensions.MAX_SPAN_M),
+            heightZ = parseMeters(heightText, initial.heightZ, RoomDimensions.MIN_HEIGHT_M, RoomDimensions.MAX_HEIGHT_M),
+        )
+        WallObstaclesDialog(
+            roomDims = currentDims,
+            walls = walls,
+            onDismiss = { showWallsDialog = false },
+            onWallsChange = { walls = it },
         )
     }
 }
@@ -587,14 +654,34 @@ private fun EnvironmentEditorDialog(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RoomBoundariesDialog(
+    defaultMaterial: AcousticMaterialPreset,
     initialNorth: Boolean,
     initialSouth: Boolean,
     initialEast: Boolean,
     initialWest: Boolean,
     initialCeiling: Boolean,
     initialFloor: Boolean,
+    initialNorthMat: AcousticMaterialPreset?,
+    initialSouthMat: AcousticMaterialPreset?,
+    initialEastMat: AcousticMaterialPreset?,
+    initialWestMat: AcousticMaterialPreset?,
+    initialCeilingMat: AcousticMaterialPreset?,
+    initialFloorMat: AcousticMaterialPreset?,
     onCancel: () -> Unit,
-    onConfirm: (north: Boolean, south: Boolean, east: Boolean, west: Boolean, ceiling: Boolean, floor: Boolean) -> Unit,
+    onConfirm: (
+        north: Boolean,
+        south: Boolean,
+        east: Boolean,
+        west: Boolean,
+        ceiling: Boolean,
+        floor: Boolean,
+        northMat: AcousticMaterialPreset?,
+        southMat: AcousticMaterialPreset?,
+        eastMat: AcousticMaterialPreset?,
+        westMat: AcousticMaterialPreset?,
+        ceilingMat: AcousticMaterialPreset?,
+        floorMat: AcousticMaterialPreset?,
+    ) -> Unit,
 ) {
     var north by remember { mutableStateOf(initialNorth) }
     var south by remember { mutableStateOf(initialSouth) }
@@ -603,9 +690,21 @@ private fun RoomBoundariesDialog(
     var ceiling by remember { mutableStateOf(initialCeiling) }
     var floor by remember { mutableStateOf(initialFloor) }
 
+    var northMat by remember { mutableStateOf(initialNorthMat) }
+    var southMat by remember { mutableStateOf(initialSouthMat) }
+    var eastMat by remember { mutableStateOf(initialEastMat) }
+    var westMat by remember { mutableStateOf(initialWestMat) }
+    var ceilingMat by remember { mutableStateOf(initialCeilingMat) }
+    var floorMat by remember { mutableStateOf(initialFloorMat) }
+
+    val selectable = EnvironmentPresetStore.selectableMaterials
+    val dropdownLabels = remember(defaultMaterial, selectable) {
+        listOf("Theo mặc định (${defaultMaterial.displayNameVi})") + selectable.map { it.displayNameVi }
+    }
+
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text("Xây dựng các mặt phòng") },
+        title = { Text("Tường, Trần/Sàn & Vật liệu") },
         text = {
             Column(
                 modifier = Modifier
@@ -614,44 +713,75 @@ private fun RoomBoundariesDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Hướng nào chưa chọn sẽ để trống hoàn toàn (không dội âm, kể cả trần phía trên).",
+                    text = "Hướng nào bỏ chọn sẽ để trống hoàn toàn. Mặt đang bật có thể chọn vật liệu riêng.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng bức tường Bắc (Phía trước)",
+                BoundaryMaterialSection(
+                    label = "Tường Bắc (Phía trước)",
                     checked = north,
                     onToggle = { north = !north },
+                    selectedMaterial = northMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { northMat = it },
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng bức tường Nam (Phía sau)",
+                BoundaryMaterialSection(
+                    label = "Tường Nam (Phía sau)",
                     checked = south,
                     onToggle = { south = !south },
+                    selectedMaterial = southMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { southMat = it },
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng bức tường Đông (Bên phải)",
+                BoundaryMaterialSection(
+                    label = "Tường Đông (Bên phải)",
                     checked = east,
                     onToggle = { east = !east },
+                    selectedMaterial = eastMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { eastMat = it },
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng bức tường Tây (Bên trái)",
+                BoundaryMaterialSection(
+                    label = "Tường Tây (Bên trái)",
                     checked = west,
                     onToggle = { west = !west },
+                    selectedMaterial = westMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { westMat = it },
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng trần (Bên trên)",
+                BoundaryMaterialSection(
+                    label = "Trần (Bên trên)",
                     checked = ceiling,
                     onToggle = { ceiling = !ceiling },
+                    selectedMaterial = ceilingMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { ceilingMat = it },
                 )
-                BoundaryToggleRow(
-                    label = "Xây dựng sàn (Bên dưới)",
+                BoundaryMaterialSection(
+                    label = "Sàn (Bên dưới)",
                     checked = floor,
                     onToggle = { floor = !floor },
+                    selectedMaterial = floorMat,
+                    selectable = selectable,
+                    dropdownLabels = dropdownLabels,
+                    onMaterialChange = { floorMat = it },
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(north, south, east, west, ceiling, floor) }) {
+            TextButton(
+                onClick = {
+                    onConfirm(
+                        north, south, east, west, ceiling, floor,
+                        northMat, southMat, eastMat, westMat, ceilingMat, floorMat,
+                    )
+                },
+            ) {
                 Text("OK")
             }
         },
@@ -659,6 +789,490 @@ private fun RoomBoundariesDialog(
             TextButton(onClick = onCancel) {
                 Text("Hủy")
             }
+        },
+    )
+}
+
+@Composable
+private fun BoundaryMaterialSection(
+    label: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+    selectedMaterial: AcousticMaterialPreset?,
+    selectable: List<AcousticMaterialPreset>,
+    dropdownLabels: List<String>,
+    onMaterialChange: (AcousticMaterialPreset?) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        BoundaryToggleRow(
+            label = label,
+            checked = checked,
+            onToggle = onToggle,
+        )
+        if (checked) {
+            val selectedIdx = if (selectedMaterial == null) {
+                0
+            } else {
+                val idx = selectable.indexOf(selectedMaterial)
+                if (idx >= 0) idx + 1 else 0
+            }
+            CompactDropdown(
+                label = "Vật liệu $label",
+                values = dropdownLabels,
+                selectedIndex = selectedIdx,
+                onSelected = { idx ->
+                    onMaterialChange(if (idx == 0) null else selectable[idx - 1])
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WallObstaclesDialog(
+    roomDims: RoomDimensions,
+    walls: List<WallObstacle>,
+    onDismiss: () -> Unit,
+    onWallsChange: (List<WallObstacle>) -> Unit,
+) {
+    var editingWall by remember { mutableStateOf<WallObstacle?>(null) }
+    var isNewWall by remember { mutableStateOf(false) }
+    var wallActionTarget by remember { mutableStateOf<WallObstacle?>(null) }
+    var showTemplatesDialog by remember { mutableStateOf(false) }
+
+    fun fmtM(v: Float): String {
+        val r = round(v * 10f) / 10f
+        return if (r == r.toInt().toFloat()) r.toInt().toString() else r.toString()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Vách ngăn nội thất (${walls.size}/32)") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Chạm vào vách để sửa · Nhấn giữ để nhân đôi hoặc xóa.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (walls.isEmpty()) {
+                    Text(
+                        text = "Chưa có vách ngăn nào bên trong phòng.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    walls.forEach { wall ->
+                        val matName = wall.material.preset?.displayNameVi ?: "Tùy chỉnh"
+                        val summary = "$matName · Rộng ${fmtM(wall.width)}m × Cao ${fmtM(wall.height)}m · X ${fmtM(wall.centerX)}, Y ${fmtM(wall.centerY)} · Xoay ${wall.yawDeg.toInt()}°"
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics(mergeDescendants = true) {}
+                                .combinedClickable(
+                                    onClickLabel = "Chỉnh sửa ${wall.label}",
+                                    onLongClickLabel = "Nhân đôi hoặc xóa ${wall.label}",
+                                    onClick = {
+                                        isNewWall = false
+                                        editingWall = wall
+                                    },
+                                    onLongClick = {
+                                        wallActionTarget = wall
+                                    },
+                                ),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(text = wall.label, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (walls.size < 32) {
+                    OutlinedButton(
+                        onClick = { showTemplatesDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("+ Thêm mẫu nhanh")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            isNewWall = true
+                            val defaultH = (roomDims.heightZ * 0.85f).coerceIn(1.0f, roomDims.heightZ)
+                            editingWall = WallObstacle(
+                                id = "wall_${UUID.randomUUID().toString().take(8)}",
+                                label = "Vách ngăn ${walls.size + 1}",
+                                centerX = 0f,
+                                centerY = 0f,
+                                centerZ = defaultH * 0.5f,
+                                width = (roomDims.widthX * 0.5f).coerceIn(0.5f, roomDims.widthX),
+                                height = defaultH,
+                                thickness = 0.2f,
+                                yawDeg = 0f,
+                                material = AcousticMaterialPreset.CONCRETE.toMaterial(),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("+ Thêm vách ngăn")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Xong") }
+        },
+    )
+
+    wallActionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { wallActionTarget = null },
+            title = { Text(target.label) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            wallActionTarget = null
+                            isNewWall = false
+                            editingWall = target
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Chỉnh sửa") }
+                    if (walls.size < 32) {
+                        OutlinedButton(
+                            onClick = {
+                                wallActionTarget = null
+                                val copyWall = target.copy(
+                                    id = "wall_${UUID.randomUUID().toString().take(8)}",
+                                    label = "${target.label} (bản sao)",
+                                    centerY = (target.centerY + 0.5f).coerceAtMost(roomDims.lengthY * 0.45f),
+                                ).clampedTo(roomDims)
+                                onWallsChange(walls + copyWall)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Nhân đôi") }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            wallActionTarget = null
+                            onWallsChange(walls.filterNot { it.id == target.id })
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Xóa vách này", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { wallActionTarget = null }) { Text("Đóng") }
+            },
+        )
+    }
+
+    if (showTemplatesDialog) {
+        AlertDialog(
+            onDismissRequest = { showTemplatesDialog = false },
+            title = { Text("Chọn mẫu vách ngăn nhanh") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showTemplatesDialog = false
+                            val wall = WallObstacle(
+                                id = "wall_${UUID.randomUUID().toString().take(8)}",
+                                label = "Vách chia đôi phòng",
+                                centerX = 0f,
+                                centerY = 0f,
+                                centerZ = roomDims.heightZ * 0.5f,
+                                width = (roomDims.widthX * 0.72f).coerceIn(0.6f, roomDims.widthX),
+                                height = roomDims.heightZ,
+                                thickness = 0.2f,
+                                yawDeg = 0f,
+                                material = AcousticMaterialPreset.BRICK.toMaterial(),
+                            ).clampedTo(roomDims)
+                            onWallsChange((walls + wall).take(32))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Vách gạch chia đôi giữa phòng") }
+
+                    OutlinedButton(
+                        onClick = {
+                            showTemplatesDialog = false
+                            val h = minOf(2.2f, roomDims.heightZ)
+                            val wall = WallObstacle(
+                                id = "wall_${UUID.randomUUID().toString().take(8)}",
+                                label = "Tấm tiêu âm chắn trước",
+                                centerX = 0f,
+                                centerY = (roomDims.lengthY * 0.12f).coerceIn(0.5f, roomDims.lengthY * 0.4f),
+                                centerZ = h * 0.5f,
+                                width = (roomDims.widthX * 0.45f).coerceIn(0.6f, roomDims.widthX),
+                                height = h,
+                                thickness = 0.15f,
+                                yawDeg = 0f,
+                                material = AcousticMaterialPreset.ACOUSTIC_FOAM.toMaterial(),
+                            ).clampedTo(roomDims)
+                            onWallsChange((walls + wall).take(32))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Tấm mút tiêu âm chắn trước mặt") }
+
+                    OutlinedButton(
+                        onClick = {
+                            showTemplatesDialog = false
+                            val wall = WallObstacle(
+                                id = "wall_${UUID.randomUUID().toString().take(8)}",
+                                label = "Vách kính ngăn phòng",
+                                centerX = 0f,
+                                centerY = 0f,
+                                centerZ = roomDims.heightZ * 0.5f,
+                                width = (roomDims.lengthY * 0.65f).coerceIn(0.6f, roomDims.widthX),
+                                height = roomDims.heightZ,
+                                thickness = 0.1f,
+                                yawDeg = 90f,
+                                material = AcousticMaterialPreset.GLASS.toMaterial(),
+                            ).clampedTo(roomDims)
+                            onWallsChange((walls + wall).take(32))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Vách kính dọc chia trái–phải") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showTemplatesDialog = false }) { Text("Đóng") }
+            },
+        )
+    }
+
+    editingWall?.let { initialWall ->
+        WallObstacleEditorDialog(
+            roomDims = roomDims,
+            initial = initialWall,
+            isNew = isNewWall,
+            onDismiss = { editingWall = null },
+            onSave = { saved ->
+                editingWall = null
+                val nextList = if (isNewWall) {
+                    (walls + saved).take(32)
+                } else {
+                    walls.map { if (it.id == saved.id) saved else it }
+                }
+                onWallsChange(nextList)
+            },
+        )
+    }
+}
+
+@Composable
+private fun WallObstacleEditorDialog(
+    roomDims: RoomDimensions,
+    initial: WallObstacle,
+    isNew: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (WallObstacle) -> Unit,
+) {
+    val initialBaseZ = (initial.centerZ - initial.height * 0.5f).coerceAtLeast(0f)
+    var label by remember(initial) { mutableStateOf(initial.label) }
+    var material by remember(initial) {
+        mutableStateOf(initial.material.preset ?: AcousticMaterialPreset.CONCRETE)
+    }
+    var widthText by remember(initial) { mutableStateOf(initial.width.toString()) }
+    var heightText by remember(initial) { mutableStateOf(initial.height.toString()) }
+    var thicknessText by remember(initial) { mutableStateOf(initial.thickness.toString()) }
+    var xText by remember(initial) { mutableStateOf(initial.centerX.toString()) }
+    var yText by remember(initial) { mutableStateOf(initial.centerY.toString()) }
+    var baseZText by remember(initial) { mutableStateOf((round(initialBaseZ * 100f) / 100f).toString()) }
+
+    val yawPresets = listOf(
+        0f to "Ngang Đông–Tây (0°)",
+        90f to "Dọc Bắc–Nam (90°)",
+        45f to "Chéo (45°)",
+        -45f to "Chéo ngược (-45°)",
+    )
+    val initialYawPresetIdx = yawPresets.indexOfFirst { abs(it.first - initial.yawDeg) < 0.5f }
+    var selectedYawMode by remember(initial) {
+        mutableStateOf(if (initialYawPresetIdx >= 0) initialYawPresetIdx else yawPresets.size)
+    }
+    var customYawText by remember(initial) { mutableStateOf(initial.yawDeg.toInt().toString()) }
+
+    val materialOptions = EnvironmentPresetStore.selectableMaterials
+
+    fun parseFloat(raw: String, fallback: Float): Float =
+        raw.trim().replace(',', '.').toFloatOrNull() ?: fallback
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isNew) "Thêm vách ngăn" else "Sửa vách ngăn") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Tên vách ngăn") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Tên vách ngăn" },
+                )
+                CompactDropdown(
+                    label = "Vật liệu vách",
+                    values = materialOptions.map { it.displayNameVi },
+                    selectedIndex = materialOptions.indexOf(material).coerceAtLeast(0),
+                    onSelected = { idx -> material = materialOptions[idx] },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = widthText,
+                    onValueChange = { widthText = it },
+                    label = { Text("Chiều rộng vách (mét)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Chiều rộng vách tính bằng mét" },
+                )
+                OutlinedTextField(
+                    value = heightText,
+                    onValueChange = { heightText = it },
+                    label = { Text("Chiều cao vách (mét)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Chiều cao vách tính bằng mét" },
+                )
+                OutlinedButton(
+                    onClick = {
+                        heightText = roomDims.heightZ.toString()
+                        baseZText = "0"
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Đặt chiều cao chạm trần (${roomDims.heightZ}m)")
+                }
+                OutlinedTextField(
+                    value = thicknessText,
+                    onValueChange = { thicknessText = it },
+                    label = { Text("Độ dày vách (mét)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Độ dày vách tính bằng mét" },
+                )
+                OutlinedTextField(
+                    value = xText,
+                    onValueChange = { xText = it },
+                    label = { Text("Vị trí X (mét, âm là Tây, dương là Đông)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Vị trí tâm X tính bằng mét" },
+                )
+                OutlinedTextField(
+                    value = yText,
+                    onValueChange = { yText = it },
+                    label = { Text("Vị trí Y (mét, âm là Nam, dương là Bắc)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Vị trí tâm Y tính bằng mét" },
+                )
+                OutlinedTextField(
+                    value = baseZText,
+                    onValueChange = { baseZText = it },
+                    label = { Text("Độ cao đáy vách từ sàn (mét, 0 = sát sàn)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Độ cao đáy vách từ sàn tính bằng mét" },
+                )
+                CompactDropdown(
+                    label = "Hướng đặt vách",
+                    values = yawPresets.map { it.second } + "Góc xoay tùy chỉnh",
+                    selectedIndex = selectedYawMode,
+                    onSelected = { idx ->
+                        selectedYawMode = idx
+                        if (idx < yawPresets.size) {
+                            customYawText = yawPresets[idx].first.toInt().toString()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (selectedYawMode == yawPresets.size) {
+                    OutlinedTextField(
+                        value = customYawText,
+                        onValueChange = { customYawText = it },
+                        label = { Text("Góc xoay (độ, -180 đến 180)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "Góc xoay vách tính bằng độ" },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val h = parseFloat(heightText, initial.height).coerceIn(0.2f, roomDims.heightZ)
+                    val baseZ = parseFloat(baseZText, initialBaseZ).coerceIn(0f, (roomDims.heightZ - h).coerceAtLeast(0f))
+                    val yaw = if (selectedYawMode < yawPresets.size) {
+                        yawPresets[selectedYawMode].first
+                    } else {
+                        parseFloat(customYawText, initial.yawDeg)
+                    }
+                    val saved = WallObstacle(
+                        id = initial.id,
+                        label = label.trim().ifBlank { "Vách ngăn" },
+                        centerX = parseFloat(xText, initial.centerX),
+                        centerY = parseFloat(yText, initial.centerY),
+                        centerZ = baseZ + h * 0.5f,
+                        width = parseFloat(widthText, initial.width),
+                        height = h,
+                        thickness = parseFloat(thicknessText, initial.thickness),
+                        yawDeg = yaw,
+                        material = material.toMaterial(),
+                    ).clampedTo(roomDims)
+                    onSave(saved)
+                },
+            ) { Text("Lưu") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Hủy") }
         },
     )
 }

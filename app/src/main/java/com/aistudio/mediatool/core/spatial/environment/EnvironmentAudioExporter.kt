@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial.environment
 
 import android.content.Context
 import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.SettingsManager
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -12,7 +13,10 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -38,6 +42,11 @@ object EnvironmentAudioExporter {
         listenerPose: ListenerPose,
         devices: List<EnvironmentAudioPlayer.PlacedAudioDevice>,
         customFileName: String?,
+        simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions(
+            qualityTier = EnvironmentQualityTier.HIGH_FIDELITY,
+        ),
+        sofaHrtfPath: String? = null,
+        headphoneEq: HeadphoneEqProfile? = null,
         onProgress: (Float) -> Unit = {},
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -51,15 +60,14 @@ object EnvironmentAudioExporter {
             }
 
             val maxFrames = audible.maxOf { it.totalFrames }
-            val tailFrames = (SAMPLE_RATE * 2.0f).toLong() // 2.0s natural room tail
-            val totalRenderFrames = maxFrames + tailFrames
 
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
                 frameSize = FRAME_SIZE,
                 maxSources = EnvironmentAudioPlayer.MAX_DEVICES,
                 maxOrder = 2,
-                maxDurationSec = 2.5f,
+                maxDurationSec = 4.0f,
+                sofaPath = sofaHrtfPath,
             ) ?: error("Không khởi tạo được lõi Steam Audio để xuất tệp.")
 
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {
@@ -76,12 +84,16 @@ object EnvironmentAudioExporter {
             try {
                 val safePreset = preset.normalized()
                 val dims = RoomDimensions(safePreset.widthX, safePreset.lengthY, safePreset.heightZ)
+                val safeOptions = simulationOptions.copy(
+                    directMix = simulationOptions.directMix.coerceIn(0.5f, 1.5f),
+                    reflectionsMix = simulationOptions.reflectionsMix.coerceIn(0.0f, 1.5f),
+                    enableReflections = simulationOptions.reflectionsMix > 0.001f,
+                )
                 val baseConfig = safePreset.toEnvironmentConfig().copy(
                     listener = listenerPose.clampedTo(dims),
-                    options = EnvironmentSimulationOptions(
-                        qualityTier = EnvironmentQualityTier.HIGH_FIDELITY,
-                    ),
+                    options = safeOptions,
                 )
+                headphoneEq?.let { bridge.setHeadphoneEq(it) }
                 bridge.applyConfig(baseConfig, runSync = false)
                 for (i in 0 until EnvironmentAudioPlayer.MAX_DEVICES) {
                     bridge.updateSource(
@@ -115,8 +127,17 @@ object EnvironmentAudioExporter {
                     )
                 }
                 bridge.runSimulationSync()
+                currentCoroutineContext().ensureActive()
 
-                val dataByteCount = totalRenderFrames * 2L * 2L // stereo 16-bit PCM
+                val maxRt60 = audible
+                    .mapNotNull { bridge.readSourceTelemetry(it.slotIndex)?.averageRt60Seconds }
+                    .filter { it.isFinite() && it > 0.05f }
+                    .maxOrNull() ?: 1.2f
+                val tailSec = (maxRt60 * 1.15f).coerceIn(0.6f, 4.0f)
+                val tailFrames = (SAMPLE_RATE * tailSec).toLong()
+                val totalRenderFrames = maxFrames + tailFrames
+
+                val dataByteCount = totalRenderFrames * 2L * 2L
                 BufferedOutputStream(FileOutputStream(rawWav), 65536).use { out ->
                     writeWavHeader(out, SAMPLE_RATE, channels = 2, bitsPerSample = 16, dataSize = dataByteCount)
 
@@ -129,6 +150,7 @@ object EnvironmentAudioExporter {
 
                     var rendered = 0L
                     while (rendered < maxFrames) {
+                        currentCoroutineContext().ensureActive()
                         val chunk = minOf(BLOCK_FRAMES.toLong(), maxFrames - rendered).toInt()
                         java.util.Arrays.fill(planarIn, 0f)
 
@@ -170,6 +192,7 @@ object EnvironmentAudioExporter {
                     // Render natural room reverb tail
                     var tailDone = 0L
                     while (tailDone < tailFrames) {
+                        currentCoroutineContext().ensureActive()
                         val chunk = minOf(BLOCK_FRAMES.toLong(), tailFrames - tailDone).toInt()
                         bridge.processTail(stereoOut, chunk)
                         writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, out)
@@ -179,7 +202,7 @@ object EnvironmentAudioExporter {
                     out.flush()
                 }
 
-                // Encode to user's preferred format
+                currentCoroutineContext().ensureActive()
                 val targetFile = if (ext.equals("wav", ignoreCase = true)) {
                     rawWav
                 } else {
@@ -193,6 +216,7 @@ object EnvironmentAudioExporter {
                     encodedFile
                 }
 
+                currentCoroutineContext().ensureActive()
                 onProgress(0.95f)
                 val rawName = customFileName?.trim()?.takeIf { it.isNotEmpty() } ?: defaultBaseName
                 val finalName = FileExportManager.buildSaveFileName(rawName = rawName, extension = ext)
@@ -210,6 +234,8 @@ object EnvironmentAudioExporter {
                 bridge.close()
                 runCatching { tempDir.deleteRecursively() }
             }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 

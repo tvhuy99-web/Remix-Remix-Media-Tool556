@@ -31,6 +31,7 @@ data class SavedEnvironmentPreset(
     val westMaterial: AcousticMaterialPreset? = null,
     val ceilingMaterial: AcousticMaterialPreset? = null,
     val floorMaterial: AcousticMaterialPreset? = null,
+    val walls: List<WallObstacle> = emptyList(),
 ) {
     fun normalized(): SavedEnvironmentPreset {
         val dims = RoomDimensions(widthX = widthX, lengthY = lengthY, heightZ = heightZ).sanitized()
@@ -39,6 +40,7 @@ data class SavedEnvironmentPreset(
             widthX = dims.widthX,
             lengthY = dims.lengthY,
             heightZ = dims.heightZ,
+            walls = walls.take(32).map { it.clampedTo(dims) },
         )
     }
 
@@ -61,7 +63,8 @@ data class SavedEnvironmentPreset(
             openSides.size == 6 -> "Trống hoàn toàn"
             else -> "Mở: ${openSides.joinToString(", ")}"
         }
-        return "$dimsText · $structureText · ${n.defaultMaterial.displayNameVi}"
+        val wallsPart = if (n.walls.isNotEmpty()) " · ${n.walls.size} vách ngăn" else ""
+        return "$dimsText · $structureText · ${n.defaultMaterial.displayNameVi}$wallsPart"
     }
 
     fun toEnvironmentConfig(): AcousticEnvironmentConfig {
@@ -85,6 +88,7 @@ data class SavedEnvironmentPreset(
         return AcousticEnvironmentConfig(
             room = dims,
             surfaces = surfaces,
+            walls = n.walls,
             listener = ListenerPose(x = 0.0f, y = 0.0f, z = 1.65f.coerceAtMost(dims.heightZ - 0.2f)).clampedTo(dims),
             sources = AcousticEnvironmentConfig.defaultStereoSources(dims),
         )
@@ -110,11 +114,57 @@ data class SavedEnvironmentPreset(
         n.westMaterial?.let { put("west_material", it.name) }
         n.ceilingMaterial?.let { put("ceiling_material", it.name) }
         n.floorMaterial?.let { put("floor_material", it.name) }
+        if (n.walls.isNotEmpty()) {
+            val wallsArr = JSONArray()
+            n.walls.forEach { w ->
+                wallsArr.put(
+                    JSONObject().apply {
+                        put("id", w.id)
+                        put("label", w.label)
+                        put("center_x", w.centerX.toDouble())
+                        put("center_y", w.centerY.toDouble())
+                        put("center_z", w.centerZ.toDouble())
+                        put("width", w.width.toDouble())
+                        put("height", w.height.toDouble())
+                        put("thickness", w.thickness.toDouble())
+                        put("yaw_deg", w.yawDeg.toDouble())
+                        put("material", (w.material.preset ?: AcousticMaterialPreset.CONCRETE).name)
+                    },
+                )
+            }
+            put("walls", wallsArr)
+        }
     }
 
     companion object {
         private fun parseMaterial(name: String?): AcousticMaterialPreset? =
             if (name.isNullOrBlank()) null else AcousticMaterialPreset.entries.firstOrNull { it.name == name }
+
+        private fun parseWalls(arr: JSONArray?): List<WallObstacle> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            return buildList {
+                for (i in 0 until minOf(arr.length(), 32)) {
+                    val wObj = arr.optJSONObject(i) ?: continue
+                    val matPreset = parseMaterial(wObj.optString("material", null))
+                        ?.takeIf { it != AcousticMaterialPreset.OPEN_AIR }
+                        ?: AcousticMaterialPreset.CONCRETE
+                    add(
+                        WallObstacle(
+                            id = wObj.optString("id").ifBlank { "wall_${UUID.randomUUID().toString().take(8)}" },
+                            label = wObj.optString("label").ifBlank { "Vách ngăn ${i + 1}" },
+                            centerX = wObj.optDouble("center_x", 0.0).toFloat(),
+                            centerY = wObj.optDouble("center_y", 0.0).toFloat(),
+                            centerZ = wObj.optDouble("center_z", 1.5).toFloat(),
+                            width = wObj.optDouble("width", 2.0).toFloat(),
+                            height = wObj.optDouble("height", 3.0).toFloat(),
+                            thickness = wObj.optDouble("thickness", 0.2).toFloat(),
+                            yawDeg = wObj.optDouble("yaw_deg", 0.0).toFloat(),
+                            material = matPreset.toMaterial(),
+                        ),
+                    )
+                }
+            }
+        }
 
         private fun formatMeters(v: Float): String {
             val rounded = kotlin.math.round(v * 10f) / 10f
@@ -145,6 +195,7 @@ data class SavedEnvironmentPreset(
                 westMaterial = parseMaterial(obj.optString("west_material", null)),
                 ceilingMaterial = parseMaterial(obj.optString("ceiling_material", null)),
                 floorMaterial = parseMaterial(obj.optString("floor_material", null)),
+                walls = parseWalls(obj.optJSONArray("walls")),
             ).normalized()
         }
     }

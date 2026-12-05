@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.core.spatial.environment
 
+import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
 
@@ -131,9 +132,28 @@ class SteamAudioEnvironmentBridge private constructor(
         nativeSetHeadphoneEq(h, preampDb, filterTypes, freqs, gains, qs)
     }
 
+    fun setHeadphoneEq(eq: HeadphoneEqProfile) {
+        if (eq.bands.isEmpty()) {
+            setHeadphoneEq(0f, null, null, null, null)
+            return
+        }
+        setHeadphoneEq(
+            preampDb = eq.preampDb,
+            filterTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
+            freqs = eq.bands.map { it.freqHz }.toFloatArray(),
+            gains = eq.bands.map { it.gainDb }.toFloatArray(),
+            qs = eq.bands.map { it.q }.toFloatArray(),
+        )
+    }
+
     fun runSimulationSync() {
         val h = handleRef.get()
         if (h != 0L) nativeRunSimulationSync(h)
+    }
+
+    fun runDirectSimulationSync() {
+        val h = handleRef.get()
+        if (h != 0L) nativeRunDirectSimulationSync(h)
     }
 
     fun resetAudioState() {
@@ -279,6 +299,7 @@ class SteamAudioEnvironmentBridge private constructor(
     )
 
     private external fun nativeRunSimulationSync(handle: Long)
+    private external fun nativeRunDirectSimulationSync(handle: Long)
     private external fun nativeResetAudioState(handle: Long)
 
     private external fun nativeProcessStereoInterleaved(

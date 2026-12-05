@@ -91,6 +91,7 @@ import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BrirRoomStore
 import com.aistudio.mediatool.core.spatial.SavedBrirRoom
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
+import com.aistudio.mediatool.core.spatial.HeadphoneEqParser
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
@@ -1345,8 +1346,13 @@ fun SpatialSoundstageScreen(
     }
 
     activeEnvironmentPreset?.let { envPreset ->
+        val resolvedEq = remember(config.headphoneEqPreset, config.customEqPath) {
+            HeadphoneEqParser.resolve(config.headphoneEqPreset, config.customEqPath)
+        }
         InteractiveEnvironmentOverlay(
             preset = envPreset,
+            sofaHrtfPath = config.customSofaPath,
+            headphoneEq = resolvedEq,
             onExit = { activeEnvironmentPreset = null },
         )
     }

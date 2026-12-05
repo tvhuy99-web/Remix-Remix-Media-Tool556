@@ -437,6 +437,14 @@ public:
                 w.material = sanitizeMaterial(w.material);
                 walls_.push_back(w);
             }
+            listener_.x = clampF(listener_.x, -room_.widthX * 0.49f, room_.widthX * 0.49f, 0.0f);
+            listener_.y = clampF(listener_.y, -room_.lengthY * 0.49f, room_.lengthY * 0.49f, 0.0f);
+            listener_.z = clampF(listener_.z, 0.2f, room_.heightZ - 0.15f, 1.65f);
+            for (auto& spec : sourceSpecs_) {
+                spec.x = clampF(spec.x, -room_.widthX * 0.49f, room_.widthX * 0.49f, 0.0f);
+                spec.y = clampF(spec.y, -room_.lengthY * 0.49f, room_.lengthY * 0.49f, 1.5f);
+                spec.z = clampF(spec.z, 0.15f, room_.heightZ - 0.15f, 1.4f);
+            }
             sceneDirty_ = true;
             directDirty_ = true;
             reflectionsDirty_ = true;
@@ -525,10 +533,28 @@ public:
         std::lock_guard<std::mutex> audioLock(audioMutex_);
         const bool ok = createHrtfLocked(sofaFilePath, errorOut);
         if (ok) {
+            IPLBinauralEffectSettings binSettings{};
+            binSettings.hrtf = hrtf_;
             for (auto& slot : sources_) {
-                if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
+                IPLBinauralEffect nextBin = nullptr;
+                if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &nextBin) == IPL_STATUS_SUCCESS && nextBin) {
+                    if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
+                    slot.binauralEffect = nextBin;
+                } else if (slot.binauralEffect) {
+                    iplBinauralEffectReset(slot.binauralEffect);
+                }
             }
-            if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+            IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
+            ambiDecSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+            ambiDecSettings.hrtf = hrtf_;
+            ambiDecSettings.maxOrder = maxOrder_;
+            IPLAmbisonicsDecodeEffect nextAmbi = nullptr;
+            if (iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &nextAmbi) == IPL_STATUS_SUCCESS && nextAmbi) {
+                if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
+                ambiDecodeEffect_ = nextAmbi;
+            } else if (ambiDecodeEffect_) {
+                iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+            }
         }
         return ok;
     }
@@ -561,12 +587,88 @@ public:
         }
     }
 
+    void runDirectSimulationSync() {
+        if (!initialized_) return;
+        std::lock_guard<std::mutex> simLock(simRunMutex_);
+        ListenerPose listenerSnap{};
+        QualitySettings qSnap{};
+        std::vector<SourceSpec> specsSnap;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            listenerSnap = listener_;
+            qSnap = quality_;
+            specsSnap = sourceSpecs_;
+            directDirty_ = false;
+        }
+        const IPLCoordinateSpace3 listenerSpace = poseToSteamSpace(
+            listenerSnap.x, listenerSnap.y, listenerSnap.z,
+            listenerSnap.yawDeg, listenerSnap.pitchDeg, listenerSnap.rollDeg
+        );
+        IPLSimulationSharedInputs shared{};
+        shared.listener = listenerSpace;
+        shared.numRays = qSnap.numRays;
+        shared.numBounces = qSnap.numBounces;
+        shared.duration = qSnap.durationSec;
+        shared.order = qSnap.ambisonicsOrder;
+        shared.irradianceMinDistance = 1.0f;
+        iplSimulatorSetSharedInputs(simulator_, IPL_SIMULATIONFLAGS_DIRECT, &shared);
+
+        for (int s = 0; s < numSources_; ++s) {
+            const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
+            IPLSimulationInputs inputs{};
+            inputs.flags = IPL_SIMULATIONFLAGS_DIRECT;
+            int dFlags = IPL_DIRECTSIMULATIONFLAGS_DISTANCEATTENUATION;
+            if (qSnap.enableAirAbsorption) dFlags |= IPL_DIRECTSIMULATIONFLAGS_AIRABSORPTION;
+            if (spec.directivityWeight > 0.001f) dFlags |= IPL_DIRECTSIMULATIONFLAGS_DIRECTIVITY;
+            if (qSnap.enableOcclusion) dFlags |= IPL_DIRECTSIMULATIONFLAGS_OCCLUSION;
+            if (qSnap.enableOcclusion && qSnap.enableTransmission) {
+                dFlags |= IPL_DIRECTSIMULATIONFLAGS_TRANSMISSION;
+            }
+            inputs.directFlags = static_cast<IPLDirectSimulationFlags>(dFlags);
+            inputs.source = poseToSteamSpace(spec.x, spec.y, spec.z, spec.yawDeg, spec.pitchDeg, 0.0f);
+            inputs.distanceAttenuationModel.type = IPL_DISTANCEATTENUATIONTYPE_DEFAULT;
+            inputs.airAbsorptionModel.type = IPL_AIRABSORPTIONTYPE_DEFAULT;
+            inputs.directivity.dipoleWeight = spec.directivityWeight;
+            inputs.directivity.dipolePower = spec.directivityPower;
+            inputs.occlusionType = IPL_OCCLUSIONTYPE_VOLUMETRIC;
+            inputs.occlusionRadius = spec.radiusM;
+            inputs.numOcclusionSamples = qSnap.occlusionSamples;
+            inputs.numTransmissionRays = qSnap.numTransmissionRays;
+            iplSourceSetInputs(sources_[static_cast<size_t>(s)].simSource, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
+        }
+
+        iplSimulatorCommit(simulator_);
+        iplSimulatorRunDirect(simulator_);
+
+        std::lock_guard<std::mutex> outLock(outputsMutex_);
+        for (int s = 0; s < numSources_; ++s) {
+            IPLSimulationOutputs out{};
+            iplSourceGetOutputs(sources_[static_cast<size_t>(s)].simSource, IPL_SIMULATIONFLAGS_DIRECT, &out);
+            sources_[static_cast<size_t>(s)].latestOutputs.direct = out.direct;
+            const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
+            const float dx = spec.x - listenerSnap.x;
+            const float dy = spec.y - listenerSnap.y;
+            const float dz = spec.z - listenerSnap.z;
+            SourceTelemetry& t = telemetry_[static_cast<size_t>(s)];
+            t.distanceM = std::sqrt(dx * dx + dy * dy + dz * dz);
+            t.distanceAttenuation = out.direct.distanceAttenuation;
+            t.occlusion = out.direct.occlusion;
+            t.transmissionLow = out.direct.transmission[0];
+            t.transmissionMid = out.direct.transmission[1];
+            t.transmissionHigh = out.direct.transmission[2];
+            t.airAbsorptionLow = out.direct.airAbsorption[0];
+            t.airAbsorptionMid = out.direct.airAbsorption[1];
+            t.airAbsorptionHigh = out.direct.airAbsorption[2];
+        }
+    }
+
     void resetAudioState() {
         std::lock_guard<std::mutex> audioLock(audioMutex_);
         for (auto& slot : sources_) {
             if (slot.directEffect) iplDirectEffectReset(slot.directEffect);
             if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
             if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
+            slot.tailFramesRemaining = 0;
         }
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
@@ -678,6 +780,7 @@ private:
         IPLReflectionEffect reflectionEffect = nullptr;
         IPLSimulationOutputs latestOutputs{};
         float smoothedGain = 1.0f;
+        int tailFramesRemaining = 0;
     };
 
     void processExactFrameLocked(
@@ -706,6 +809,38 @@ private:
 
             if (targetGain <= 1e-5f && slot.smoothedGain <= 1e-5f) {
                 slot.smoothedGain = 0.0f;
+                if (slot.tailFramesRemaining > 0 && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f) {
+                    IPLSimulationOutputs tailSimOut{};
+                    {
+                        std::lock_guard<std::mutex> outLock(outputsMutex_);
+                        tailSimOut = slot.latestOutputs;
+                    }
+                    if (tailSimOut.reflections.ir != nullptr) {
+                        std::memset(monoInBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+                        IPLReflectionEffectParams reflParams = tailSimOut.reflections;
+                        reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+                        reflParams.numChannels = activeAmbiCh;
+                        reflParams.irSize = std::min(
+                            maxIrSamples_,
+                            static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
+                        );
+                        for (int c = 0; c < activeAmbiCh; ++c) {
+                            std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+                        }
+                        iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
+                        for (int c = 0; c < activeAmbiCh; ++c) {
+                            float* dst = ambiMixBuf_.data[c];
+                            const float* src = ambiTempBuf_.data[c];
+                            for (int i = 0; i < frameSize_; ++i) {
+                                dst[i] += src[i];
+                            }
+                        }
+                    }
+                    slot.tailFramesRemaining = std::max(0, slot.tailFramesRemaining - frameSize_);
+                    if (slot.tailFramesRemaining == 0 && slot.reflectionEffect) {
+                        iplReflectionEffectReset(slot.reflectionEffect);
+                    }
+                }
                 continue;
             }
 
@@ -775,6 +910,10 @@ private:
                         dst[i] += src[i];
                     }
                 }
+                slot.tailFramesRemaining = std::max(
+                    frameSize_,
+                    static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
+                );
             }
         }
 

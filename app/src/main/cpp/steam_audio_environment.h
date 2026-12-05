@@ -283,6 +283,14 @@ public:
             return false;
         }
 
+        IPLReflectionEffectSettings mixerSettings{};
+        mixerSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        mixerSettings.irSize = maxIrSamples_;
+        mixerSettings.numChannels = maxAmbisonicChannels_;
+        if (iplReflectionMixerCreate(context_, &audioSettings_, &mixerSettings, &reflectionMixer_) != IPL_STATUS_SUCCESS) {
+            reflectionMixer_ = nullptr; // Safe fallback to per-source Ambisonics sum
+        }
+
         sources_.resize(static_cast<size_t>(numSources_));
         sourceSpecs_.resize(static_cast<size_t>(numSources_));
         telemetry_.resize(static_cast<size_t>(numSources_));
@@ -315,7 +323,10 @@ public:
                 shutdown();
                 return false;
             }
-            iplSourceAdd(slot.simSource, simulator_);
+            if (spec.active) {
+                iplSourceAdd(slot.simSource, simulator_);
+                slot.simRegistered = true;
+            }
 
             IPLDirectEffectSettings directSettings{};
             directSettings.numChannels = 1;
@@ -377,8 +388,9 @@ public:
         std::lock_guard<std::mutex> stateLock(stateMutex_);
 
         for (auto& slot : sources_) {
-            if (slot.simSource && simulator_) {
+            if (slot.simSource && simulator_ && slot.simRegistered) {
                 iplSourceRemove(slot.simSource, simulator_);
+                slot.simRegistered = false;
             }
             if (slot.reflectionEffect) iplReflectionEffectRelease(&slot.reflectionEffect);
             if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
@@ -392,6 +404,7 @@ public:
         outputFifo_.clear();
         blockStereoScratch_.clear();
 
+        if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
         if (buffersAllocated_ && context_) {
             iplAudioBufferFree(context_, &monoInBuf_);
@@ -617,8 +630,19 @@ public:
         shared.irradianceMinDistance = 1.0f;
         iplSimulatorSetSharedInputs(simulator_, IPL_SIMULATIONFLAGS_DIRECT, &shared);
 
+        bool anyRegistered = false;
         for (int s = 0; s < numSources_; ++s) {
             const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
+            SourceSlot& slot = sources_[static_cast<size_t>(s)];
+            if (spec.active && !slot.simRegistered) {
+                iplSourceAdd(slot.simSource, simulator_);
+                slot.simRegistered = true;
+            } else if (!spec.active && slot.simRegistered) {
+                iplSourceRemove(slot.simSource, simulator_);
+                slot.simRegistered = false;
+            }
+            if (!slot.simRegistered) continue;
+            anyRegistered = true;
             IPLSimulationInputs inputs{};
             inputs.flags = IPL_SIMULATIONFLAGS_DIRECT;
             int dFlags = IPL_DIRECTSIMULATIONFLAGS_DISTANCEATTENUATION;
@@ -638,14 +662,16 @@ public:
             inputs.occlusionRadius = spec.radiusM;
             inputs.numOcclusionSamples = qSnap.occlusionSamples;
             inputs.numTransmissionRays = qSnap.numTransmissionRays;
-            iplSourceSetInputs(sources_[static_cast<size_t>(s)].simSource, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
+            iplSourceSetInputs(slot.simSource, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
         }
 
         iplSimulatorCommit(simulator_);
+        if (!anyRegistered) return;
         iplSimulatorRunDirect(simulator_);
 
         std::lock_guard<std::mutex> outLock(outputsMutex_);
         for (int s = 0; s < numSources_; ++s) {
+            if (!sources_[static_cast<size_t>(s)].simRegistered) continue;
             IPLSimulationOutputs out{};
             iplSourceGetOutputs(sources_[static_cast<size_t>(s)].simSource, IPL_SIMULATIONFLAGS_DIRECT, &out);
             sources_[static_cast<size_t>(s)].latestOutputs.direct = out.direct;
@@ -674,6 +700,7 @@ public:
             if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
             slot.tailFramesRemaining = 0;
         }
+        if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
@@ -785,6 +812,7 @@ private:
         IPLSimulationOutputs latestOutputs{};
         float smoothedGain = 1.0f;
         int tailFramesRemaining = 0;
+        bool simRegistered = false;
     };
 
     void processExactFrameLocked(
@@ -802,9 +830,11 @@ private:
 
         std::memset(directMixBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(directMixBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-        for (int c = 0; c < activeAmbiCh; ++c) {
+        for (int c = 0; c < maxAmbisonicChannels_; ++c) {
             std::memset(ambiMixBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         }
+        bool mixedAnyReflection = false;
+        IPLReflectionEffectParams mixerParams{};
 
         for (int s = 0; s < numSources_; ++s) {
             const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
@@ -828,16 +858,25 @@ private:
                             maxIrSamples_,
                             static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
                         );
-                        for (int c = 0; c < activeAmbiCh; ++c) {
-                            std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                        }
-                        iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
-                        for (int c = 0; c < activeAmbiCh; ++c) {
-                            float* dst = ambiMixBuf_.data[c];
-                            const float* src = ambiTempBuf_.data[c];
-                            for (int i = 0; i < frameSize_; ++i) {
-                                dst[i] += src[i];
+                        if (reflectionMixer_) {
+                            iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, nullptr, reflectionMixer_);
+                            if (!mixedAnyReflection) {
+                                mixerParams = reflParams;
+                                mixedAnyReflection = true;
                             }
+                        } else {
+                            for (int c = 0; c < activeAmbiCh; ++c) {
+                                std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+                            }
+                            iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
+                            for (int c = 0; c < activeAmbiCh; ++c) {
+                                float* dst = ambiMixBuf_.data[c];
+                                const float* src = ambiTempBuf_.data[c];
+                                for (int i = 0; i < frameSize_; ++i) {
+                                    dst[i] += src[i];
+                                }
+                            }
+                            mixedAnyReflection = true;
                         }
                     }
                     slot.tailFramesRemaining = std::max(0, slot.tailFramesRemaining - frameSize_);
@@ -902,17 +941,25 @@ private:
                     static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
                 );
 
-                for (int c = 0; c < activeAmbiCh; ++c) {
-                    std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                }
-                iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
-
-                for (int c = 0; c < activeAmbiCh; ++c) {
-                    float* dst = ambiMixBuf_.data[c];
-                    const float* src = ambiTempBuf_.data[c];
-                    for (int i = 0; i < frameSize_; ++i) {
-                        dst[i] += src[i];
+                if (reflectionMixer_) {
+                    iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, nullptr, reflectionMixer_);
+                    if (!mixedAnyReflection) {
+                        mixerParams = reflParams;
+                        mixedAnyReflection = true;
                     }
+                } else {
+                    for (int c = 0; c < activeAmbiCh; ++c) {
+                        std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+                    }
+                    iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
+                    for (int c = 0; c < activeAmbiCh; ++c) {
+                        float* dst = ambiMixBuf_.data[c];
+                        const float* src = ambiTempBuf_.data[c];
+                        for (int i = 0; i < frameSize_; ++i) {
+                            dst[i] += src[i];
+                        }
+                    }
+                    mixedAnyReflection = true;
                 }
                 slot.tailFramesRemaining = std::max(
                     frameSize_,
@@ -924,7 +971,10 @@ private:
         // 4. Decode combined room Ambisonics reflections to binaural stereo (live head rotation).
         std::memset(reflStereoBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(reflStereoBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-        if (qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f) {
+        if (qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && mixedAnyReflection) {
+            if (reflectionMixer_) {
+                iplReflectionMixerApply(reflectionMixer_, &mixerParams, &ambiMixBuf_);
+            }
             IPLAmbisonicsDecodeEffectParams decParams{};
             decParams.order = activeOrder;
             decParams.hrtf = hrtf_;
@@ -1157,8 +1207,20 @@ private:
             &shared
         );
 
+        bool anyActiveSource = false;
         for (int s = 0; s < numSources_; ++s) {
             const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
+            SourceSlot& slot = sources_[static_cast<size_t>(s)];
+            if (spec.active && !slot.simRegistered) {
+                iplSourceAdd(slot.simSource, simulator_);
+                slot.simRegistered = true;
+            } else if (!spec.active && slot.simRegistered) {
+                iplSourceRemove(slot.simSource, simulator_);
+                slot.simRegistered = false;
+            }
+            if (!slot.simRegistered) continue;
+            anyActiveSource = true;
+
             IPLSimulationInputs inputs{};
             inputs.flags = static_cast<IPLSimulationFlags>(
                 IPL_SIMULATIONFLAGS_DIRECT | (qSnap.enableReflections ? IPL_SIMULATIONFLAGS_REFLECTIONS : 0)
@@ -1187,10 +1249,16 @@ private:
             inputs.baked = IPL_FALSE;
             inputs.numTransmissionRays = qSnap.numTransmissionRays;
 
-            iplSourceSetInputs(sources_[static_cast<size_t>(s)].simSource, inputs.flags, &inputs);
+            iplSourceSetInputs(slot.simSource, inputs.flags, &inputs);
         }
 
         iplSimulatorCommit(simulator_);
+        if (!anyActiveSource) {
+            if (runReflections) {
+                lastReflRunTime_ = std::chrono::steady_clock::now();
+            }
+            return;
+        }
         iplSimulatorRunDirect(simulator_);
         if (runReflections && qSnap.enableReflections) {
             iplSimulatorRunReflections(simulator_);
@@ -1199,6 +1267,7 @@ private:
 
         std::lock_guard<std::mutex> outLock(outputsMutex_);
         for (int s = 0; s < numSources_; ++s) {
+            if (!sources_[static_cast<size_t>(s)].simRegistered) continue;
             IPLSimulationOutputs out{};
             iplSourceGetOutputs(
                 sources_[static_cast<size_t>(s)].simSource,
@@ -1281,6 +1350,7 @@ private:
     IPLScene scene_ = nullptr;
     IPLStaticMesh staticMesh_ = nullptr;
     IPLSimulator simulator_ = nullptr;
+    IPLReflectionMixer reflectionMixer_ = nullptr;
     IPLAmbisonicsDecodeEffect ambiDecodeEffect_ = nullptr;
 
     bool buffersAllocated_ = false;

@@ -526,7 +526,7 @@ class EnvironmentAudioPlayer(
             directivityWeight = dev.directivityWeight,
             directivityPower = 1.5f,
             yawDeg = dev.yawDeg,
-            active = true,
+            active = audible,
         ).clampedTo(roomDims())
         bridge?.updateSource(clamped)
     }

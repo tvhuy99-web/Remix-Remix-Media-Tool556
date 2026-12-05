@@ -74,6 +74,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioPlayer
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGesture
@@ -110,6 +114,7 @@ private enum class AddSpeakerModeOption(val labelVi: String) {
 private enum class EnvironmentSettingItem(val titleVi: String) {
     REFLECTIONS_MIX("Độ vang phòng"),
     DIRECT_MIX("Âm trực tiếp"),
+    HEAD_TRACKING("Theo dõi xoay đầu"),
     LIVE_QUALITY("Chất lượng nghe trực tiếp"),
     EXPORT_QUALITY("Chất lượng xuất tệp"),
 }
@@ -160,6 +165,7 @@ fun InteractiveEnvironmentOverlay(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val safePreset = remember(preset) { preset.normalized() }
@@ -227,6 +233,31 @@ fun InteractiveEnvironmentOverlay(
     var deleteConfirmArmedForId by remember { mutableStateOf<String?>(null) }
     var liveSimOptions by remember { mutableStateOf(EnvironmentSimulationOptions()) }
     var exportQualityTier by remember { mutableStateOf(EnvironmentQualityTier.HIGH_FIDELITY) }
+    var headTrackingEnabled by remember { mutableStateOf(false) }
+    var headYawOffsetDeg by remember { mutableFloatStateOf(0f) }
+    var headPitchOffsetDeg by remember { mutableFloatStateOf(0f) }
+
+    fun effectiveListenerPose(
+        base: ListenerPose = listenerPose,
+        hYaw: Float = if (headTrackingEnabled) headYawOffsetDeg else 0f,
+        hPitch: Float = if (headTrackingEnabled) headPitchOffsetDeg else 0f,
+    ): ListenerPose = base.copy(
+        yawDeg = ((base.yawDeg + hYaw) + 540f) % 360f - 180f,
+        pitchDeg = hPitch.coerceIn(-85f, 85f),
+    )
+
+    val headTracker = remember(player) {
+        HeadTrackingController(context) { yawDeg, pitchDeg ->
+            headYawOffsetDeg = yawDeg
+            headPitchOffsetDeg = pitchDeg
+            player.updateListenerPose(
+                listenerPose.copy(
+                    yawDeg = ((listenerPose.yawDeg + yawDeg) + 540f) % 360f - 180f,
+                    pitchDeg = pitchDeg.coerceIn(-85f, 85f),
+                ),
+            )
+        }
+    }
 
     val accessibilityManager = remember {
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -294,6 +325,29 @@ fun InteractiveEnvironmentOverlay(
         }
     }
 
+    DisposableEffect(headTrackingEnabled, lifecycleOwner) {
+        if (headTrackingEnabled) {
+            headTracker.start()
+        } else {
+            headTracker.stop()
+            headYawOffsetDeg = 0f
+            headPitchOffsetDeg = 0f
+            player.updateListenerPose(effectiveListenerPose())
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> headTracker.stop()
+                Lifecycle.Event.ON_RESUME -> if (headTrackingEnabled) headTracker.start()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            headTracker.stop()
+        }
+    }
+
     DisposableEffect(player) {
         onDispose {
             player.releaseAsync()
@@ -313,7 +367,7 @@ fun InteractiveEnvironmentOverlay(
     }
 
     LaunchedEffect(ttsReady, touchExplorationEnabled) {
-        player.updateListenerPose(listenerPose)
+        player.updateListenerPose(effectiveListenerPose())
         if (ttsReady && !touchExplorationEnabled && !announcedWelcome) {
             announcedWelcome = true
             sfx.playEnter()
@@ -430,7 +484,7 @@ fun InteractiveEnvironmentOverlay(
                 val result = EnvironmentAudioExporter.exportFromListenerPose(
                     context = context,
                     preset = safePreset,
-                    listenerPose = listenerPose,
+                    listenerPose = effectiveListenerPose(),
                     devices = placedDevices,
                     customFileName = customName,
                     simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
@@ -530,6 +584,12 @@ fun InteractiveEnvironmentOverlay(
             "Độ vang phòng: ${(liveSimOptions.reflectionsMix * 100f).roundToInt()}%"
         EnvironmentSettingItem.DIRECT_MIX ->
             "Âm trực tiếp: ${(liveSimOptions.directMix * 100f).roundToInt()}%"
+        EnvironmentSettingItem.HEAD_TRACKING ->
+            if (!headTracker.isAvailable) {
+                "Theo dõi xoay đầu: Thiết bị không hỗ trợ"
+            } else {
+                "Theo dõi xoay đầu: ${if (headTrackingEnabled) "Bật" else "Tắt"}"
+            }
         EnvironmentSettingItem.LIVE_QUALITY -> {
             val label = if (liveSimOptions.qualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
                 "Chi tiết cao"
@@ -568,6 +628,23 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(20L, 120)
                 sfx.playAdjustTick(isUp)
                 speak("Âm trực tiếp ${(nextVal * 100f).roundToInt()} phần trăm.")
+            }
+            EnvironmentSettingItem.HEAD_TRACKING -> {
+                if (!headTracker.isAvailable) {
+                    vibrate(60L, 200)
+                    sfx.playLimitError()
+                    speak("Thiết bị không có cảm biến xoay đầu.")
+                } else {
+                    val next = !headTrackingEnabled
+                    headTrackingEnabled = next
+                    if (next) {
+                        headTracker.start()
+                        headTracker.recenter()
+                    }
+                    vibrate(25L, 140)
+                    sfx.playAdjustTick(next)
+                    speak("Theo dõi xoay đầu: ${if (next) "Bật" else "Tắt"}.")
+                }
             }
             EnvironmentSettingItem.LIVE_QUALITY -> {
                 val nextTier = if (liveSimOptions.qualityTier == EnvironmentQualityTier.MOBILE_BALANCED) {
@@ -689,7 +766,7 @@ fun InteractiveEnvironmentOverlay(
         }
         val next = candidate
         listenerPose = next
-        player.updateListenerPose(next)
+        player.updateListenerPose(effectiveListenerPose(next))
 
         if (hitWall) {
             vibrate(75L, 240)
@@ -834,7 +911,7 @@ fun InteractiveEnvironmentOverlay(
             SpeakerControlItem.TELEPORT_TO_SPEAKER -> {
                 val targetPose = listenerPose.copy(x = dev.x, y = dev.y, z = dev.z).clampedTo(roomDims)
                 listenerPose = targetPose
-                player.updateListenerPose(targetPose)
+                player.updateListenerPose(effectiveListenerPose(targetPose))
                 menuState = EnvironmentMenuState.ROOM
                 deleteConfirmArmedForId = null
                 vibrate(40L, 180)
@@ -849,11 +926,13 @@ fun InteractiveEnvironmentOverlay(
                     speak(delMsg)
                 } else {
                     deleteConfirmArmedForId = null
-                    if (heldDeviceId == dev.id) heldDeviceId = null
                     player.removeDevice(dev.id)
+                    val remaining = player.placedDevices.value
+                    if (heldDeviceId != null && remaining.none { it.id == heldDeviceId }) {
+                        heldDeviceId = null
+                    }
                     vibrate(60L, 220)
                     sfx.playLimitError()
-                    val remaining = player.placedDevices.value
                     if (remaining.isEmpty()) {
                         menuState = EnvironmentMenuState.ROOM
                         speak("Đã xóa loa ${dev.slotIndex + 1}. Về phòng.")
@@ -1063,7 +1142,8 @@ fun InteractiveEnvironmentOverlay(
             EnvironmentMenuState.ENVIRONMENT_SETTINGS -> {
                 val items = EnvironmentSettingItem.entries
                 val currentItem = items[focusedEnvSettingIdx.coerceIn(0, items.lastIndex)]
-                if (currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
+                if (currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
+                    currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
                     currentItem == EnvironmentSettingItem.EXPORT_QUALITY
                 ) {
                     handleEnvSettingAdjust(currentItem, isUp = true)
@@ -1286,7 +1366,7 @@ fun InteractiveEnvironmentOverlay(
             EnvironmentGesture.TURN_LEFT -> {
                 val nextYaw = ((listenerPose.yawDeg - 45f) + 540f) % 360f - 180f
                 listenerPose = listenerPose.copy(yawDeg = nextYaw)
-                player.updateListenerPose(listenerPose)
+                player.updateListenerPose(effectiveListenerPose())
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
@@ -1295,7 +1375,7 @@ fun InteractiveEnvironmentOverlay(
             EnvironmentGesture.TURN_RIGHT -> {
                 val nextYaw = ((listenerPose.yawDeg + 45f) + 540f) % 360f - 180f
                 listenerPose = listenerPose.copy(yawDeg = nextYaw)
-                player.updateListenerPose(listenerPose)
+                player.updateListenerPose(effectiveListenerPose())
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
@@ -1554,7 +1634,7 @@ fun InteractiveEnvironmentOverlay(
                                 }
 
                                 val lp = toCanvas(listenerPose.x, listenerPose.y)
-                                val yawRad = Math.toRadians(listenerPose.yawDeg.toDouble())
+                                val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
                                 val arrowEnd = Offset(
                                     lp.x + (sin(yawRad) * 28.0).toFloat(),
                                     lp.y - (cos(yawRad) * 28.0).toFloat(),

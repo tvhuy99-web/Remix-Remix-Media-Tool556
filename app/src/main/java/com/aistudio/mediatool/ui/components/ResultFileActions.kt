@@ -299,10 +299,12 @@ private fun SaveFileNameDialog(
                 OutlinedTextField(
                     value = nameInput,
                     onValueChange = { nameInput = it },
-                    label = { Text("Tên tệp (để trống để dùng tên mặc định)") },
+                    label = { Text("Tên tệp lưu (để trống dùng tên mặc định)") },
                     placeholder = { Text(initialBaseName) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Tên tệp lưu, để trống sẽ tự dùng tên mặc định" },
                 )
                 if (cleanExt.isNotEmpty()) {
                     Text(

@@ -139,6 +139,7 @@ fun MixScreen(navController: NavController) {
     
     var isProcessing by remember { mutableStateOf(false) }
     var isPreviewing by remember { mutableStateOf(false) }
+    var previewStartElapsedMs by remember { mutableLongStateOf(0L) }
     val previewTracks = remember { mutableStateListOf<PreviewTrack>() }
     var playingAudioIndex by remember { mutableStateOf(-1) }
     var singleAudioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
@@ -196,32 +197,47 @@ fun MixScreen(navController: NavController) {
 
     LaunchedEffect(isPreviewing) {
         if (isPreviewing) {
-            while(isActive) {
-                val currentMs = basePlayer?.currentPosition ?: 0L
+            while (isActive) {
+                val currentMs = android.os.SystemClock.elapsedRealtime() - previewStartElapsedMs
+                var anyPendingOrPlaying = false
                 for (track in previewTracks) {
+                    val p = track.player
+                    val notStartedYet = currentMs < track.startMs
                     val inRange = currentMs >= track.startMs && (track.endMs == null || currentMs <= track.endMs)
-                    if (inRange) {
+                    if (notStartedYet) {
+                        anyPendingOrPlaying = true
+                        if (p.isPlaying) {
+                            p.pause()
+                            p.seekTo(0)
+                        }
+                    } else if (inRange) {
                         val expectedPos = currentMs - track.startMs
-                        val p = track.player
-                        if (!p.isPlaying && p.playbackState != androidx.media3.common.Player.STATE_ENDED) {
-                            if (kotlin.math.abs(p.currentPosition - expectedPos) > 300) {
-                                p.seekTo(expectedPos)
-                            }
-                            p.volume = track.maxVolume
-                            p.play()
-                        } else if (p.isPlaying) {
-                            if (kotlin.math.abs(p.currentPosition - expectedPos) > 1000) {
+                        if (p.playbackState != androidx.media3.common.Player.STATE_ENDED) {
+                            anyPendingOrPlaying = true
+                            if (!p.isPlaying) {
+                                if (kotlin.math.abs(p.currentPosition - expectedPos) > 300) {
+                                    p.seekTo(expectedPos)
+                                }
+                                p.volume = track.maxVolume
+                                p.play()
+                            } else if (kotlin.math.abs(p.currentPosition - expectedPos) > 1000) {
                                 p.seekTo(expectedPos)
                             }
                         }
                     } else {
-                        if (track.player.isPlaying) {
-                            track.player.pause()
-                            track.player.seekTo(0)
+                        if (p.isPlaying) {
+                            p.pause()
+                            p.seekTo(0)
                         }
                     }
                 }
-                kotlinx.coroutines.delay(100)
+                if (!anyPendingOrPlaying && previewTracks.isNotEmpty()) {
+                    previewTracks.forEach { it.player.release() }
+                    previewTracks.clear()
+                    isPreviewing = false
+                    break
+                }
+                kotlinx.coroutines.delay(80)
             }
         }
     }
@@ -329,42 +345,36 @@ fun MixScreen(navController: NavController) {
                 if (bgErr != null) { Toast.makeText(context, "Lỗi Nhạc ${index + 1}: $bgErr", Toast.LENGTH_LONG).show(); return }
             }
 
-            if (basePlayer == null) {
-                basePlayer = ExoPlayer.Builder(context).build().apply { 
+            basePlayer?.pause()
+            isBasePlaying = false
+
+            previewTracks.forEach { it.player.release() }
+            previewTracks.clear()
+
+            val effectiveBaseVol = if (isMixModeVideo && muteBaseVideo) 0f else baseVolume
+            val baseParsed = TimelineSegments.parse(baseStarts, baseEnds).segments.orEmpty()
+            baseParsed.forEach { seg ->
+                val p = ExoPlayer.Builder(context).build().apply {
                     setMediaItem(MediaItem.fromUri(baseUri!!))
+                    volume = 0f
                     prepare()
                 }
+                previewTracks.add(PreviewTrack(p, seg.startMs, seg.endMs, effectiveBaseVol))
             }
-            if (isMixModeVideo && muteBaseVideo) {
-                basePlayer?.volume = 0f
-            } else {
-                basePlayer?.volume = baseVolume
-            }
-            
-            val bStartMs = baseSegs?.firstOrNull()?.first?.toLong() ?: 0L
-            basePlayer?.seekTo(bStartMs)
-            basePlayer?.play()
-            isBasePlaying = true
 
-            previewTracks.clear()
-            val parseMsList = { s: String ->
-                s.split(",").mapNotNull { it.trim().toLongOrNull() }.filter { it >= 0 }
-            }
             bgAudios.forEach { bg ->
-                val starts = parseMsList(bg.starts).ifEmpty { listOf(0L) }
-                val ends = parseMsList(bg.ends)
-                
-                starts.forEachIndexed { i, startMs ->
-                    val endMs = if (i < ends.size && ends[i] > startMs) ends[i] else null
+                val bgParsed = TimelineSegments.parse(bg.starts, bg.ends).segments.orEmpty()
+                bgParsed.forEach { seg ->
                     val p = ExoPlayer.Builder(context).build().apply {
                         setMediaItem(MediaItem.fromUri(bg.uri))
                         volume = 0f
                         if (loopBg) repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
                         prepare()
                     }
-                    previewTracks.add(PreviewTrack(p, startMs, endMs, bg.volume))
+                    previewTracks.add(PreviewTrack(p, seg.startMs, seg.endMs, bg.volume))
                 }
             }
+            previewStartElapsedMs = android.os.SystemClock.elapsedRealtime()
             isPreviewing = true
         }
     }
@@ -723,8 +733,10 @@ fun MixScreen(navController: NavController) {
             OutlinedTextField(
                 value = baseStarts,
                 onValueChange = { baseStarts = it },
-                label = { Text("Mốc bắt đầu (ms)") },
-                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Mốc bắt đầu file gốc (ms · 1000 = 1 giây)") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Mốc bắt đầu file gốc, đơn vị mili-giây, 1000 bằng 1 giây" },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
             )
             Button(onClick = { 
@@ -736,8 +748,10 @@ fun MixScreen(navController: NavController) {
             OutlinedTextField(
                 value = baseEnds,
                 onValueChange = { baseEnds = it },
-                label = { Text("Mốc kết thúc (ms)") },
-                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Mốc kết thúc file gốc (ms)") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Mốc kết thúc file gốc, đơn vị mili-giây" },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
             )
             Button(onClick = { 
@@ -809,15 +823,19 @@ fun MixScreen(navController: NavController) {
                         OutlinedTextField(
                             value = audio.starts,
                             onValueChange = { newValue -> bgAudios[index] = audio.copy(starts = newValue) },
-                            label = { Text("Mốc bắt đầu (ms)") },
-                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Mốc bắt đầu nhạc ${index + 1} (ms · 1000 = 1 giây)") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = "Mốc bắt đầu nhạc nền ${index + 1}, đơn vị mili-giây" },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
                         )
                         OutlinedTextField(
                             value = audio.ends,
                             onValueChange = { newValue -> bgAudios[index] = audio.copy(ends = newValue) },
-                            label = { Text("Mốc kết thúc (ms)") },
-                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Mốc kết thúc nhạc ${index + 1} (ms)") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = "Mốc kết thúc nhạc nền ${index + 1}, đơn vị mili-giây" },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
                         )
                         

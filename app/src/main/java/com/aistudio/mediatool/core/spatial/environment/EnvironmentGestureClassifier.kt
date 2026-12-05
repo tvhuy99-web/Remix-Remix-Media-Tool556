@@ -15,6 +15,7 @@ enum class EnvironmentGesture {
     TOGGLE_STEP_SIZE,        // 1 finger: Up then Right
     EXIT_ENVIRONMENT,        // 1 finger: Up then Left (in speaker detail: back to speaker list)
     SINGLE_TAP,              // 1 finger: Tap (paired into double-tap by overlay)
+    SINGLE_LONG_PRESS,       // 1 finger: Long press (>= 550 ms) -> Save 3D audio
     ADD_AUDIO_DEVICE,        // 2 fingers: Up
     PICK_OR_PLACE_DEVICE,    // 2 fingers: Down
     TURN_LEFT,               // 2 fingers: Left
@@ -61,8 +62,10 @@ object EnvironmentGestureClassifier {
             }
         }
 
-        if (maxDistFromStart <= maxTapMovePx && durationMs <= 300L) {
-            return EnvironmentGesture.SINGLE_TAP
+        if (maxDistFromStart <= maxTapMovePx) {
+            if (durationMs >= 550L) return EnvironmentGesture.SINGLE_LONG_PRESS
+            if (durationMs <= 300L) return EnvironmentGesture.SINGLE_TAP
+            return null
         }
         if (firstIdx < 0) return null
 

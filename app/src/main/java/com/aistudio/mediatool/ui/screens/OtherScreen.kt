@@ -682,7 +682,7 @@ fun OtherScreen(navController: NavController) {
             }
 
             if (isVideoMode && modeIndex == 3) {
-                OutlinedTextField(value = imgExtractTimes, onValueChange = { imgExtractTimes = it }, placeholder = { Text("Ví dụ: 1.5, 5, 12") }, label = { Text("Các mốc thời gian (giây)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = imgExtractTimes, onValueChange = { imgExtractTimes = it }, placeholder = { Text("Ví dụ: 1.5, 5, 12") }, label = { Text("Các mốc thời gian xuất ảnh (giây)") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Các mốc thời gian xuất ảnh, đơn vị giây" })
             }
 
             if (isVideoMode && modeIndex == 4) {
@@ -739,8 +739,8 @@ fun OtherScreen(navController: NavController) {
                 fun TimeBlock(startMs: String, onStartChange: (String) -> Unit, endMs: String, onEndChange: (String) -> Unit, effectName: String) {
                     if (enableTimeMocks) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedTextField(value = startMs, onValueChange = onStartChange, modifier = Modifier.weight(1f), label = { Text("Từ $effectName (ms, vd: 0, 50000)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text))
-                            OutlinedTextField(value = endMs, onValueChange = onEndChange, modifier = Modifier.weight(1f), label = { Text("Đến $effectName (ms, vd: 10000, 60000)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text))
+                            OutlinedTextField(value = startMs, onValueChange = onStartChange, modifier = Modifier.weight(1f).semantics { contentDescription = "Mốc bắt đầu hiệu ứng $effectName, đơn vị mili-giây" }, label = { Text("Từ $effectName (ms, vd: 0, 50000)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text))
+                            OutlinedTextField(value = endMs, onValueChange = onEndChange, modifier = Modifier.weight(1f).semantics { contentDescription = "Mốc kết thúc hiệu ứng $effectName, đơn vị mili-giây" }, label = { Text("Đến $effectName (ms, vd: 10000, 60000)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text))
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                     }

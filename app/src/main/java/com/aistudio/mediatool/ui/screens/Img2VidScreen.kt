@@ -398,8 +398,10 @@ fun Img2VidScreen(navController: NavController) {
                                                 clearResultState()
                                             },
                                             enabled = !isProcessing,
-                                            label = { Text("B.Đầu (ms)") },
-                                            modifier = Modifier.weight(1f)
+                                            label = { Text("Bắt đầu ảnh ${index + 1} (ms)") },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .semantics { contentDescription = "Mốc bắt đầu ảnh thứ ${index + 1}, đơn vị mili-giây" }
                                         )
                                         OutlinedTextField(
                                             value = item.endMs,
@@ -410,8 +412,10 @@ fun Img2VidScreen(navController: NavController) {
                                                 clearResultState()
                                             },
                                             enabled = !isProcessing,
-                                            label = { Text("K.Thúc (ms)") },
-                                            modifier = Modifier.weight(1f)
+                                            label = { Text("Kết thúc ảnh ${index + 1} (ms)") },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .semantics { contentDescription = "Mốc kết thúc ảnh thứ ${index + 1}, đơn vị mili-giây" }
                                         )
                                     }
                                 }

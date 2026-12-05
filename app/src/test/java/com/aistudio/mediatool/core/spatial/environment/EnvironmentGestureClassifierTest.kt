@@ -21,6 +21,15 @@ class EnvironmentGestureClassifierTest {
             ),
         )
         assertEquals(
+            EnvironmentGesture.SINGLE_LONG_PRESS,
+            EnvironmentGestureClassifier.classifySingleFinger(
+                listOf(GesturePoint(200f, 200f), GesturePoint(204f, 203f)),
+                firstLeg,
+                secondLeg,
+                durationMs = 700L,
+            ),
+        )
+        assertEquals(
             EnvironmentGesture.MOVE_NORTH,
             EnvironmentGestureClassifier.classifySingleFinger(
                 listOf(GesturePoint(200f, 400f), GesturePoint(205f, 250f)),

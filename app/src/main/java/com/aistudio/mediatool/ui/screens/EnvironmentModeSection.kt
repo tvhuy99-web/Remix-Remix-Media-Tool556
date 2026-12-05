@@ -3,6 +3,7 @@ package com.aistudio.mediatool.ui.screens
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -111,7 +112,7 @@ fun EnvironmentModeSection(
     }
 
     val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        GetContentWithMimeTypes(),
     ) { uri ->
         if (uri != null) {
             scope.launch {
@@ -357,9 +358,11 @@ fun EnvironmentModeSection(
                 OutlinedTextField(
                     value = renameInput,
                     onValueChange = { renameInput = it },
-                    label = { Text("Tên mới") },
+                    label = { Text("Tên môi trường mới") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Tên môi trường mới" },
                 )
             },
             confirmButton = {
@@ -485,7 +488,9 @@ private fun EnvironmentEditorDialog(
                     label = { Text("Tên môi trường") },
                     placeholder = { Text("Ví dụ: Phòng khách nhà tôi") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Tên môi trường" },
                 )
                 OutlinedTextField(
                     value = widthText,
@@ -493,7 +498,9 @@ private fun EnvironmentEditorDialog(
                     label = { Text("Chiều rộng X (mét, Đông–Tây)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Chiều rộng X tính bằng mét, hướng Đông Tây" },
                 )
                 OutlinedTextField(
                     value = lengthText,
@@ -501,7 +508,9 @@ private fun EnvironmentEditorDialog(
                     label = { Text("Chiều dài Y (mét, Bắc–Nam)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Chiều dài Y tính bằng mét, hướng Bắc Nam" },
                 )
                 OutlinedTextField(
                     value = heightText,
@@ -509,7 +518,9 @@ private fun EnvironmentEditorDialog(
                     label = { Text("Độ cao Z (mét, Sàn–Trần)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Độ cao Z tính bằng mét, từ sàn lên trần" },
                 )
                 CompactDropdown(
                     label = "Vật liệu mặc định",

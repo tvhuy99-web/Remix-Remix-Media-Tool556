@@ -678,18 +678,20 @@ fun SpatialSoundstageScreen(
         title = "Không gian 3D",
         onNavigateBack = onNavigateBack,
         bottomBar = {
-            StickyProcessBar(
-                label = "Xuất tệp",
-                enabled = canExport && !isSeparating && !isLoadingSpeakers,
-                processing = isExporting,
-                progress = exportProgress,
-                phase = "Đang xuất",
-                onClick = ::startExport,
-                onCancel = {
-                    exporter.cancel()
-                    vm.exportJob?.cancel()
-                },
-            )
+            if (!isEnvironmentMode) {
+                StickyProcessBar(
+                    label = "Xuất tệp",
+                    enabled = canExport && !isSeparating && !isLoadingSpeakers,
+                    processing = isExporting,
+                    progress = exportProgress,
+                    phase = "Đang xuất",
+                    onClick = ::startExport,
+                    onCancel = {
+                        exporter.cancel()
+                        vm.exportJob?.cancel()
+                    },
+                )
+            }
         },
     ) { innerPadding ->
         Column(
@@ -835,7 +837,7 @@ fun SpatialSoundstageScreen(
             }
 
             // 1. Nguồn & Nghe trực tiếp
-            if (!isSpeakerRoomMode) {
+            if (!isSpeakerRoomMode && !isEnvironmentMode) {
                 MediaInputCard(
                     fileName = sourceName,
                     onUseRecent = { uri, name -> applySourceMedia(uri, name) },
@@ -843,7 +845,7 @@ fun SpatialSoundstageScreen(
                 )
             }
 
-            if (canPlay) {
+            if (canPlay && !isEnvironmentMode) {
                 SpatialPlaybackCard(
                     useMultiPlayer = useMultiPlayer,
                     activePlaying = activePlaying,
@@ -862,8 +864,8 @@ fun SpatialSoundstageScreen(
                 )
             }
 
-            // 2. Sân khấu
-            ToolSectionCard(title = "Sân khấu") {
+            // 2. Sân khấu / Môi trường 3D
+            ToolSectionCard(title = if (isEnvironmentMode) "Môi trường 3D" else "Sân khấu") {
                 CompactDropdown(
                     label = "Chế độ",
                     values = SoundstageMode.entries.map { it.label },
@@ -1444,7 +1446,9 @@ fun SpatialSoundstageScreen(
                     onValueChange = { newPresetNameInput = it },
                     label = { Text("Tên Preset") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Nhập tên Preset mới" },
                 )
             },
             confirmButton = {
@@ -1549,7 +1553,9 @@ fun SpatialSoundstageScreen(
                     onValueChange = { renamePresetInput = it },
                     label = { Text("Tên mới") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Nhập tên mới" },
                 )
             },
             confirmButton = {
@@ -1830,7 +1836,9 @@ fun SpatialSoundstageScreen(
                     onValueChange = { renameBrirInput = it },
                     label = { Text("Tên mới") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Nhập tên mới" },
                 )
             },
             confirmButton = {

@@ -615,6 +615,7 @@ fun TrimScreen(navController: NavController) {
                             },
                             modifier = Modifier
                                 .weight(1f)
+                                .semantics { contentDescription = "Mốc bắt đầu cắt, đơn vị mili-giây" }
                                 .onFocusChanged { state ->
                                     if (startFieldFocused && !state.isFocused && !endFieldFocused) {
                                         keyboardController?.hide()
@@ -662,13 +663,14 @@ fun TrimScreen(navController: NavController) {
                             },
                             modifier = Modifier
                                 .weight(1f)
+                                .semantics { contentDescription = "Mốc kết thúc cắt, đơn vị mili-giây" }
                                 .onFocusChanged { state ->
                                     if (endFieldFocused && !state.isFocused && !startFieldFocused) {
                                         keyboardController?.hide()
                                     }
                                     endFieldFocused = state.isFocused
                                 },
-                            label = { Text("Kết thúc (VD: 3000, 0)") },
+                            label = { Text("Kết thúc (ms, VD: 3000, 0)") },
                             placeholder = { Text("3000, 0") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(

@@ -6,12 +6,25 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.view.accessibility.AccessibilityManager
+import android.widget.Toast
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.semantics.contentDescription
+import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.SettingsManager
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioExporter
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import com.aistudio.mediatool.core.DocumentUtils
+import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -87,6 +100,7 @@ private enum class SpeakerControlItem(val titleVi: String) {
     DIRECTIVITY("Tính định hướng của loa"),
     SPEAKER_YAW("Hướng quay mặt loa"),
     TELEMETRY("Thông tin âm học"),
+    MOVE_SPEAKER_HERE("Đặt loa tại vị trí của tôi"),
     TELEPORT_TO_SPEAKER("Đi tới vị trí loa này"),
     DELETE_SPEAKER("Xóa loa này"),
 }
@@ -132,13 +146,23 @@ fun InteractiveEnvironmentOverlay(
     }
     var stepMeters by remember { mutableFloatStateOf(0.5f) }
     var heldDeviceId by remember { mutableStateOf<String?>(null) }
+    var lastNearbyDeviceId by remember { mutableStateOf<String?>(null) }
     var isLoadingDevice by remember { mutableStateOf(false) }
     var lastSpokenText by remember { mutableStateOf("") }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
-    // Double-tap tracking for 1-finger and 2-finger taps
+    // Multi-tap tracking for 1-finger double-tap & 2-finger double/triple-tap
     var lastSingleTapMs by remember { mutableLongStateOf(0L) }
+    var twoFingerTapCount by remember { mutableIntStateOf(0) }
     var lastTwoFingerTapMs by remember { mutableLongStateOf(0L) }
+    var twoFingerTapJob by remember { mutableStateOf<Job?>(null) }
+
+    // Accessible dialogs (stay visible when user turns TalkBack ON to operate them)
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveFileNameInput by remember { mutableStateOf("") }
+    var isExporting by remember { mutableStateOf(false) }
+    var exportProgress by remember { mutableFloatStateOf(0f) }
+    var showGestureGuideDialog by remember { mutableStateOf(false) }
 
     // Eyes-free per-speaker menu state
     var menuState by remember { mutableStateOf(EnvironmentMenuState.ROOM) }
@@ -230,19 +254,20 @@ fun InteractiveEnvironmentOverlay(
             announcedWelcome = true
             sfx.playEnter()
             speak(
-                "Đã vào ${safePreset.name}. Đang đứng ở trung tâm, X 0, Y 0, cao ${formatCoord(listenerPose.z)} mét, hướng Bắc.",
+                "Đã vào ${safePreset.name}.",
             )
         }
     }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        GetContentWithMimeTypes(),
     ) { uri: Uri? ->
         if (uri == null) {
             speak("Đã hủy chọn tệp.")
             return@rememberLauncherForActivityResult
         }
-        val displayName = resolveDisplayName(context, uri)
+        DocumentUtils.persistReadPermission(context, uri)
+        val displayName = DocumentUtils.displayName(context, uri).substringBeforeLast('.').ifBlank { "Loa" }
         val pos = listenerPose
         isLoadingDevice = true
         speak("Đang nạp $displayName...")
@@ -253,7 +278,7 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(45L, 200)
                 sfx.playDevicePlace()
                 speak(
-                    "Đã đặt loa ${dev.slotIndex + 1}, ${dev.displayName}, tại X ${formatCoord(dev.x)}, Y ${formatCoord(dev.y)}, cao ${formatCoord(dev.z)} mét.",
+                    "Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.",
                 )
             }.onFailure { err ->
                 vibrate(90L, 255)
@@ -287,7 +312,7 @@ fun InteractiveEnvironmentOverlay(
             dev.solo -> "đang nghe riêng"
             else -> "đang phát"
         }
-        speak("Loa ${dev.slotIndex + 1}, ${dev.displayName}, $state, âm lượng ${(dev.gain * 100f).roundToInt()} phần trăm.")
+        speak("Loa ${dev.slotIndex + 1}, ${dev.displayName}, $state.")
     }
 
     fun describeSpeakerControl(
@@ -295,35 +320,37 @@ fun InteractiveEnvironmentOverlay(
         item: SpeakerControlItem,
     ): String = when (item) {
         SpeakerControlItem.PLAY_PAUSE ->
-            "${item.titleVi}: ${if (dev.isPlaying) "Đang phát" else "Đang tạm dừng"}. Chạm đúp để đổi."
+            "${if (dev.isPlaying) "Đang phát" else "Đang tạm dừng"}"
         SpeakerControlItem.SEEK -> {
             val pair = player.getDeviceTimeSeconds(dev.id)
             if (pair != null) {
-                "${item.titleVi}: ${formatTimeVi(pair.first)} trên ${formatTimeVi(pair.second)}. Vuốt lên tua tới, vuốt xuống tua lùi."
+                "Tua: ${formatTimeVi(pair.first)} / ${formatTimeVi(pair.second)}"
             } else {
-                "${item.titleVi}. Vuốt lên tua tới, vuốt xuống tua lùi."
+                "Tua thời gian"
             }
         }
         SpeakerControlItem.LOOP ->
-            "${item.titleVi}: ${if (dev.looping) "Đang bật" else "Đang tắt"}."
+            "Lặp lại: ${if (dev.looping) "Bật" else "Tắt"}"
         SpeakerControlItem.VOLUME ->
-            "${item.titleVi}: ${(dev.gain * 100f).roundToInt()} phần trăm. Vuốt lên tăng, vuốt xuống giảm."
+            "Âm lượng: ${(dev.gain * 100f).roundToInt()}%"
         SpeakerControlItem.MUTE ->
-            "${item.titleVi}: ${if (dev.muted) "Đang bật" else "Đang tắt"}."
+            "Tắt tiếng: ${if (dev.muted) "Bật" else "Tắt"}"
         SpeakerControlItem.SOLO ->
-            "${item.titleVi}: ${if (dev.solo) "Đang bật" else "Đang tắt"}."
+            "Nghe riêng: ${if (dev.solo) "Bật" else "Tắt"}"
         SpeakerControlItem.SOURCE_WIDTH ->
-            "${item.titleVi}: ${formatCoord(dev.radiusM)} mét. Vuốt lên mở rộng, vuốt xuống thu gọn."
+            "Độ rộng: ${formatCoord(dev.radiusM)} mét"
         SpeakerControlItem.DIRECTIVITY ->
-            "${item.titleVi}: ${(dev.directivityWeight * 100f).roundToInt()} phần trăm. Vuốt lên tập trung, vuốt xuống tỏa đều."
+            "Định hướng: ${(dev.directivityWeight * 100f).roundToInt()}%"
         SpeakerControlItem.SPEAKER_YAW ->
-            "${item.titleVi}: hướng ${formatFacingVi(dev.yawDeg)}. Vuốt lên hoặc xuống để xoay."
+            "Hướng loa: ${formatFacingVi(dev.yawDeg)}"
         SpeakerControlItem.TELEMETRY ->
-            "${item.titleVi}. Chạm đúp để đọc khoảng cách, độ chắn tường và độ vang."
+            "Thông tin âm học"
+        SpeakerControlItem.MOVE_SPEAKER_HERE ->
+            "Đặt loa tại vị trí của tôi"
         SpeakerControlItem.TELEPORT_TO_SPEAKER ->
-            "${item.titleVi}. Chạm đúp để đứng ngay cạnh loa."
+            "Đi tới loa này"
         SpeakerControlItem.DELETE_SPEAKER ->
-            "${item.titleVi}. Chạm đúp để xóa loa khỏi phòng."
+            "Xóa loa này"
     }
 
     fun closeMenuToRoom() {
@@ -331,14 +358,14 @@ fun InteractiveEnvironmentOverlay(
         deleteConfirmArmedForId = null
         vibrate(30L, 140)
         sfx.playMenuClose()
-        speak("Đã quay lại căn phòng.")
+        speak("Về phòng.")
     }
 
     fun openSpeakerMenu() {
         if (placedDevices.isEmpty()) {
             vibrate(70L, 220)
             sfx.playLimitError()
-            speak("Chưa có loa nào trong phòng. Vuốt hai ngón lên để chọn tệp đặt loa.")
+            speak("Chưa có loa nào.")
             return
         }
         menuState = EnvironmentMenuState.SPEAKER_LIST
@@ -347,9 +374,7 @@ fun InteractiveEnvironmentOverlay(
         vibrate(35L, 160)
         sfx.playMenuOpen()
         val dev = placedDevices[focusedSpeakerListIdx]
-        speak(
-            "Menu kiểm soát loa, có ${placedDevices.size} loa. Vuốt trái phải chọn loa, chạm đúp để chỉnh, vuốt xuống rồi sang trái để về phòng. Đang ở Loa ${dev.slotIndex + 1}, ${dev.displayName}.",
-        )
+        speak("Menu loa. Loa ${dev.slotIndex + 1}, ${dev.displayName}.")
     }
 
     fun moveListener(dx: Float, dy: Float, dz: Float, dirName: String) {
@@ -391,12 +416,11 @@ fun InteractiveEnvironmentOverlay(
                 sfx.playFootstep(isSoftFloor)
             }
             val nearby = if (heldDeviceId == null) player.findNearestDevice(next.x, next.y, next.z, 0.75f) else null
-            if (dz != 0f) {
-                speak("Cao ${formatCoord(next.z)} mét")
-            } else if (nearby != null) {
-                speak("$dirName. Gần loa ${nearby.slotIndex + 1}: ${nearby.displayName}")
-            } else {
-                speak(dirName)
+            if (nearby != null && nearby.id != lastNearbyDeviceId) {
+                lastNearbyDeviceId = nearby.id
+                speak("Gần loa ${nearby.slotIndex + 1}: ${nearby.displayName}")
+            } else if (nearby == null) {
+                lastNearbyDeviceId = null
             }
         }
     }
@@ -462,7 +486,7 @@ fun InteractiveEnvironmentOverlay(
             else -> {
                 // Non-adjustable action items ignore up/down swipes to avoid accidental changes.
                 vibrate(15L, 80)
-                speak("Chạm đúp một ngón để thực hiện ${item.titleVi}.")
+                speak("${item.titleVi}")
             }
         }
     }
@@ -482,9 +506,18 @@ fun InteractiveEnvironmentOverlay(
                     speak("Loa ${dev.slotIndex + 1} ở X ${formatCoord(dev.x)}, Y ${formatCoord(dev.y)}, cao ${formatCoord(dev.z)} mét.")
                 } else {
                     val occPct = ((1f - t.occlusionFactor) * 100f).roundToInt().coerceIn(0, 100)
-                    speak(
-                        "Loa ${dev.slotIndex + 1} ở X ${formatCoord(dev.x)}, Y ${formatCoord(dev.y)}, cao ${formatCoord(dev.z)} mét. Khoảng cách ${formatCoord(t.distanceMeters)} mét. Mức bị tường chắn $occPct phần trăm. Độ vang trung bình ${formatCoord(t.averageRt60Seconds)} giây.",
-                    )
+                    speak("Cách ${formatCoord(t.distanceMeters)} mét, chắn $occPct%, vang ${formatCoord(t.averageRt60Seconds)} giây.")
+                }
+            }
+
+            SpeakerControlItem.MOVE_SPEAKER_HERE -> {
+                val moved = player.moveDevice(dev.id, listenerPose.x, listenerPose.y, listenerPose.z)
+                menuState = EnvironmentMenuState.ROOM
+                deleteConfirmArmedForId = null
+                if (moved != null) {
+                    vibrate(50L, 210)
+                    sfx.playDevicePlace()
+                    speak("Đặt loa ${moved.slotIndex + 1} tại X ${formatCoord(moved.x)}, Y ${formatCoord(moved.y)}.")
                 }
             }
 
@@ -495,14 +528,14 @@ fun InteractiveEnvironmentOverlay(
                 menuState = EnvironmentMenuState.ROOM
                 deleteConfirmArmedForId = null
                 vibrate(40L, 180)
-                speak("Đã di chuyển tới cạnh loa ${dev.slotIndex + 1}, ${dev.displayName}, tại X ${formatCoord(targetPose.x)}, Y ${formatCoord(targetPose.y)}.")
+                speak("Tới loa ${dev.slotIndex + 1}.")
             }
 
             SpeakerControlItem.DELETE_SPEAKER -> {
                 if (deleteConfirmArmedForId != dev.id) {
                     deleteConfirmArmedForId = dev.id
                     vibrate(40L, 180)
-                    speak("Chạm đúp một ngón lần nữa để xác nhận xóa loa ${dev.slotIndex + 1}, ${dev.displayName}.")
+                    speak("Chạm đúp lần nữa để xóa loa ${dev.slotIndex + 1}.")
                 } else {
                     deleteConfirmArmedForId = null
                     if (heldDeviceId == dev.id) heldDeviceId = null
@@ -512,11 +545,11 @@ fun InteractiveEnvironmentOverlay(
                     val remaining = player.placedDevices.value
                     if (remaining.isEmpty()) {
                         menuState = EnvironmentMenuState.ROOM
-                        speak("Đã xóa loa ${dev.slotIndex + 1}. Phòng hiện không còn loa nào, quay lại căn phòng.")
+                        speak("Đã xóa loa ${dev.slotIndex + 1}. Về phòng.")
                     } else {
                         menuState = EnvironmentMenuState.SPEAKER_LIST
                         focusedSpeakerListIdx = focusedSpeakerListIdx.coerceIn(0, remaining.lastIndex)
-                        speak("Đã xóa loa ${dev.slotIndex + 1}. Quay lại danh sách loa.")
+                        speak("Đã xóa loa ${dev.slotIndex + 1}.")
                     }
                 }
             }
@@ -597,11 +630,11 @@ fun InteractiveEnvironmentOverlay(
         when (menuState) {
             EnvironmentMenuState.ROOM -> {
                 if (placedDevices.isEmpty()) {
-                    speak("Chưa có loa nào trong phòng. Vuốt hai ngón lên để chọn tệp.")
+                    speak("Chưa có loa nào.")
                 } else {
                     val nowPlaying = player.toggleAllPlayback()
                     vibrate(30L, 150)
-                    speak(if (nowPlaying) "Đang phát tất cả các loa." else "Đã tạm dừng tất cả các loa.")
+                    speak(if (nowPlaying) "Phát tất cả." else "Tạm dừng tất cả.")
                 }
             }
             EnvironmentMenuState.SPEAKER_LIST -> {
@@ -616,9 +649,7 @@ fun InteractiveEnvironmentOverlay(
                 deleteConfirmArmedForId = null
                 menuState = EnvironmentMenuState.SPEAKER_DETAIL
                 vibrate(35L, 160)
-                speak(
-                    "Đang chỉnh loa ${dev.slotIndex + 1}, ${dev.displayName}. ${describeSpeakerControl(dev, SpeakerControlItem.entries[0])}",
-                )
+                speak("Loa ${dev.slotIndex + 1}. ${describeSpeakerControl(dev, SpeakerControlItem.entries[0])}")
             }
             EnvironmentMenuState.SPEAKER_DETAIL -> {
                 val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId } ?: run {
@@ -651,11 +682,27 @@ fun InteractiveEnvironmentOverlay(
             return
         }
         if (gesture == EnvironmentGesture.TWO_FINGER_TAP) {
-            if (now - lastTwoFingerTapMs <= 420L) {
-                lastTwoFingerTapMs = 0L
-                handleTwoFingerDoubleTap()
+            if (now - lastTwoFingerTapMs <= 450L) {
+                twoFingerTapCount += 1
             } else {
-                lastTwoFingerTapMs = now
+                twoFingerTapCount = 1
+            }
+            lastTwoFingerTapMs = now
+            twoFingerTapJob?.cancel()
+            if (twoFingerTapCount >= 3) {
+                twoFingerTapCount = 0
+                lastTwoFingerTapMs = 0L
+                vibrate(35L, 160)
+                sfx.playMenuOpen()
+                speak("Hướng dẫn cử chỉ.")
+                showGestureGuideDialog = true
+            } else if (twoFingerTapCount == 2) {
+                twoFingerTapJob = scope.launch {
+                    delay(380L)
+                    twoFingerTapCount = 0
+                    lastTwoFingerTapMs = 0L
+                    handleTwoFingerDoubleTap()
+                }
             }
             return
         }
@@ -686,18 +733,14 @@ fun InteractiveEnvironmentOverlay(
                     nearby != null -> " Tại đây có loa ${nearby.slotIndex + 1}, ${nearby.displayName}."
                     else -> ""
                 }
-                speak(
-                    "Tọa độ X ${formatCoord(listenerPose.x)}, Y ${formatCoord(listenerPose.y)}, cao ${formatCoord(listenerPose.z)} mét. Hướng mặt ${formatFacingVi(listenerPose.yawDeg)}.$extra",
-                )
+                speak("X ${formatCoord(listenerPose.x)}, Y ${formatCoord(listenerPose.y)}, Z ${formatCoord(listenerPose.z)}, hướng ${formatFacingVi(listenerPose.yawDeg)}.$extra")
             }
 
             EnvironmentGesture.READ_ENVIRONMENT_INFO -> {
                 vibrate(25L, 120)
                 val rt60 = player.readAverageRt60Seconds()
                 val rt60Text = if (rt60 != null) " Độ vang trung bình ${formatCoord(rt60)} giây." else ""
-                speak(
-                    "${safePreset.name}. ${safePreset.summaryText()}. Đang có ${placedDevices.size} trên ${EnvironmentAudioPlayer.MAX_DEVICES} loa.$rt60Text",
-                )
+                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa.$rt60Text")
             }
 
             EnvironmentGesture.TOGGLE_STEP_SIZE -> {
@@ -720,7 +763,7 @@ fun InteractiveEnvironmentOverlay(
                     speak("Đã đủ tối đa ${EnvironmentAudioPlayer.MAX_DEVICES} loa.")
                 } else {
                     vibrate(35L, 160)
-                    speak("Mở trình chọn tệp. Bật trình đọc màn hình để chọn tệp, sau đó tắt đi để tiếp tục.")
+                    speak("Chọn tệp.")
                     audioPickerLauncher.launch(arrayOf("audio/*", "video/*"))
                 }
             }
@@ -737,7 +780,7 @@ fun InteractiveEnvironmentOverlay(
                         heldDeviceId = target.id
                         vibrate(40L, 180)
                         sfx.playDevicePickup()
-                        speak("Đã nhấc loa ${target.slotIndex + 1}, ${target.displayName}. Di chuyển tới vị trí mới rồi vuốt hai ngón xuống để đặt.")
+                        speak("Nhấc loa ${target.slotIndex + 1}: ${target.displayName}.")
                     }
                 } else {
                     val moved = player.moveDevice(currentlyHeldId, listenerPose.x, listenerPose.y, listenerPose.z)
@@ -745,10 +788,25 @@ fun InteractiveEnvironmentOverlay(
                     if (moved != null) {
                         vibrate(50L, 210)
                         sfx.playDevicePlace()
-                        speak("Đã đặt loa ${moved.slotIndex + 1}, ${moved.displayName}, tại X ${formatCoord(moved.x)}, Y ${formatCoord(moved.y)}, cao ${formatCoord(moved.z)} mét.")
+                        speak("Đặt loa ${moved.slotIndex + 1} tại X ${formatCoord(moved.x)}, Y ${formatCoord(moved.y)}.")
                     } else {
                         speak("Không tìm thấy loa đang cầm.")
                     }
+                }
+            }
+
+            EnvironmentGesture.SINGLE_LONG_PRESS -> {
+                if (placedDevices.isEmpty()) {
+                    vibrate(70L, 220)
+                    sfx.playLimitError()
+                    speak("Chưa có loa nào để lưu.")
+                } else {
+                    player.pauseAll()
+                    vibrate(40L, 180)
+                    sfx.playMenuOpen()
+                    saveFileNameInput = ""
+                    showSaveDialog = true
+                    speak("Lưu tệp âm thanh.")
                 }
             }
 
@@ -758,7 +816,7 @@ fun InteractiveEnvironmentOverlay(
                 player.updateListenerPose(listenerPose)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
-                speak("Quay trái, hướng ${formatFacingVi(nextYaw)}")
+                speak("Hướng ${formatFacingVi(nextYaw)}")
             }
 
             EnvironmentGesture.TURN_RIGHT -> {
@@ -767,7 +825,7 @@ fun InteractiveEnvironmentOverlay(
                 player.updateListenerPose(listenerPose)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
-                speak("Quay phải, hướng ${formatFacingVi(nextYaw)}")
+                speak("Hướng ${formatFacingVi(nextYaw)}")
             }
 
             EnvironmentGesture.SINGLE_TAP,
@@ -786,7 +844,7 @@ fun InteractiveEnvironmentOverlay(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         BackHandler {
-            if (touchExplorationEnabled) {
+            if (touchExplorationEnabled && !showSaveDialog && !showGestureGuideDialog && !isExporting) {
                 onExit()
             } else if (menuState != EnvironmentMenuState.ROOM) {
                 closeMenuToRoom()
@@ -796,7 +854,7 @@ fun InteractiveEnvironmentOverlay(
                     onExit()
                 } else {
                     lastBackPressMs = now
-                    speak("Nhấn quay lại một lần nữa để thoát môi trường.")
+                    speak("Nhấn lại để thoát.")
                 }
             }
         }
@@ -1072,6 +1130,146 @@ fun InteractiveEnvironmentOverlay(
                     }
                 }
             }
+
+            if (showSaveDialog) {
+                val ext = remember { SettingsManager.getAudioFormatExt(context) }
+                val defaultStem = remember(safePreset.name) {
+                    FileExportManager.buildSaveFileName(safePreset.name, ext).substringBeforeLast('.')
+                }
+                AlertDialog(
+                    onDismissRequest = { showSaveDialog = false },
+                    title = { Text("Lưu âm thanh 3D") },
+                    text = {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Định dạng giữ nguyên: .$ext. Để trống để dùng tên mặc định.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = saveFileNameInput,
+                                onValueChange = { saveFileNameInput = it },
+                                label = { Text("Tên tệp lưu (để trống dùng tên mặc định)") },
+                                placeholder = { Text(defaultStem) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentDescription = "Tên tệp lưu, để trống sẽ tự dùng tên mặc định" },
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                val chosenName = saveFileNameInput
+                                showSaveDialog = false
+                                isExporting = true
+                                exportProgress = 0f
+                                scope.launch {
+                                    val result = EnvironmentAudioExporter.exportFromListenerPose(
+                                        context = context,
+                                        preset = safePreset,
+                                        listenerPose = listenerPose,
+                                        devices = placedDevices,
+                                        customFileName = chosenName,
+                                        onProgress = { exportProgress = it },
+                                    )
+                                    isExporting = false
+                                    result.onSuccess { res ->
+                                        sfx.playDevicePlace()
+                                        Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
+                                        speak("Đã lưu ${res.savedDisplayName}.")
+                                    }.onFailure { err ->
+                                        sfx.playLimitError()
+                                        Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
+                                        speak(err.message ?: "Lưu thất bại.")
+                                    }
+                                }
+                            },
+                        ) { Text("Lưu") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showSaveDialog = false }) { Text("Hủy") }
+                    },
+                )
+            }
+
+            if (isExporting) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text("Đang lưu âm thanh 3D") },
+                    text = {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Tiến độ: ${(exportProgress * 100f).roundToInt()}%")
+                            LinearProgressIndicator(
+                                progress = { exportProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    },
+                    confirmButton = {},
+                )
+            }
+
+            if (showGestureGuideDialog) {
+                val guideItems = remember {
+                    listOf(
+                        "Vuốt lên một ngón tay: Đi về phía Bắc",
+                        "Vuốt xuống một ngón tay: Đi về phía Nam",
+                        "Vuốt sang trái một ngón tay: Đi về phía Tây",
+                        "Vuốt sang phải một ngón tay: Đi về phía Đông",
+                        "Vuốt xuống rồi lên một ngón tay: Nâng độ cao Z",
+                        "Vuốt lên rồi xuống một ngón tay: Hạ độ cao Z",
+                        "Vuốt xuống rồi sang trái một ngón tay: Đọc tọa độ hiện tại, hoặc quay về phòng khi đang trong menu",
+                        "Vuốt xuống rồi sang phải một ngón tay: Đọc tổng quan môi trường",
+                        "Vuốt lên rồi sang phải một ngón tay: Đổi cỡ bước 0,5 mét hoặc 1 mét",
+                        "Vuốt lên rồi sang trái một ngón tay: Thoát môi trường, hoặc quay lại danh sách loa",
+                        "Chạm hai lần một ngón tay: Phát hoặc tạm dừng tất cả loa, hoặc chọn mục trong menu",
+                        "Vuốt lên hai ngón tay: Chọn tệp và đặt loa mới tại vị trí đang đứng",
+                        "Vuốt xuống hai ngón tay: Nhấc hoặc đặt loa tại vị trí đang đứng",
+                        "Nhấn giữ một ngón tay: Lưu bản phối âm thanh 3D từ vị trí đang đứng",
+                        "Vuốt sang trái hoặc phải hai ngón tay: Xoay hướng mặt 45 độ",
+                        "Chạm hai lần hai ngón tay: Mở hoặc đóng menu điều khiển từng loa",
+                        "Chạm ba lần hai ngón tay: Mở màn hình hướng dẫn cử chỉ này",
+                    )
+                }
+                AlertDialog(
+                    onDismissRequest = { showGestureGuideDialog = false },
+                    title = { Text("Hướng dẫn cử chỉ Môi trường 3D") },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            guideItems.forEach { guide ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics(mergeDescendants = true) {},
+                                ) {
+                                    Text(
+                                        text = guide,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showGestureGuideDialog = false }) { Text("Đóng") }
+                    },
+                )
+            }
         }
     }
 }
@@ -1086,20 +1284,4 @@ private fun formatTimeVi(seconds: Float): String {
     val mins = total / 60
     val secs = total % 60
     return if (mins > 0) "$mins phút $secs giây" else "$secs giây"
-}
-
-private fun resolveDisplayName(context: Context, uri: Uri): String {
-    runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    val name = cursor.getString(idx)
-                    if (!name.isNullOrBlank()) return name.substringBeforeLast('.')
-                }
-            }
-        }
-    }
-    return uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')?.ifBlank { "Loa" }
-        ?: "Loa"
 }

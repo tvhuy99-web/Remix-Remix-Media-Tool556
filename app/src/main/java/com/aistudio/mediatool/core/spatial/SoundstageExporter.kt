@@ -1,6 +1,8 @@
 package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
@@ -78,10 +80,13 @@ class SoundstageExporter(
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.20f))
+            val brirPath = BrirAssetStore.resolveBrirPath(context, config)
+            val sourceChannels = probeAudioChannels(localSource)
+            val decodeChannels = if (brirPath != null && sourceChannels >= 6) 8 else 2
             val speedPitchFilter = buildSpeedPitchAudioFilter(config)
             val decodeFilterArg = if (speedPitchFilter != null) "-af \"$speedPitchFilter\" " else ""
             val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                "$decodeFilterArg-ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+                "$decodeFilterArg-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
             val decodeResult = runFfmpeg(decodeCmd)
             require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
                 "Không thể giải mã tệp nguồn"
@@ -90,13 +95,13 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.45f))
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
-            val brirPath = BrirAssetStore.resolveBrirPath(context, config)
             try {
                 RealtimeSpatialBridge.renderFile(
                     inputPcm = decodedPcm,
                     outputPcm = renderedPcm,
                     config = config,
                     brirPath = brirPath,
+                    inputChannels = decodeChannels,
                     sampleRate = 48_000,
                     frameSize = 1_024,
                     flushTail = !hasVideo,
@@ -345,6 +350,25 @@ class SoundstageExporter(
             filters += "atempo=${String.format(java.util.Locale.US, "%.5f", remaining)}"
         }
         return filters.joinToString(",")
+    }
+
+    private fun probeAudioChannels(file: File): Int {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/") && fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    return fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                }
+            }
+            2
+        } catch (_: Exception) {
+            2
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private companion object {

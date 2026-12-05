@@ -948,6 +948,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     ) {
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
+                    AccessibleSwitchRow(
+                        checked = config.brirSurroundUpmix,
+                        onCheckedChange = { updateConfig(config.copy(brirSurroundUpmix = it)) },
+                        text = "Mở rộng vòm 7.1 (14 kênh cho nhạc Stereo)",
+                    )
                 } else {
                     val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
                     OutlinedButton(

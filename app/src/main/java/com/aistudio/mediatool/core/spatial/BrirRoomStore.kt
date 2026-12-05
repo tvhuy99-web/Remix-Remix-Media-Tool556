@@ -21,7 +21,7 @@ data class SavedBrirRoom(
 object BrirRoomStore {
     private const val FILE_NAME = "brir_rooms_library.json"
     private const val ROOMS_DIR = "brir_rooms"
-    private const val SCHEMA_VERSION = 2
+    private const val SCHEMA_VERSION = 3
     private val lock = Any()
 
     fun defaultRooms(): List<SavedBrirRoom> =
@@ -48,9 +48,23 @@ object BrirRoomStore {
             val schema = root.optInt("schema", 1)
             val loaded = fromJsonArray(root.optJSONArray("rooms") ?: JSONArray())
             if (schema < SCHEMA_VERSION) {
-                val existingIds = loaded.map { it.id }.toSet()
+                val defaultById = defaultRooms().associateBy { it.id }
+                val refreshed = loaded.map { room ->
+                    val def = defaultById[room.id]
+                    if (def != null && room.id in setOf(
+                            "builtin_wdr_broadcast_hall",
+                            "builtin_ilmenau_tv_hall",
+                            "builtin_auditorium_berlin",
+                        ) && !room.name.contains("7.1")
+                    ) {
+                        room.copy(name = def.name)
+                    } else {
+                        room
+                    }
+                }
+                val existingIds = refreshed.map { it.id }.toSet()
                 val newlyBundled = defaultRooms().filterNot { it.id in existingIds }
-                val merged = newlyBundled + loaded
+                val merged = newlyBundled + refreshed
                 saveLocked(file, merged)
                 merged
             } else {

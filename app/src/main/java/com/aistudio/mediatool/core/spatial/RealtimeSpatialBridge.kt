@@ -57,6 +57,7 @@ object RealtimeSpatialBridge {
         outputPcm: File,
         config: SoundstageConfig,
         brirPath: String? = null,
+        inputChannels: Int = 2,
         sampleRate: Int = 48_000,
         frameSize: Int = 1_024,
         flushTail: Boolean = true,
@@ -73,6 +74,7 @@ object RealtimeSpatialBridge {
             outputPath = outputPcm.absolutePath,
             sofaPath = v.customSofaPath.orEmpty(),
             brirPath = brirPath.orEmpty(),
+            inputChannels = inputChannels,
             sampleRate = sampleRate,
             frameSize = frameSize,
             enabled = v.enabled,
@@ -92,6 +94,7 @@ object RealtimeSpatialBridge {
             externalization = v.externalization,
             auxEffect = v.auxEffect.ordinal,
             auxEffectMix = v.auxEffectMix,
+            brirSurroundUpmix = v.brirSurroundUpmix,
             eqPreampDb = eq.preampDb,
             eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
             eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
@@ -205,6 +208,7 @@ object RealtimeSpatialBridge {
             externalization = v.externalization,
             auxEffect = v.auxEffect.ordinal,
             auxEffectMix = v.auxEffectMix,
+            brirSurroundUpmix = v.brirSurroundUpmix,
         )
     }
 
@@ -223,8 +227,8 @@ object RealtimeSpatialBridge {
         )
     }
 
-    internal fun processInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int) {
-        nativeProcessInterleaved(handle, input, output, numFrames)
+    internal fun processInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) {
+        nativeProcessInterleaved(handle, input, inputChannels, output, numFrames)
     }
 
     internal fun resetSession(handle: Long) = nativeResetSession(handle)
@@ -292,13 +296,13 @@ object RealtimeSpatialBridge {
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
     private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, sofaPath: String, brirPath: String): Long
-    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
+    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean)
     private external fun nativeUpdateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
-    private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int)
+    private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, inputChannels: Int, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
     private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
     private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
@@ -329,12 +333,19 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
         if (ptr != 0L) RealtimeSpatialBridge.setHeadphoneEq(ptr, eq)
     }
 
-    fun processInterleaved(input: FloatArray, output: FloatArray, numFrames: Int) {
+    fun processInterleaved(input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) {
         val ptr = handle.get()
         if (ptr != 0L) {
-            RealtimeSpatialBridge.processInterleaved(ptr, input, output, numFrames)
+            RealtimeSpatialBridge.processInterleaved(ptr, input, output, numFrames, inputChannels)
         } else if (numFrames > 0) {
-            input.copyInto(output, 0, 0, numFrames * 2)
+            if (inputChannels <= 2) {
+                input.copyInto(output, 0, 0, numFrames * 2)
+            } else {
+                for (i in 0 until numFrames) {
+                    output[i * 2] = input[i * inputChannels]
+                    output[i * 2 + 1] = input[i * inputChannels + 1]
+                }
+            }
         }
     }
 

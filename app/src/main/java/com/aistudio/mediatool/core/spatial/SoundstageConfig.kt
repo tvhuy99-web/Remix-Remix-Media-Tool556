@@ -266,9 +266,9 @@ enum class HoaOrder(val order: Int, val label: String) {
 enum class BundledBrirPreset(val assetFileName: String?, val label: String) {
     NONE(null, "Mô phỏng 3D (OpenAL Soft)"),
     AULA_CAROLINA_CATHEDRAL("air_aula_carolina_cathedral.wav", "Thánh đường lớn Aula Carolina (570 m²)"),
-    WDR_BROADCAST_HALL("ash_wdr_broadcast_hall.wav", "Hội trường phát thanh WDR (17×11 m)"),
-    ILMENAU_TV_HALL("ash_ilmenau_tv_hall.wav", "Trường quay lớn TV Ilmenau (19,5×11,5 m)"),
-    AUDITORIUM_BERLIN("ash_auditorium_berlin.wav", "Khán phòng Auditorium Berlin (10×9 m)"),
+    WDR_BROADCAST_HALL("ash_wdr_broadcast_hall.wav", "Hội trường phát thanh WDR 7.1 (17×11 m)"),
+    ILMENAU_TV_HALL("ash_ilmenau_tv_hall.wav", "Trường quay lớn TV Ilmenau 7.1 (19,5×11,5 m)"),
+    AUDITORIUM_BERLIN("ash_auditorium_berlin.wav", "Khán phòng Auditorium Berlin 7.1 (10×9 m)"),
     SURREY_SEMINAR_HALL("ash_surrey_seminar_hall.wav", "Hội trường lớn Surrey (8×9 m)"),
     AACHEN_STAIRWAY_HALL("air_aachen_stairway_hall.wav", "Sảnh vòm cầu thang Aachen"),
     AACHEN_LECTURE_HALL("air_aachen_lecture_hall.wav", "Giảng đường lớn Aachen"),
@@ -370,6 +370,7 @@ data class SoundstageConfig(
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
     val customBrirPath: String? = null,
     val selectedBrirRoomId: String? = null,
+    val brirSurroundUpmix: Boolean = true,
     val preferredStemModelId: String? = null,
     val exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
     val autoPlayOnSelect: Boolean = false,
@@ -514,6 +515,7 @@ object SoundstagePreferences {
             brirPreset = rawBrirPreset,
             customBrirPath = prefs.getString("custom_brir_path", null),
             selectedBrirRoomId = savedRoomId,
+            brirSurroundUpmix = prefs.getBoolean("brir_surround_upmix", true),
             preferredStemModelId = prefs.getString("preferred_stem_model_id", null),
             exportFormat = SoundstageExportFormat.fromName(prefs.getString("export_format", null)),
             autoPlayOnSelect = prefs.getBoolean("auto_play_on_select", false),
@@ -593,6 +595,7 @@ object SoundstagePreferences {
             .putBoolean("preserve_bass", v.preserveBass)
             .putInt("hoa_order", v.hoaOrder.order)
             .putString("brir_preset", v.brirPreset.name)
+            .putBoolean("brir_surround_upmix", v.brirSurroundUpmix)
             .putString("export_format", v.exportFormat.name)
             .putBoolean("auto_play_on_select", v.autoPlayOnSelect)
             .putString("headphone_eq_preset", v.headphoneEqPreset.name)

@@ -40,7 +40,8 @@ class SpatialAudioProcessor(
     private var session: RealtimeSpatialSessionHandle? = null
 
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
-    private val pendingInput = FloatArray(blockFrames * 2)
+    private var pendingInput = FloatArray(blockFrames * 2)
+    private var bufferedChannels = 2
     private val blockOutput = FloatArray(blockFrames * 2)
     private var pendingFrames = 0
     private var isPcmFloat = false
@@ -57,10 +58,15 @@ class SpatialAudioProcessor(
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val supportedEncoding = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
             inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
-        if (!supportedEncoding || inputAudioFormat.channelCount !in 1..2 || inputAudioFormat.sampleRate <= 0) {
+        val ch = inputAudioFormat.channelCount
+        if (!supportedEncoding || (ch != 1 && ch != 2 && ch != 6 && ch != 8) || inputAudioFormat.sampleRate <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
         isPcmFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        bufferedChannels = if (ch == 1) 2 else ch
+        if (pendingInput.size != blockFrames * bufferedChannels) {
+            pendingInput = FloatArray(blockFrames * bufferedChannels)
+        }
         return AudioProcessor.AudioFormat(
             inputAudioFormat.sampleRate,
             2,
@@ -84,12 +90,17 @@ class SpatialAudioProcessor(
         ensureSession()
         syncParamsIfNeeded()
         val remainingFrames = pendingFrames
-        Arrays.fill(pendingInput, remainingFrames * 2, blockFrames * 2, 0f)
+        Arrays.fill(pendingInput, remainingFrames * bufferedChannels, blockFrames * bufferedChannels, 0f)
         val active = session
         if (active != null) {
-            active.processInterleaved(pendingInput, blockOutput, blockFrames)
-        } else {
+            active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
+        } else if (bufferedChannels == 2) {
             pendingInput.copyInto(blockOutput, 0, 0, remainingFrames * 2)
+        } else {
+            for (i in 0 until remainingFrames) {
+                blockOutput[i * 2] = pendingInput[i * bufferedChannels]
+                blockOutput[i * 2 + 1] = pendingInput[i * bufferedChannels + 1]
+            }
         }
         pendingFrames = 0
         val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
@@ -122,20 +133,32 @@ class SpatialAudioProcessor(
         while (framesLeft > 0) {
             val spaceInBlock = blockFrames - pendingFrames
             val take = min(spaceInBlock, framesLeft)
-            var dst = pendingFrames * 2
+            var dst = pendingFrames * bufferedChannels
             if (isPcmFloat) {
-                for (i in 0 until take) {
-                    val l = inputBuffer.float
-                    val r = if (inChannels == 2) inputBuffer.float else l
-                    pendingInput[dst++] = l
-                    pendingInput[dst++] = r
+                if (inChannels == 1) {
+                    for (i in 0 until take) {
+                        val s = inputBuffer.float
+                        pendingInput[dst++] = s
+                        pendingInput[dst++] = s
+                    }
+                } else {
+                    val countFloats = take * inChannels
+                    for (i in 0 until countFloats) {
+                        pendingInput[dst++] = inputBuffer.float
+                    }
                 }
             } else {
-                for (i in 0 until take) {
-                    val l = inputBuffer.short / 32768f
-                    val r = if (inChannels == 2) inputBuffer.short / 32768f else l
-                    pendingInput[dst++] = l
-                    pendingInput[dst++] = r
+                if (inChannels == 1) {
+                    for (i in 0 until take) {
+                        val s = inputBuffer.short / 32768f
+                        pendingInput[dst++] = s
+                        pendingInput[dst++] = s
+                    }
+                } else {
+                    val countShorts = take * inChannels
+                    for (i in 0 until countShorts) {
+                        pendingInput[dst++] = inputBuffer.short / 32768f
+                    }
                 }
             }
             pendingFrames += take
@@ -144,9 +167,14 @@ class SpatialAudioProcessor(
             if (pendingFrames == blockFrames) {
                 val active = session
                 if (active != null) {
-                    active.processInterleaved(pendingInput, blockOutput, blockFrames)
-                } else {
+                    active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
+                } else if (bufferedChannels == 2) {
                     pendingInput.copyInto(blockOutput, 0, 0, blockFrames * 2)
+                } else {
+                    for (i in 0 until blockFrames) {
+                        blockOutput[i * 2] = pendingInput[i * bufferedChannels]
+                        blockOutput[i * 2 + 1] = pendingInput[i * bufferedChannels + 1]
+                    }
                 }
                 if (outBuffer != null) {
                     writeFramesToBuffer(blockOutput, blockFrames, outBuffer)

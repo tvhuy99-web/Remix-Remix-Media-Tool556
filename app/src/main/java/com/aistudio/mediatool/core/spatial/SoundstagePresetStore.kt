@@ -18,6 +18,7 @@ data class SavedSoundstagePreset(
         brirPreset = current.brirPreset,
         customBrirPath = current.customBrirPath,
         selectedBrirRoomId = current.selectedBrirRoomId,
+        brirSurroundUpmix = current.brirSurroundUpmix,
         preferredStemModelId = current.preferredStemModelId,
         exportFormat = current.exportFormat,
         autoPlayOnSelect = current.autoPlayOnSelect,

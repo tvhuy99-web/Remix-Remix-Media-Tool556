@@ -41,11 +41,13 @@ object EnvironmentAudioExporter {
         onProgress: (Float) -> Unit = {},
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val activeDevices = devices.filter { it.isPlaying && !it.muted && it.totalFrames > 0L }
-            val anySolo = activeDevices.any { it.solo }
-            val audible = if (anySolo) activeDevices.filter { it.solo } else activeDevices
+            val unmuted = devices.filter { !it.muted && it.totalFrames > 0L }
+            val playingUnmuted = unmuted.filter { it.isPlaying }
+            val candidates = if (playingUnmuted.isNotEmpty()) playingUnmuted else unmuted
+            val anySolo = candidates.any { it.solo }
+            val audible = if (anySolo) candidates.filter { it.solo } else candidates
             if (audible.isEmpty()) {
-                error("Không có loa nào đang phát để lưu.")
+                error("Không có loa nào để lưu.")
             }
 
             val maxFrames = audible.maxOf { it.totalFrames }

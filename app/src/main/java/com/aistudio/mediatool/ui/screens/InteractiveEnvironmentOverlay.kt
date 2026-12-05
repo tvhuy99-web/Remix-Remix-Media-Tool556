@@ -1,6 +1,10 @@
 package com.aistudio.mediatool.ui.screens
 
 import android.content.Context
+import androidx.activity.result.contract.ActivityResultContracts
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentFileBrowser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
@@ -87,6 +91,14 @@ private enum class EnvironmentMenuState {
     ROOM,
     SPEAKER_LIST,
     SPEAKER_DETAIL,
+    FILE_BROWSER,
+    SAVE_MENU,
+}
+
+private enum class SaveMenuOption(val labelVi: String) {
+    QUICK_SAVE("Lưu"),
+    MANUAL_NAME("Nhập thủ công"),
+    CANCEL("Hủy"),
 }
 
 private enum class SpeakerControlItem(val titleVi: String) {
@@ -163,6 +175,16 @@ fun InteractiveEnvironmentOverlay(
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var showGestureGuideDialog by remember { mutableStateOf(false) }
+    var showStoragePermissionDialog by remember { mutableStateOf(false) }
+
+    // Internal eyes-free file browser state
+    var browserFolderKey by remember { mutableStateOf<String?>(null) }
+    var browserTitle by remember { mutableStateOf("Thư mục âm thanh") }
+    var browserEntries by remember { mutableStateOf<List<EnvironmentFileBrowser.Entry>>(emptyList()) }
+    var focusedBrowserIdx by remember { mutableIntStateOf(0) }
+
+    // Eyes-free 3-option save menu state (Lưu / Nhập thủ công / Hủy)
+    var focusedSaveOptionIdx by remember { mutableIntStateOf(0) }
 
     // Eyes-free per-speaker menu state
     var menuState by remember { mutableStateOf(EnvironmentMenuState.ROOM) }
@@ -272,18 +294,92 @@ fun InteractiveEnvironmentOverlay(
         isLoadingDevice = true
         speak("Đang nạp $displayName...")
         scope.launch {
-            val result = player.addDeviceAt(uri, displayName, pos.x, pos.y, pos.z)
+            val result = player.addDeviceAt(uri, displayName, pos.x, pos.y, pos.z, autoPlay = false)
             isLoadingDevice = false
             result.onSuccess { dev ->
                 vibrate(45L, 200)
-                sfx.playDevicePlace()
-                speak(
-                    "Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.",
-                )
+                player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
+                speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
             }.onFailure { err ->
                 vibrate(90L, 255)
                 sfx.playLimitError()
                 speak(err.message ?: "Không nạp được tệp âm thanh.")
+            }
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showStoragePermissionDialog = false
+            speak("Đã cấp quyền. Vuốt hai ngón lên để chọn tệp.")
+        } else {
+            speak("Chưa cấp quyền đọc âm thanh.")
+        }
+    }
+
+    fun startExportWithName(customName: String?) {
+        showSaveDialog = false
+        isExporting = true
+        exportProgress = 0f
+        speak("Đang lưu.")
+        scope.launch {
+            val result = EnvironmentAudioExporter.exportFromListenerPose(
+                context = context,
+                preset = safePreset,
+                listenerPose = listenerPose,
+                devices = placedDevices,
+                customFileName = customName,
+                onProgress = { exportProgress = it },
+            )
+            isExporting = false
+            result.onSuccess { res ->
+                sfx.playDevicePlace()
+                Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
+                speak("Đã lưu ${res.savedDisplayName}.")
+            }.onFailure { err ->
+                sfx.playLimitError()
+                Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
+                speak(err.message ?: "Lưu thất bại.")
+            }
+        }
+    }
+
+    fun announceBrowserEntry(entry: EnvironmentFileBrowser.Entry) {
+        if (entry.isParent) {
+            speak("Thư mục cha")
+        } else if (entry.isFolder) {
+            speak("Thư mục ${entry.displayName}")
+        } else {
+            speak(entry.displayName.substringBeforeLast('.'))
+        }
+    }
+
+    fun openBrowserFolder(folderKey: String?, announceTitle: Boolean) {
+        scope.launch {
+            val (title, items) = withContext(Dispatchers.IO) {
+                EnvironmentFileBrowser.listEntries(context, folderKey)
+            }
+            browserFolderKey = folderKey
+            browserTitle = title
+            browserEntries = items
+            focusedBrowserIdx = 0
+            menuState = EnvironmentMenuState.FILE_BROWSER
+            if (items.isEmpty()) {
+                speak("Không có tệp âm thanh nào.")
+            } else {
+                val first = items[0]
+                val firstLabel = when {
+                    first.isParent -> "Thư mục cha"
+                    first.isFolder -> "Thư mục ${first.displayName}"
+                    else -> first.displayName.substringBeforeLast('.')
+                }
+                if (announceTitle) {
+                    speak("$title. $firstLabel.")
+                } else {
+                    speak(firstLabel)
+                }
             }
         }
     }
@@ -398,7 +494,22 @@ fun InteractiveEnvironmentOverlay(
 
         if (hitWall) {
             vibrate(75L, 240)
-            sfx.playWallBump()
+            val impactX = when {
+                rawX > halfX -> next.x + 0.55f
+                rawX < -halfX -> next.x - 0.55f
+                else -> next.x
+            }
+            val impactY = when {
+                rawY > halfY -> next.y + 0.55f
+                rawY < -halfY -> next.y - 0.55f
+                else -> next.y
+            }
+            val impactZ = when {
+                rawZ > maxZ -> next.z + 0.55f
+                rawZ < minZ -> 0.10f
+                else -> next.z
+            }
+            player.play3dWallBump(impactX, impactY, impactZ)
             val wallLabel = when {
                 rawY > halfY -> if (safePreset.hasNorthWall) "Chạm tường Bắc" else "Chạm mép Bắc"
                 rawY < -halfY -> if (safePreset.hasSouthWall) "Chạm tường Nam" else "Chạm mép Nam"
@@ -411,9 +522,9 @@ fun InteractiveEnvironmentOverlay(
         } else {
             vibrate(20L, 110)
             if (dz != 0f) {
-                sfx.playElevate(dz > 0f)
+                player.play3dElevate(next, dz > 0f)
             } else {
-                sfx.playFootstep(isSoftFloor)
+                player.play3dFootstep(next, isSoftFloor)
             }
             val nearby = if (heldDeviceId == null) player.findNearestDevice(next.x, next.y, next.z, 0.75f) else null
             if (nearby != null && nearby.id != lastNearbyDeviceId) {
@@ -516,7 +627,7 @@ fun InteractiveEnvironmentOverlay(
                 deleteConfirmArmedForId = null
                 if (moved != null) {
                     vibrate(50L, 210)
-                    sfx.playDevicePlace()
+                    player.play3dDeviceCue(moved.x, moved.y, moved.z, isPickup = false)
                     speak("Đặt loa ${moved.slotIndex + 1} tại X ${formatCoord(moved.x)}, Y ${formatCoord(moved.y)}.")
                 }
             }
@@ -589,6 +700,54 @@ fun InteractiveEnvironmentOverlay(
                 EnvironmentGesture.EXIT_ENVIRONMENT -> closeMenuToRoom()
                 else -> Unit
             }
+        } else if (menuState == EnvironmentMenuState.FILE_BROWSER) {
+            val list = browserEntries
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    if (list.isNotEmpty()) {
+                        focusedBrowserIdx = (focusedBrowserIdx + 1) % list.size
+                        vibrate(20L, 110)
+                        sfx.playMenuTick()
+                        announceBrowserEntry(list[focusedBrowserIdx])
+                    }
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    if (list.isNotEmpty()) {
+                        focusedBrowserIdx = (focusedBrowserIdx - 1 + list.size) % list.size
+                        vibrate(20L, 110)
+                        sfx.playMenuTick()
+                        announceBrowserEntry(list[focusedBrowserIdx])
+                    }
+                }
+                EnvironmentGesture.EXIT_ENVIRONMENT -> {
+                    if (browserFolderKey != null) {
+                        vibrate(25L, 130)
+                        sfx.playMenuTick()
+                        openBrowserFolder(null, announceTitle = true)
+                    } else {
+                        closeMenuToRoom()
+                    }
+                }
+                else -> Unit
+            }
+        } else if (menuState == EnvironmentMenuState.SAVE_MENU) {
+            val options = SaveMenuOption.entries
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    focusedSaveOptionIdx = (focusedSaveOptionIdx + 1) % options.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(options[focusedSaveOptionIdx].labelVi)
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    focusedSaveOptionIdx = (focusedSaveOptionIdx - 1 + options.size) % options.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(options[focusedSaveOptionIdx].labelVi)
+                }
+                EnvironmentGesture.EXIT_ENVIRONMENT -> closeMenuToRoom()
+                else -> Unit
+            }
         } else if (menuState == EnvironmentMenuState.SPEAKER_DETAIL) {
             val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
             if (dev == null) {
@@ -650,6 +809,66 @@ fun InteractiveEnvironmentOverlay(
                 menuState = EnvironmentMenuState.SPEAKER_DETAIL
                 vibrate(35L, 160)
                 speak("Loa ${dev.slotIndex + 1}. ${describeSpeakerControl(dev, SpeakerControlItem.entries[0])}")
+            }
+            EnvironmentMenuState.FILE_BROWSER -> {
+                val list = browserEntries
+                if (list.isEmpty()) {
+                    closeMenuToRoom()
+                    return
+                }
+                val entry = list[focusedBrowserIdx.coerceIn(0, list.lastIndex)]
+                if (entry.isFolder) {
+                    vibrate(25L, 130)
+                    sfx.playMenuOpen()
+                    openBrowserFolder(if (entry.isParent) null else entry.folderKey, announceTitle = true)
+                } else {
+                    val chosenUri = entry.contentUri ?: return
+                    val displayName = entry.displayName.substringBeforeLast('.').ifBlank { "Loa" }
+                    val pos = listenerPose
+                    menuState = EnvironmentMenuState.ROOM
+                    isLoadingDevice = true
+                    vibrate(35L, 160)
+                    speak("Đang nạp $displayName.")
+                    scope.launch {
+                        val result = player.addDeviceAt(
+                            uri = chosenUri,
+                            displayName = displayName,
+                            x = pos.x,
+                            y = pos.y,
+                            z = pos.z,
+                            autoPlay = false,
+                        )
+                        isLoadingDevice = false
+                        result.onSuccess { dev ->
+                            vibrate(45L, 200)
+                            player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
+                            speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
+                        }.onFailure { err ->
+                            vibrate(90L, 255)
+                            sfx.playLimitError()
+                            speak(err.message ?: "Không nạp được tệp.")
+                        }
+                    }
+                }
+            }
+            EnvironmentMenuState.SAVE_MENU -> {
+                val option = SaveMenuOption.entries[focusedSaveOptionIdx.coerceIn(0, SaveMenuOption.entries.lastIndex)]
+                when (option) {
+                    SaveMenuOption.QUICK_SAVE -> {
+                        menuState = EnvironmentMenuState.ROOM
+                        vibrate(40L, 180)
+                        startExportWithName(null)
+                    }
+                    SaveMenuOption.MANUAL_NAME -> {
+                        menuState = EnvironmentMenuState.ROOM
+                        vibrate(35L, 160)
+                        sfx.playMenuOpen()
+                        saveFileNameInput = ""
+                        showSaveDialog = true
+                        speak("Nhập tên tệp.")
+                    }
+                    SaveMenuOption.CANCEL -> closeMenuToRoom()
+                }
             }
             EnvironmentMenuState.SPEAKER_DETAIL -> {
                 val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId } ?: run {
@@ -757,14 +976,20 @@ fun InteractiveEnvironmentOverlay(
 
             EnvironmentGesture.ADD_AUDIO_DEVICE -> {
                 if (isLoadingDevice) {
-                    speak("Đang nạp tệp trước đó, vui lòng chờ.")
+                    speak("Đang nạp tệp.")
                 } else if (placedDevices.size >= EnvironmentAudioPlayer.MAX_DEVICES) {
                     vibrate(80L, 240)
-                    speak("Đã đủ tối đa ${EnvironmentAudioPlayer.MAX_DEVICES} loa.")
+                    sfx.playLimitError()
+                    speak("Đã đủ ${EnvironmentAudioPlayer.MAX_DEVICES} loa.")
+                } else if (EnvironmentFileBrowser.hasAudioStoragePermission(context)) {
+                    vibrate(35L, 160)
+                    sfx.playMenuOpen()
+                    openBrowserFolder(EnvironmentFileBrowser.loadLastFolder(context), announceTitle = true)
                 } else {
                     vibrate(35L, 160)
-                    speak("Chọn tệp.")
-                    audioPickerLauncher.launch(arrayOf("audio/*", "video/*"))
+                    sfx.playMenuOpen()
+                    showStoragePermissionDialog = true
+                    speak("Cần cấp quyền truy cập tệp.")
                 }
             }
 
@@ -779,7 +1004,7 @@ fun InteractiveEnvironmentOverlay(
                     } else {
                         heldDeviceId = target.id
                         vibrate(40L, 180)
-                        sfx.playDevicePickup()
+                        player.play3dDeviceCue(target.x, target.y, target.z, isPickup = true)
                         speak("Nhấc loa ${target.slotIndex + 1}: ${target.displayName}.")
                     }
                 } else {
@@ -787,7 +1012,7 @@ fun InteractiveEnvironmentOverlay(
                     heldDeviceId = null
                     if (moved != null) {
                         vibrate(50L, 210)
-                        sfx.playDevicePlace()
+                        player.play3dDeviceCue(moved.x, moved.y, moved.z, isPickup = false)
                         speak("Đặt loa ${moved.slotIndex + 1} tại X ${formatCoord(moved.x)}, Y ${formatCoord(moved.y)}.")
                     } else {
                         speak("Không tìm thấy loa đang cầm.")
@@ -802,11 +1027,11 @@ fun InteractiveEnvironmentOverlay(
                     speak("Chưa có loa nào để lưu.")
                 } else {
                     player.pauseAll()
+                    focusedSaveOptionIdx = 0
+                    menuState = EnvironmentMenuState.SAVE_MENU
                     vibrate(40L, 180)
                     sfx.playMenuOpen()
-                    saveFileNameInput = ""
-                    showSaveDialog = true
-                    speak("Lưu tệp âm thanh.")
+                    speak("Lưu tệp. ${SaveMenuOption.entries[0].labelVi}.")
                 }
             }
 
@@ -844,7 +1069,7 @@ fun InteractiveEnvironmentOverlay(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         BackHandler {
-            if (touchExplorationEnabled && !showSaveDialog && !showGestureGuideDialog && !isExporting) {
+            if (touchExplorationEnabled && !showSaveDialog && !showGestureGuideDialog && !showStoragePermissionDialog && !isExporting) {
                 onExit()
             } else if (menuState != EnvironmentMenuState.ROOM) {
                 closeMenuToRoom()
@@ -995,6 +1220,8 @@ fun InteractiveEnvironmentOverlay(
                                     val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
                                     if (dev != null) "Loa ${dev.slotIndex + 1} · ${dev.displayName}" else "Điều khiển loa"
                                 }
+                                EnvironmentMenuState.FILE_BROWSER -> "Chọn tệp · $browserTitle"
+                                EnvironmentMenuState.SAVE_MENU -> "Lưu âm thanh 3D"
                             }
                             Text(
                                 text = modeTag,
@@ -1080,7 +1307,31 @@ fun InteractiveEnvironmentOverlay(
                                     .padding(vertical = 16.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
                             ) {
-                                if (menuState == EnvironmentMenuState.SPEAKER_LIST) {
+                                if (menuState == EnvironmentMenuState.FILE_BROWSER) {
+                                    val startIdx = (focusedBrowserIdx - 3).coerceAtLeast(0)
+                                    val endIdx = (startIdx + 7).coerceAtMost(browserEntries.size)
+                                    for (i in startIdx until endIdx) {
+                                        val entry = browserEntries[i]
+                                        val focused = i == focusedBrowserIdx
+                                        val prefix = if (entry.isFolder) "📁 " else "🎵 "
+                                        Text(
+                                            text = "${if (focused) "▶ " else "   "}$prefix${entry.displayName}",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (focused) Color(0xFF58A6FF) else Color(0xFF8B949E),
+                                        )
+                                    }
+                                } else if (menuState == EnvironmentMenuState.SAVE_MENU) {
+                                    SaveMenuOption.entries.forEachIndexed { idx, opt ->
+                                        val focused = idx == focusedSaveOptionIdx
+                                        Text(
+                                            text = "${if (focused) "▶ " else "   "}${opt.labelVi}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (focused) Color(0xFF58A6FF) else Color(0xFF8B949E),
+                                        )
+                                    }
+                                } else if (menuState == EnvironmentMenuState.SPEAKER_LIST) {
                                     placedDevices.forEachIndexed { idx, dev ->
                                         val focused = idx == focusedSpeakerListIdx
                                         Text(
@@ -1141,7 +1392,13 @@ fun InteractiveEnvironmentOverlay(
                     title = { Text("Lưu âm thanh 3D") },
                     text = {
                         Column(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
+                                    showSaveDialog = false
+                                    sfx.playMenuClose()
+                                    speak("Về phòng.")
+                                },
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
@@ -1161,37 +1418,43 @@ fun InteractiveEnvironmentOverlay(
                         }
                     },
                     confirmButton = {
-                        TextButton(
-                            onClick = {
-                                val chosenName = saveFileNameInput
-                                showSaveDialog = false
-                                isExporting = true
-                                exportProgress = 0f
-                                scope.launch {
-                                    val result = EnvironmentAudioExporter.exportFromListenerPose(
-                                        context = context,
-                                        preset = safePreset,
-                                        listenerPose = listenerPose,
-                                        devices = placedDevices,
-                                        customFileName = chosenName,
-                                        onProgress = { exportProgress = it },
-                                    )
-                                    isExporting = false
-                                    result.onSuccess { res ->
-                                        sfx.playDevicePlace()
-                                        Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
-                                        speak("Đã lưu ${res.savedDisplayName}.")
-                                    }.onFailure { err ->
-                                        sfx.playLimitError()
-                                        Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
-                                        speak(err.message ?: "Lưu thất bại.")
-                                    }
-                                }
-                            },
-                        ) { Text("Lưu") }
+                        TextButton(onClick = { startExportWithName(saveFileNameInput) }) { Text("Lưu") }
                     },
                     dismissButton = {
                         TextButton(onClick = { showSaveDialog = false }) { Text("Hủy") }
+                    },
+                )
+            }
+
+            if (showStoragePermissionDialog) {
+                AlertDialog(
+                    onDismissRequest = { showStoragePermissionDialog = false },
+                    title = { Text("Cần quyền truy cập tệp") },
+                    text = {
+                        Text(
+                            "Cấp quyền truy cập tệp một lần để duyệt thư mục và chọn nhạc trực tiếp trong môi trường 3D mà không cần bật tắt TalkBack.",
+                            modifier = Modifier.swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
+                                showStoragePermissionDialog = false
+                                sfx.playMenuClose()
+                                speak("Về phòng.")
+                            },
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showStoragePermissionDialog = false
+                                audioPermissionLauncher.launch(EnvironmentFileBrowser.requiredAudioPermission())
+                            },
+                        ) { Text("Cấp quyền") }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                showStoragePermissionDialog = false
+                                audioPickerLauncher.launch(arrayOf("audio/*", "video/*"))
+                            },
+                        ) { Text("Bộ chọn hệ thống") }
                     },
                 )
             }
@@ -1225,7 +1488,7 @@ fun InteractiveEnvironmentOverlay(
                         "Vuốt sang phải một ngón tay: Đi về phía Đông",
                         "Vuốt xuống rồi lên một ngón tay: Nâng độ cao Z",
                         "Vuốt lên rồi xuống một ngón tay: Hạ độ cao Z",
-                        "Vuốt xuống rồi sang trái một ngón tay: Đọc tọa độ hiện tại, hoặc quay về phòng khi đang trong menu",
+                        "Vuốt xuống rồi sang trái một ngón tay: Đọc tọa độ trong phòng, hoặc thoát ra ngoài ở mọi màn hình con",
                         "Vuốt xuống rồi sang phải một ngón tay: Đọc tổng quan môi trường",
                         "Vuốt lên rồi sang phải một ngón tay: Đổi cỡ bước 0,5 mét hoặc 1 mét",
                         "Vuốt lên rồi sang trái một ngón tay: Thoát môi trường, hoặc quay lại danh sách loa",
@@ -1245,6 +1508,11 @@ fun InteractiveEnvironmentOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
+                                    showGestureGuideDialog = false
+                                    sfx.playMenuClose()
+                                    speak("Về phòng.")
+                                }
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -1284,4 +1552,43 @@ private fun formatTimeVi(seconds: Float): String {
     val mins = total / 60
     val secs = total % 60
     return if (mins > 0) "$mins phút $secs giây" else "$secs giây"
+}
+
+/**
+ * Universal sub-screen exit gesture: single-finger swipe Down then Left (↓←) exits back out.
+ */
+private fun Modifier.swipeDownLeftToExit(
+    minFirstLegPx: Float,
+    minSecondLegPx: Float,
+    onExit: () -> Unit,
+): Modifier = pointerInput(minFirstLegPx, minSecondLegPx) {
+    awaitPointerEventScope {
+        while (true) {
+            var event = awaitPointerEvent()
+            val down = event.changes.filter { it.pressed }
+            if (down.size != 1) continue
+            val path = ArrayList<GesturePoint>(48)
+            path.add(GesturePoint(down.first().position.x, down.first().position.y))
+            var multiTouch = false
+            while (true) {
+                event = awaitPointerEvent()
+                val active = event.changes.filter { it.pressed }
+                if (active.size > 1) multiTouch = true
+                if (!multiTouch && active.size == 1) {
+                    path.add(GesturePoint(active.first().position.x, active.first().position.y))
+                }
+                if (active.isEmpty()) break
+            }
+            if (!multiTouch) {
+                val g = EnvironmentGestureClassifier.classifySingleFinger(
+                    points = path,
+                    minFirstLegPx = minFirstLegPx,
+                    minSecondLegPx = minSecondLegPx,
+                )
+                if (g == EnvironmentGesture.READ_COORDINATES) {
+                    onExit()
+                }
+            }
+        }
+    }
 }

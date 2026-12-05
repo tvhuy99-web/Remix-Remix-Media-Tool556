@@ -116,9 +116,10 @@ jobs:
           test -x "$APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | tee "$RUNNER_TEMP/apk-signature.txt"
           expected=14c8ef5fa666b2875bce42e6a18cd0781095ceb1ef627b2194c93bc436a7bac7
-          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-signature.txt")
+          grep -Eq '^Number of signers: 1$' "$RUNNER_TEMP/apk-signature.txt"
+          actual=$(sed -n 's/^.*certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-signature.txt" | head -n 1)
           test "$actual" = "$expected"
-          test "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signature.txt")" = 1
+          test "$(grep -c 'certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signature.txt")" = 1
 
       - name: Upload installable Release APK artifact
         uses: actions/upload-artifact@v4

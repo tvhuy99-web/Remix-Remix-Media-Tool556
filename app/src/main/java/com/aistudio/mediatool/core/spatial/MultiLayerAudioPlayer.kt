@@ -353,7 +353,6 @@ class MultiLayerAudioPlayer(
             var appliedCustomPoses = customSpeakerPoses.get()
             var appliedYaw = 0f
             var appliedPitch = 0f
-            var activeSofa = appliedConfig.customSofaPath
             var activeEqPreset = appliedConfig.headphoneEqPreset
             var activeEqPath = appliedConfig.customEqPath
             var activeBassBoostDb = appliedConfig.bassBoostDb
@@ -373,11 +372,10 @@ class MultiLayerAudioPlayer(
             var nativeSession: MultiSpatialSessionHandle? = null
             val files = mutableListOf<RandomAccessFile>()
             try {
-                var activeSession = RealtimeSpatialBridge.createMultiSession(
+                val activeSession = RealtimeSpatialBridge.createMultiSession(
                     sampleRate = SAMPLE_RATE,
                     numObjects = numObjects,
                     frameSize = BLOCK_FRAMES,
-                    sofaPath = activeSofa,
                 )
                 nativeSession = activeSession
 
@@ -447,25 +445,7 @@ class MultiLayerAudioPlayer(
                     val target = desiredConfig.get()
                     val targetCustom = customSpeakerPoses.get()
                     if (target != appliedConfig || targetCustom != appliedCustomPoses) {
-                        if (target.customSofaPath != activeSofa) {
-                            activeSession.close()
-                            nativeSession = null
-                            activeSofa = target.customSofaPath
-                            activeSession = RealtimeSpatialBridge.createMultiSession(
-                                sampleRate = SAMPLE_RATE,
-                                numObjects = numObjects,
-                                frameSize = BLOCK_FRAMES,
-                                sofaPath = activeSofa,
-                            )
-                            nativeSession = activeSession
-                            pushAllParams(target, targetCustom)
-                            activeEqPreset = target.headphoneEqPreset
-                            activeEqPath = target.customEqPath
-                            activeBassBoostDb = target.bassBoostDb
-                            activeTrebleBoostDb = target.trebleBoostDb
-                            activeSpeed = target.playbackSpeed
-                            activePitch = target.pitchSemitones
-                        } else {
+                        run {
                             activeSession.updateGlobal(target)
                             tracks.forEachIndexed { idx, _ ->
                                 activeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))

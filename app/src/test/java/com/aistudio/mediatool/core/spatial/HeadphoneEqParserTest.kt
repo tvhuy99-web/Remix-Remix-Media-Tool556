@@ -35,6 +35,33 @@ class HeadphoneEqParserTest {
     }
 
     @Test
+    fun capsAutoEqBandsAtTenAndDefaultsMissingQ() {
+        val lines = buildString {
+            appendLine("Preamp: -2.0 dB")
+            for (i in 1..14) {
+                appendLine("Filter $i: ON PK Fc ${100 * i} Hz Gain 1.5 dB")
+            }
+        }
+        val profile = HeadphoneEqParser.parse(lines)
+        assertEquals(10, profile.bands.size)
+        assertTrue(profile.bands.all { it.q > 0f && it.q.isFinite() })
+    }
+
+    @Test
+    fun resolveWithToneAddsBassAndTrebleShelvesWithoutExceedingNativeLimit() {
+        val profile = HeadphoneEqParser.resolveWithTone(
+            preset = HeadphoneEqPreset.HARMAN_IEM,
+            customEqPath = null,
+            bassBoostDb = 4.5f,
+            trebleBoostDb = -2.5f,
+        )
+        assertTrue(profile.isActive)
+        assertTrue(profile.bands.size <= 12)
+        assertTrue(profile.bands.any { it.type == EqFilterType.LOW_SHELF && it.gainDb > 0f })
+        assertTrue(profile.bands.any { it.type == EqFilterType.HIGH_SHELF && it.gainDb < 0f })
+    }
+
+    @Test
     fun offPresetProducesInactiveEmptyProfile() {
         val profile = HeadphoneEqParser.resolve(HeadphoneEqPreset.OFF, null)
         assertFalse(profile.isActive)

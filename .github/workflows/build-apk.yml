@@ -54,7 +54,6 @@ jobs:
       - name: Inspect app-debug APK
         run: |
           python3 scripts/inspect_apks.py app/build/outputs/apk/debug/app-debug.apk
-          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a/libphonon.so'
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a/libmediatool_spatial.so'
 
       - name: Verify APK signature

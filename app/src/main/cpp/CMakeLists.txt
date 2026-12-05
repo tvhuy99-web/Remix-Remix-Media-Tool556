@@ -31,17 +31,33 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(openal_soft)
 
-add_library(phonon SHARED IMPORTED)
-set_target_properties(
-    phonon
-    PROPERTIES
-    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libphonon.so"
+add_library(
+    pffft
+    STATIC
+    third_party/pffft/src/pffft.c
+    third_party/pffft/src/pffft_common.c
+)
+target_include_directories(
+    pffft
+    PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pffft/include/pffft"
+    PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pffft/src"
+)
+target_compile_definitions(
+    pffft
+    PRIVATE
+    PFFFT_COMMON_NO_DOUBLE
+)
+target_compile_options(
+    pffft
+    PRIVATE
+    -O3
 )
 
 add_library(
     mediatool_spatial
     SHARED
-    spatial_audio_jni.cpp
     realtime_spatial_jni.cpp
     multi_object_spatial_jni.cpp
 )
@@ -56,7 +72,6 @@ target_compile_definitions(
 target_include_directories(
     mediatool_spatial
     PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steam_audio/include"
     "${openal_soft_SOURCE_DIR}/include"
 )
 
@@ -74,7 +89,7 @@ target_link_libraries(
     mediatool_spatial
     PRIVATE
     OpenAL
-    phonon
+    pffft
     android
     log
 )

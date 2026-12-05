@@ -44,7 +44,6 @@ class SpatialAudioProcessor(
 
     private var appliedConfig: SoundstageConfig = initialConfig.normalized()
     private var activeSampleRate: Int = 0
-    private var activeSofaPath: String? = null
     private var activeBrirPath: String? = null
     private var activeEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF
     private var activeEqPath: String? = null
@@ -269,12 +268,11 @@ class SpatialAudioProcessor(
         val resolvedBrir = assets.brirPath
         if (session != null &&
             activeSampleRate == sampleRate &&
-            activeSofaPath == target.customSofaPath &&
             activeBrirPath == resolvedBrir
         ) {
             return
         }
-        val attemptKey = "$sampleRate|${target.customSofaPath}|$resolvedBrir"
+        val attemptKey = "$sampleRate|$resolvedBrir"
         if (session == null && failedSessionKey == attemptKey) {
             return
         }
@@ -283,7 +281,6 @@ class SpatialAudioProcessor(
             val created = RealtimeSpatialBridge.createSession(
                 sampleRate = sampleRate,
                 frameSize = blockFrames,
-                sofaPath = target.customSofaPath,
                 brirPath = resolvedBrir,
             )
             created.updateParams(target)
@@ -293,7 +290,6 @@ class SpatialAudioProcessor(
             appliedYawDeg = 0f
             appliedPitchDeg = 0f
             activeSampleRate = sampleRate
-            activeSofaPath = target.customSofaPath
             activeBrirPath = resolvedBrir
             activeEqPreset = target.headphoneEqPreset
             activeEqPath = target.customEqPath
@@ -320,7 +316,7 @@ class SpatialAudioProcessor(
         val assets = getOrResolveAssets(target)
         val resolvedBrir = assets.brirPath
         val sampleRate = inputAudioFormat.sampleRate
-        if (sampleRate > 0 && (sampleRate != activeSampleRate || target.customSofaPath != activeSofaPath || resolvedBrir != activeBrirPath)) {
+        if (sampleRate > 0 && (sampleRate != activeSampleRate || resolvedBrir != activeBrirPath)) {
             ensureSession()
             return
         }
@@ -351,7 +347,6 @@ class SpatialAudioProcessor(
         session?.close()
         session = null
         activeSampleRate = 0
-        activeSofaPath = null
         activeBrirPath = null
         failedSessionKey = null
     }

@@ -71,15 +71,21 @@ class HeadTrackingController(
             hasReference = true
         }
         val relYaw = wrapAngleDeg(rawYawDeg - refYawDeg)
-        val relPitch = (rawPitchDeg - refPitchDeg).coerceIn(-45f, 45f)
+        val relPitch = clampPitchDeg(rawPitchDeg - refPitchDeg)
         onOrientationChanged(relYaw, relPitch)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun wrapAngleDeg(deg: Float): Float {
-        var wrapped = (deg + 180f) % 360f
-        if (wrapped < 0f) wrapped += 360f
-        return wrapped - 180f
+    companion object {
+        internal fun wrapAngleDeg(deg: Float): Float {
+            if (!deg.isFinite()) return 0f
+            var wrapped = (deg + 180f) % 360f
+            if (wrapped < 0f) wrapped += 360f
+            return wrapped - 180f
+        }
+
+        internal fun clampPitchDeg(deg: Float): Float =
+            if (deg.isFinite()) deg.coerceIn(-45f, 45f) else 0f
     }
 }

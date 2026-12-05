@@ -18,3 +18,7 @@ Các model được tải khi chạy và không nằm trong kho mã nguồn.
 - **TH Köln KU100 HRTF** — TH Köln (Bernschütz), CC BY-SA 3.0.
 - **FABIAN HRTF (TU Berlin)** — TU Berlin (Brinkmann et al., JAES 2017), CC BY 4.0.
 - **Synthetic Binaural Room** — M0Rf30/easyeffects-presets (MIT).
+
+## PFFFT (Pretty Fast FFT)
+- Source: https://github.com/marton78/pffft (derived from Julien Pommier's PFFFT)
+- License: BSD-like (see `app/src/main/cpp/third_party/pffft/LICENSE.txt`)

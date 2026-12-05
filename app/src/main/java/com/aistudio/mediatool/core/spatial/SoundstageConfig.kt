@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
 import java.io.File
+import java.util.zip.GZIPInputStream
 import kotlin.math.pow
 
 enum class SoundstageMode(val label: String) {
@@ -474,16 +475,64 @@ object BrirAssetStore {
         return BrirRoomStore.resolveFile(context, firstRoom)?.absolutePath
     }
 
+    // Bump when bundled BRIR assets change so upgraded apps refresh materialized WAVs.
+    private const val BUNDLED_BRIR_REVISION = 2
+
     internal fun materializeBundledBrir(context: Context, assetFileName: String): File? = runCatching {
-        val dir = File(context.filesDir, "brir_bundled").apply { mkdirs() }
+        val dir = File(context.filesDir, "brir_bundled_v$BUNDLED_BRIR_REVISION").apply { mkdirs() }
         val target = File(dir, assetFileName)
         if (!target.isFile || target.length() == 0L) {
-            context.assets.open("brir/$assetFileName").use { input ->
-                target.outputStream().use(input::copyTo)
+            val tmp = File(dir, "$assetFileName.tmp")
+            val extracted = runCatching {
+                GZIPInputStream(context.assets.open("brir/$assetFileName.gz")).use { input ->
+                    tmp.outputStream().use(input::copyTo)
+                }
+                true
+            }.getOrElse {
+                context.assets.open("brir/$assetFileName").use { input ->
+                    tmp.outputStream().use(input::copyTo)
+                }
+                true
+            }
+            if (extracted && tmp.isFile && tmp.length() > 0L) {
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            } else {
+                tmp.delete()
             }
         }
         target.takeIf { it.isFile && it.length() > 0L }
     }.getOrNull()
+
+    fun cleanOrphanedSpatialCaches(context: Context, maxAgeMs: Long = 2L * 60L * 60L * 1000L) {
+        runCatching {
+            val app = context.applicationContext
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            val prefixes = listOf(
+                "soundstage_export_",
+                "soundstage_multi_export_",
+                "soundstage_speakers_export_",
+                "soundstage_multilayer_",
+                "soundstage_speakers_",
+                "spatial_",
+            )
+            app.cacheDir.listFiles()?.forEach { entry ->
+                if (entry.isDirectory &&
+                    prefixes.any { entry.name.startsWith(it) } &&
+                    entry.lastModified() < cutoff
+                ) {
+                    entry.deleteRecursively()
+                }
+            }
+            // Remove legacy v1 unpacked BRIR directory after upgrading to v2 (4-ch Lecture Hall)
+            val legacyDir = File(app.filesDir, "brir_bundled")
+            if (legacyDir.isDirectory) {
+                legacyDir.deleteRecursively()
+            }
+        }
+    }
 }
 
 object SoundstagePreferences {

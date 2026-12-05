@@ -101,7 +101,7 @@ import com.aistudio.mediatool.core.spatial.SpeakerPositionPreset
 import com.aistudio.mediatool.core.spatial.SpatialAuxEffect
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
 import com.aistudio.mediatool.core.spatial.SoundstageMotionMode
-import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
+import com.aistudio.mediatool.ui.components.AccessibleValueSlider
 import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import com.aistudio.mediatool.ui.components.CompactDropdown
 import com.aistudio.mediatool.ui.components.MediaInputCard
@@ -195,7 +195,10 @@ fun SpatialSoundstageScreen(
     val useMultiPlayer = isMultiReady || isSpeakerReady
     val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
 
-    fun updateConfig(next: SoundstageConfig) {
+    fun updateConfig(next: SoundstageConfig, fromPreset: Boolean = false) {
+        if (!fromPreset) {
+            selectedPresetId = null
+        }
         vm.updateConfig(next)
     }
 
@@ -774,7 +777,7 @@ fun SpatialSoundstageScreen(
                     AccessibleSwitchRow(
                         checked = config.preserveBass,
                         onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                        text = "Giữ Bass gốc",
+                        label = "Giữ Bass gốc",
                     )
 
                     CompactDropdown(
@@ -790,7 +793,7 @@ fun SpatialSoundstageScreen(
                     AccessibleSwitchRow(
                         checked = config.autoPlayOnSelect,
                         onCheckedChange = { updateConfig(config.copy(autoPlayOnSelect = it)) },
-                        text = "Tự động phát khi chọn tệp",
+                        label = "Tự động phát khi chọn tệp",
                     )
 
                     OutlinedButton(
@@ -881,11 +884,16 @@ fun SpatialSoundstageScreen(
                     ) {
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
-                    AccessibleSwitchRow(
-                        checked = config.brirSurroundUpmix,
-                        onCheckedChange = { updateConfig(config.copy(brirSurroundUpmix = it)) },
-                        text = "Mở rộng vòm 7.1 (14 kênh cho nhạc Stereo)",
-                    )
+                    val selectedBrirChannels = remember(activeBrirRoom?.id, activeBrirRoom?.filePath) {
+                        BrirRoomStore.getChannelCount(context, activeBrirRoom)
+                    }
+                    if (selectedBrirChannels >= 14) {
+                        AccessibleSwitchRow(
+                            label = "Mở rộng vòm 7.1 (14 kênh cho nhạc Stereo)",
+                            checked = config.brirSurroundUpmix,
+                            onCheckedChange = { updateConfig(config.copy(brirSurroundUpmix = it)) },
+                        )
+                    }
                 } else {
                     val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
                     OutlinedButton(
@@ -940,39 +948,45 @@ fun SpatialSoundstageScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        AccessibleSliderColumn(
-                            label = "Trái / Phải: ${formatSignedDeg(pose.azimuthDeg)}",
+                        AccessibleValueSlider(
+                            label = "Trái / Phải",
+                            valueDescription = "${formatSignedDeg(pose.azimuthDeg)}",
                             value = pose.azimuthDeg,
                             onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(azimuthDeg = v)) } },
                             valueRange = -180f..180f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Chiều cao: ${formatSignedDeg(pose.elevationDeg)}",
+                        AccessibleValueSlider(
+                            label = "Chiều cao",
+                            valueDescription = "${formatSignedDeg(pose.elevationDeg)}",
                             value = pose.elevationDeg,
                             onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(elevationDeg = v)) } },
                             valueRange = -60f..90f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Khoảng cách: ${String.format(Locale.US, "%.1f", pose.distanceM)} m",
+                        AccessibleValueSlider(
+                            label = "Khoảng cách",
+                            valueDescription = "${String.format(Locale.US, "%.1f", pose.distanceM)} m",
                             value = pose.distanceM,
                             onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(distanceM = v)) } },
                             valueRange = 0.8f..5.0f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Độ rộng loa: ${pose.widthPercent.roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Độ rộng loa",
+                            valueDescription = "${pose.widthPercent.roundToInt()}%",
                             value = pose.widthPercent,
                             onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(widthPercent = v)) } },
                             valueRange = 0f..150f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Âm lượng: ${formatSignedDb(pose.gainDb)}",
+                        AccessibleValueSlider(
+                            label = "Âm lượng",
+                            valueDescription = "${formatSignedDb(pose.gainDb)}",
                             value = pose.gainDb,
                             onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(gainDb = v)) } },
                             valueRange = -12f..6f,
                         )
                         if (config.roomPreset != AcousticRoomPreset.OFF) {
-                            AccessibleSliderColumn(
-                                label = "Độ vang loa: ${(pose.reverbSend * 100f).roundToInt()}%",
+                            AccessibleValueSlider(
+                                label = "Độ vang loa",
+                                valueDescription = "${(pose.reverbSend * 100f).roundToInt()}%",
                                 value = pose.reverbSend,
                                 onValueChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(reverbSend = v)) } },
                                 valueRange = 0f..1f,
@@ -985,20 +999,20 @@ fun SpatialSoundstageScreen(
                             AccessibleSwitchRow(
                                 checked = pose.muted,
                                 onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(muted = v)) } },
-                                text = "Tắt tiếng",
+                                label = "Tắt tiếng",
                                 modifier = Modifier.weight(1f),
                             )
                             AccessibleSwitchRow(
                                 checked = pose.solo,
                                 onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(solo = v)) } },
-                                text = "Nghe riêng",
+                                label = "Nghe riêng",
                                 modifier = Modifier.weight(1f),
                             )
                         }
                         AccessibleSwitchRow(
                             checked = pose.loop,
                             onCheckedChange = { v -> updateSelectedSpeaker { it.copy(pose = it.pose.copy(loop = v)) } },
-                            text = "Lặp lại đến hết bài",
+                            label = "Lặp lại đến hết bài",
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1071,39 +1085,45 @@ fun SpatialSoundstageScreen(
                             onSelected = { idx -> vm.selectedLayer.value = loadedLayers[idx] },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        AccessibleSliderColumn(
-                            label = "Độ rộng: ${pose.widthPercent.roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Độ rộng",
+                            valueDescription = "${pose.widthPercent.roundToInt()}%",
                             value = pose.widthPercent,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(widthPercent = it))) },
                             valueRange = 0f..150f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Chiều cao: ${formatSignedDeg(pose.elevationDeg)}",
+                        AccessibleValueSlider(
+                            label = "Chiều cao",
+                            valueDescription = "${formatSignedDeg(pose.elevationDeg)}",
                             value = pose.elevationDeg,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(elevationDeg = it))) },
                             valueRange = -45f..45f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Trái / Phải: ${formatSignedDeg(pose.azimuthDeg)}",
+                        AccessibleValueSlider(
+                            label = "Trái / Phải",
+                            valueDescription = "${formatSignedDeg(pose.azimuthDeg)}",
                             value = pose.azimuthDeg,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(azimuthDeg = it))) },
                             valueRange = -90f..90f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Khoảng cách: ${String.format(Locale.US, "%.1f", pose.distanceM)} m",
+                        AccessibleValueSlider(
+                            label = "Khoảng cách",
+                            valueDescription = "${String.format(Locale.US, "%.1f", pose.distanceM)} m",
                             value = pose.distanceM,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(distanceM = it))) },
                             valueRange = 0.8f..5.0f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Âm lượng: ${formatSignedDb(pose.gainDb)}",
+                        AccessibleValueSlider(
+                            label = "Âm lượng",
+                            valueDescription = "${formatSignedDb(pose.gainDb)}",
                             value = pose.gainDb,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(gainDb = it))) },
                             valueRange = -12f..6f,
                         )
                         if (config.roomPreset != AcousticRoomPreset.OFF) {
-                            AccessibleSliderColumn(
-                                label = "Độ vang lớp: ${(pose.reverbSend * 100f).roundToInt()}%",
+                            AccessibleValueSlider(
+                                label = "Độ vang lớp",
+                                valueDescription = "${(pose.reverbSend * 100f).roundToInt()}%",
                                 value = pose.reverbSend,
                                 onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(reverbSend = it))) },
                                 valueRange = 0f..1f,
@@ -1116,54 +1136,60 @@ fun SpatialSoundstageScreen(
                             AccessibleSwitchRow(
                                 checked = pose.muted,
                                 onCheckedChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(muted = it))) },
-                                text = "Tắt tiếng",
+                                label = "Tắt tiếng",
                                 modifier = Modifier.weight(1f),
                             )
                             AccessibleSwitchRow(
                                 checked = pose.solo,
                                 onCheckedChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(solo = it))) },
-                                text = "Nghe riêng",
+                                label = "Nghe riêng",
                                 modifier = Modifier.weight(1f),
                             )
                         }
                     }
                 } else if (!isBrirActive) {
-                    AccessibleSliderColumn(
-                        label = "Độ rộng: ${config.widthPercent.roundToInt()}%",
+                    AccessibleValueSlider(
+                        label = "Độ rộng",
+                        valueDescription = "${config.widthPercent.roundToInt()}%",
                         value = config.widthPercent,
                         onValueChange = { updateConfig(config.copy(widthPercent = it)) },
                         valueRange = 0f..150f,
                     )
-                    AccessibleSliderColumn(
-                        label = "Chiều cao: ${formatSignedDeg(config.elevationDeg)}",
+                    AccessibleValueSlider(
+                        label = "Chiều cao",
+                        valueDescription = "${formatSignedDeg(config.elevationDeg)}",
                         value = config.elevationDeg,
                         onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
                         valueRange = -45f..45f,
                     )
-                    AccessibleSliderColumn(
-                        label = "Trái / Phải: ${formatSignedDeg(config.azimuthDeg)}",
+                    AccessibleValueSlider(
+                        label = "Trái / Phải",
+                        valueDescription = "${formatSignedDeg(config.azimuthDeg)}",
                         value = config.azimuthDeg,
                         onValueChange = { updateConfig(config.copy(azimuthDeg = it)) },
                         valueRange = -90f..90f,
                     )
-                    AccessibleSliderColumn(
-                        label = "Khoảng cách: ${String.format(Locale.US, "%.1f", config.distanceM)} m",
+                    AccessibleValueSlider(
+                        label = "Khoảng cách",
+                        valueDescription = "${String.format(Locale.US, "%.1f", config.distanceM)} m",
                         value = config.distanceM,
                         onValueChange = { updateConfig(config.copy(distanceM = it)) },
                         valueRange = 0.8f..5.0f,
                     )
                 }
                 if (!isBrirActive) {
-                    AccessibleSliderColumn(
-                        label = "Độ dày nguồn âm: ${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
+                    AccessibleValueSlider(
+                        label = "Độ dày nguồn âm",
+                        valueDescription = "${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
                         value = config.sourceRadiusM,
                         onValueChange = { updateConfig(config.copy(sourceRadiusM = it)) },
                         valueRange = 0f..1.5f,
                     )
                     if (config.motionMode == SoundstageMotionMode.ORBIT_360 || config.motionMode == SoundstageMotionMode.SWAY_FRONT) {
                         val cycleSec = (1f / config.motionSpeedHz.coerceAtLeast(0.02f))
-                        AccessibleSliderColumn(
-                            label = "Tốc độ chuyển động (${config.motionMode.label}): ${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
+                        AccessibleValueSlider(
+                            label = "Tốc độ chuyển động (${config.motionMode.label})",
+                            valueDescription = "${String.format(Locale.US, "%.1f", cycleSec)} giây/vòng",
                             value = config.motionSpeedHz,
                             onValueChange = { updateConfig(config.copy(motionSpeedHz = it)) },
                             valueRange = 0.02f..0.35f,
@@ -1183,26 +1209,31 @@ fun SpatialSoundstageScreen(
             ToolSectionCard(title = "Tốc độ, tông & âm sắc") {
                 val semiRounded = config.pitchSemitones.roundToInt()
                 val semiText = if (semiRounded > 0) "+$semiRounded nửa cung" else "$semiRounded nửa cung"
-                AccessibleSliderColumn(
-                    label = "Tông nhạc: $semiText",
+                AccessibleValueSlider(
+                    label = "Tông nhạc",
+                    valueDescription = "$semiText",
                     value = config.pitchSemitones,
                     onValueChange = { updateConfig(config.copy(pitchSemitones = it.roundToInt().toFloat())) },
                     valueRange = -12f..12f,
+                    steps = 23,
                 )
-                AccessibleSliderColumn(
-                    label = "Tốc độ: ${String.format(Locale.US, "%.2fx", config.playbackSpeed)}",
+                AccessibleValueSlider(
+                    label = "Tốc độ",
+                    valueDescription = "${String.format(Locale.US, "%.2fx", config.playbackSpeed)}",
                     value = config.playbackSpeed,
                     onValueChange = { updateConfig(config.copy(playbackSpeed = it)) },
                     valueRange = 0.5f..2.0f,
                 )
-                AccessibleSliderColumn(
-                    label = "Tăng Bass: ${formatSignedDb(config.bassBoostDb)}",
+                AccessibleValueSlider(
+                    label = "Tăng Bass",
+                    valueDescription = "${formatSignedDb(config.bassBoostDb)}",
                     value = config.bassBoostDb,
                     onValueChange = { updateConfig(config.copy(bassBoostDb = it)) },
                     valueRange = -6f..9f,
                 )
-                AccessibleSliderColumn(
-                    label = "Độ sáng (Treble): ${formatSignedDb(config.trebleBoostDb)}",
+                AccessibleValueSlider(
+                    label = "Độ sáng (Treble)",
+                    valueDescription = "${formatSignedDb(config.trebleBoostDb)}",
                     value = config.trebleBoostDb,
                     onValueChange = { updateConfig(config.copy(trebleBoostDb = it)) },
                     valueRange = -6f..6f,
@@ -1222,34 +1253,39 @@ fun SpatialSoundstageScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (config.roomPreset != AcousticRoomPreset.OFF) {
-                        AccessibleSliderColumn(
-                            label = "Độ vang: ${(config.roomWet * 100f).roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Độ vang",
+                            valueDescription = "${(config.roomWet * 100f).roundToInt()}%",
                             value = config.roomWet,
                             onValueChange = { updateConfig(config.copy(roomWet = it)) },
                             valueRange = 0f..1f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Thời gian ngân: ${String.format(Locale.US, "%.1fx", config.reverbDecayScale)}",
+                        AccessibleValueSlider(
+                            label = "Thời gian ngân",
+                            valueDescription = "${String.format(Locale.US, "%.1fx", config.reverbDecayScale)}",
                             value = config.reverbDecayScale,
                             onValueChange = { updateConfig(config.copy(reverbDecayScale = it)) },
                             valueRange = 0.4f..2.0f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Độ sáng phòng: ${(config.reverbBrightness * 100f).roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Độ sáng phòng",
+                            valueDescription = "${(config.reverbBrightness * 100f).roundToInt()}%",
                             value = config.reverbBrightness,
                             onValueChange = { updateConfig(config.copy(reverbBrightness = it)) },
                             valueRange = 0.2f..1.5f,
                         )
-                        AccessibleSliderColumn(
-                            label = "Độ nổi ngoài đầu: ${(config.externalization * 100f).roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Độ nổi ngoài đầu",
+                            valueDescription = "${(config.externalization * 100f).roundToInt()}%",
                             value = config.externalization,
                             onValueChange = { updateConfig(config.copy(externalization = it)) },
                             valueRange = 0f..1f,
                         )
                     }
                     if (config.auxEffect != SpatialAuxEffect.OFF) {
-                        AccessibleSliderColumn(
-                            label = "Mức ${config.auxEffect.label}: ${(config.auxEffectMix * 100f).roundToInt()}%",
+                        AccessibleValueSlider(
+                            label = "Mức ${config.auxEffect.label}",
+                            valueDescription = "${(config.auxEffectMix * 100f).roundToInt()}%",
                             value = config.auxEffectMix,
                             onValueChange = { updateConfig(config.copy(auxEffectMix = it)) },
                             valueRange = 0f..0.8f,
@@ -1293,7 +1329,7 @@ fun SpatialSoundstageScreen(
                                     onLongClickLabel = "Tùy chọn đổi tên, xóa, xuất, nhập cho ${preset.name}",
                                     onClick = {
                                         selectedPresetId = preset.id
-                                        updateConfig(preset.applyTo(config))
+                                        updateConfig(preset.applyTo(config), fromPreset = true)
                                         showPresetPickerDialog = false
                                     },
                                     onLongClick = {

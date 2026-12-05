@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.ml.StemEngineRouter
+import com.aistudio.mediatool.core.spatial.BrirAssetStore
 import com.aistudio.mediatool.core.spatial.BrirRoomStore
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
@@ -127,6 +128,7 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            BrirAssetStore.cleanOrphanedSpatialCaches(appContext)
             _presets.value = SoundstagePresetStore.loadAll(appContext)
             _brirRooms.value = BrirRoomStore.loadAll(appContext)
         }

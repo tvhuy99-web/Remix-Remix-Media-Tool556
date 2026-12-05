@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -90,30 +92,72 @@ class SoundstageExporter(
             }
             val speedPitchFilter = buildSpeedPitchAudioFilter(config)
             val decodeFilterArg = if (speedPitchFilter != null) "-af \"$speedPitchFilter\" " else ""
-            val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                "$decodeFilterArg-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
-            val decodeResult = runFfmpeg(decodeCmd)
-            require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
-                "Không thể giải mã tệp nguồn"
-            }
-            coroutineContext.ensureActive()
+            val decodePipe = runCatching { FFmpegKitConfig.registerNewFFmpegPipe(context) }.getOrNull()
+            if (decodePipe != null) {
+                emit(ExportState.Progress(0.35f))
+                MediaProcessingForegroundController.update(context, taskId, "Đang giải mã & render trực tiếp Không gian 3D")
+                val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
+                    "$decodeFilterArg-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"$decodePipe\""
+                try {
+                    coroutineScope {
+                        val decodeJob = async(Dispatchers.IO) { runFfmpeg(decodeCmd) }
+                        val renderJob = async(Dispatchers.IO) {
+                            try {
+                                RealtimeSpatialBridge.renderFile(
+                                    inputPcm = File(decodePipe),
+                                    outputPcm = renderedPcm,
+                                    config = config,
+                                    brirPath = brirPath,
+                                    inputChannels = decodeChannels,
+                                    sampleRate = 48_000,
+                                    frameSize = 1_024,
+                                    flushTail = !hasVideo,
+                                    isStreamingPipe = true,
+                                )
+                            } catch (err: IllegalStateException) {
+                                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                                throw err
+                            }
+                        }
+                        val decodeResult = decodeJob.await()
+                        if (!ReturnCode.isSuccess(decodeResult)) {
+                            RealtimeSpatialBridge.cancelActiveRender()
+                            renderJob.cancel()
+                            error("Không thể giải mã tệp nguồn")
+                        }
+                        renderJob.await()
+                    }
+                } finally {
+                    runCatching { FFmpegKitConfig.closeFFmpegPipe(decodePipe) }
+                }
+            } else {
+                val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
+                    "$decodeFilterArg-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+                val decodeResult = runFfmpeg(decodeCmd)
+                require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
+                    "Không thể giải mã tệp nguồn"
+                }
+                coroutineContext.ensureActive()
 
-            emit(ExportState.Progress(0.45f))
-            MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
-            try {
-                RealtimeSpatialBridge.renderFile(
-                    inputPcm = decodedPcm,
-                    outputPcm = renderedPcm,
-                    config = config,
-                    brirPath = brirPath,
-                    inputChannels = decodeChannels,
-                    sampleRate = 48_000,
-                    frameSize = 1_024,
-                    flushTail = !hasVideo,
-                )
-            } catch (err: IllegalStateException) {
-                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
-                throw err
+                emit(ExportState.Progress(0.45f))
+                MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
+                try {
+                    RealtimeSpatialBridge.renderFile(
+                        inputPcm = decodedPcm,
+                        outputPcm = renderedPcm,
+                        config = config,
+                        brirPath = brirPath,
+                        inputChannels = decodeChannels,
+                        sampleRate = 48_000,
+                        frameSize = 1_024,
+                        flushTail = !hasVideo,
+                    )
+                } catch (err: IllegalStateException) {
+                    if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                    throw err
+                } finally {
+                    decodedPcm.delete()
+                }
             }
             coroutineContext.ensureActive()
 
@@ -366,31 +410,7 @@ class SoundstageExporter(
         }
 
 
-    private fun buildSpeedPitchAudioFilter(config: SoundstageConfig): String? {
-        val v = config.normalized()
-        val speed = v.playbackSpeed.toDouble()
-        val pitch = v.pitchFactor().toDouble()
-        if (kotlin.math.abs(speed - 1.0) < 0.005 && kotlin.math.abs(pitch - 1.0) < 0.003) {
-            return null
-        }
-        val filters = mutableListOf<String>()
-        val pitchedRate = kotlin.math.round(48_000.0 * pitch).toInt().coerceAtLeast(8_000)
-        filters += "asetrate=$pitchedRate"
-        filters += "aresample=48000"
-        var remaining = (speed / pitch).coerceIn(0.25, 4.0)
-        while (remaining > 2.0) {
-            filters += "atempo=2.0"
-            remaining /= 2.0
-        }
-        while (remaining < 0.5) {
-            filters += "atempo=0.5"
-            remaining /= 0.5
-        }
-        if (kotlin.math.abs(remaining - 1.0) > 0.0005) {
-            filters += "atempo=${String.format(java.util.Locale.US, "%.5f", remaining)}"
-        }
-        return filters.joinToString(",")
-    }
+
 
     private fun probeAudioChannels(file: File): Int {
         val extractor = MediaExtractor()
@@ -411,7 +431,33 @@ class SoundstageExporter(
         }
     }
 
-    private companion object {
-        const val TAG = "SoundstageExporter"
+    companion object {
+        private const val TAG = "SoundstageExporter"
+
+        internal fun buildSpeedPitchAudioFilter(config: SoundstageConfig): String? {
+            val v = config.normalized()
+            val speed = v.playbackSpeed.toDouble()
+            val pitch = v.pitchFactor().toDouble()
+            if (kotlin.math.abs(speed - 1.0) < 0.005 && kotlin.math.abs(pitch - 1.0) < 0.003) {
+                return null
+            }
+            val filters = mutableListOf<String>()
+            val pitchedRate = kotlin.math.round(48_000.0 * pitch).toInt().coerceAtLeast(8_000)
+            filters += "asetrate=$pitchedRate"
+            filters += "aresample=48000"
+            var remaining = (speed / pitch).coerceIn(0.25, 4.0)
+            while (remaining > 2.0) {
+                filters += "atempo=2.0"
+                remaining /= 2.0
+            }
+            while (remaining < 0.5) {
+                filters += "atempo=0.5"
+                remaining /= 0.5
+            }
+            if (kotlin.math.abs(remaining - 1.0) > 0.0005) {
+                filters += "atempo=${String.format(java.util.Locale.US, "%.5f", remaining)}"
+            }
+            return filters.joinToString(",")
+        }
     }
 }

@@ -6,6 +6,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -155,6 +156,49 @@ object BrirRoomStore {
         return resolveFile(context, room)?.absolutePath
     }
 
+    private val channelCountCache = ConcurrentHashMap<String, Int>()
+    private val bundledSurroundAssets = setOf(
+        "ash_wdr_broadcast_hall.wav",
+        "ash_ilmenau_tv_hall.wav",
+        "ash_auditorium_berlin.wav",
+    )
+
+    fun getChannelCount(context: Context, room: SavedBrirRoom?): Int {
+        if (room == null) return 0
+        channelCountCache[room.id]?.let { return it }
+        val asset = room.assetFileName
+        if (asset != null) {
+            val ch = if (asset in bundledSurroundAssets) 14 else 4
+            channelCountCache[room.id] = ch
+            return ch
+        }
+        val file = room.filePath?.let(::File)?.takeIf { it.isFile && it.length() >= 44L } ?: return 4
+        val detected = runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val riff = ByteArray(12)
+                raf.readFully(riff)
+                if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF") return@use 4
+                val hdr = ByteArray(8)
+                while (raf.filePointer + 8L <= raf.length()) {
+                    raf.readFully(hdr)
+                    val id = String(hdr, 0, 4, Charsets.US_ASCII)
+                    val sz = ByteBuffer.wrap(hdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    if (id == "fmt " && sz >= 16L) {
+                        val fmt = ByteArray(16)
+                        raf.readFully(fmt)
+                        return@use ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN).getShort(2).toInt() and 0xFFFF
+                    }
+                    val next = raf.filePointer + sz + (sz and 1L)
+                    if (next > raf.length()) break
+                    raf.seek(next)
+                }
+                4
+            }
+        }.getOrDefault(4)
+        channelCountCache[room.id] = detected
+        return detected
+    }
+
     fun exportExtension(room: SavedBrirRoom): String {
         val raw = room.filePath ?: room.assetFileName ?: "wav"
         val ext = raw.substringAfterLast('.', "wav").lowercase()
@@ -187,7 +231,7 @@ object BrirRoomStore {
         }
     }
 
-    private fun validateWavFile(file: File) {
+    internal fun validateWavFile(file: File) {
         RandomAccessFile(file, "r").use { raf ->
             val riff = ByteArray(12)
             raf.readFully(riff)

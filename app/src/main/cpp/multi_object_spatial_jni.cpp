@@ -22,8 +22,8 @@ inline float clampF(float v, float lo, float hi, float fb) {
     return mediatool_openal::clampFinite(v, lo, hi, fb);
 }
 
-inline float softLimit(float s) {
-    return mediatool_openal::softLimitSample(s);
+inline float softLimit(float s, bool exportMode = false) {
+    return mediatool_openal::softLimitSample(s, exportMode);
 }
 
 std::string jstrToStd(JNIEnv* env, jstring s) {
@@ -51,7 +51,6 @@ struct MultiGlobalParams {
     int roomPreset = 1;
     float roomWet = 0.25f;
     bool preserveBass = true;
-    int hoaOrder = 2;
     float sourceRadiusM = 0.35f;
     float reverbDecayScale = 1.0f;
     float reverbBrightness = 1.0f;
@@ -72,13 +71,12 @@ public:
         int sampleRate,
         int frameSize,
         int numObjects,
-        const std::string& sofaPath,
-        bool /*asyncSim*/
+        bool asyncSim
     )
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
           numObjects_(std::max(1, std::min(kMaxObjects, numObjects))),
-          sofaPath_(sofaPath) {}
+          exportMode_(!asyncSim) {}
 
     ~MultiObjectSpatialSession() { destroy(); }
 
@@ -183,6 +181,7 @@ public:
         sumBassL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumBassR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         renderOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
+        limiter_.configure(sampleRate_, exportMode_);
 
         applyOpenAlParamsLocked();
         alSourcePlayv(numObjects_ * 2, sources_);
@@ -266,6 +265,7 @@ public:
         bassDelayL_.reset();
         bassDelayR_.reset();
         headphoneEq_.reset();
+        limiter_.reset();
         motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = global_.enabled ? 1.0f : 0.0f;
         bool anySolo = false;
@@ -530,8 +530,9 @@ private:
             float outL = sumDryL_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
             float outR = sumDryR_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
             headphoneEq_.processStereo(outL, outR);
-            outInterleaved[i * 2] = softLimit(outL);
-            outInterleaved[i * 2 + 1] = softLimit(outR);
+            limiter_.processStereo(outL, outR);
+            outInterleaved[i * 2] = outL;
+            outInterleaved[i * 2 + 1] = outR;
         }
     }
 
@@ -616,7 +617,7 @@ private:
     int sampleRate_;
     int frameSize_;
     int numObjects_;
-    std::string sofaPath_;
+    bool exportMode_ = false;
 
     std::mutex audioMutex_;
     bool initialized_ = false;
@@ -639,6 +640,7 @@ private:
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
     mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
+    mediatool_openal::LookaheadLimiter limiter_{};
 
     std::vector<float> sumDryL_, sumDryR_, sumBassL_, sumBassR_, renderOut_;
 
@@ -664,14 +666,13 @@ private:
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeCreateMultiSession(
-    JNIEnv* env,
+    JNIEnv*,
     jobject,
     jint sampleRate,
     jint frameSize,
-    jint numObjects,
-    jstring sofaPathJ
+    jint numObjects
 ) {
-    auto* session = new MultiObjectSpatialSession(sampleRate, frameSize, numObjects, jstrToStd(env, sofaPathJ), true);
+    auto* session = new MultiObjectSpatialSession(sampleRate, frameSize, numObjects, true);
     std::string err;
     if (!session->init(err)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "multi init failed: %s", err.c_str());
@@ -690,7 +691,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder,
     jfloat sourceRadiusM,
     jfloat reverbDecayScale,
     jfloat reverbBrightness,
@@ -706,7 +706,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateMulti
     p.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     p.roomWet = clampF(roomWet, 0.0f, 1.0f, 0.25f);
     p.preserveBass = (preserveBass == JNI_TRUE);
-    p.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
     p.sourceRadiusM = clampF(sourceRadiusM, 0.0f, 1.5f, 0.35f);
     p.reverbDecayScale = clampF(reverbDecayScale, 0.4f, 2.0f, 1.0f);
     p.reverbBrightness = clampF(reverbBrightness, 0.2f, 1.5f, 1.0f);
@@ -849,14 +848,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jobject,
     jobjectArray inputPathsJ,
     jstring outputPathJ,
-    jstring sofaPathJ,
     jint sampleRate,
     jint frameSize,
     jboolean enabled,
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder,
     jfloat sourceRadiusM,
     jfloat reverbDecayScale,
     jfloat reverbBrightness,
@@ -894,7 +891,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         env->DeleteLocalRef(s);
     }
 
-    MultiObjectSpatialSession session(sampleRate, frameSize, numObjects, jstrToStd(env, sofaPathJ), false);
+    MultiObjectSpatialSession session(sampleRate, frameSize, numObjects, false);
     std::string err;
     if (!session.init(err)) return JNI_FALSE;
 
@@ -903,7 +900,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     gp.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     gp.roomWet = clampF(roomWet, 0.0f, 1.0f, 0.25f);
     gp.preserveBass = (preserveBass == JNI_TRUE);
-    gp.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
     gp.sourceRadiusM = clampF(sourceRadiusM, 0.0f, 1.5f, 0.35f);
     gp.reverbDecayScale = clampF(reverbDecayScale, 0.4f, 2.0f, 1.0f);
     gp.reverbBrightness = clampF(reverbBrightness, 0.2f, 1.5f, 1.0f);

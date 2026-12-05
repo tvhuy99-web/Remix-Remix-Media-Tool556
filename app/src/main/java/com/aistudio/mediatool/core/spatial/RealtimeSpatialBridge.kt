@@ -10,7 +10,6 @@ import kotlin.concurrent.write
 object RealtimeSpatialBridge {
     private val loadResult: Result<Unit> by lazy {
         runCatching {
-            System.loadLibrary("phonon")
             System.loadLibrary("mediatool_spatial")
         }
     }
@@ -18,14 +17,12 @@ object RealtimeSpatialBridge {
     fun createSession(
         sampleRate: Int,
         frameSize: Int = DEFAULT_FRAME_SIZE,
-        sofaPath: String? = null,
         brirPath: String? = null,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
         val handle = nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
-            sofaPath = sofaPath.orEmpty(),
             brirPath = brirPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
@@ -36,14 +33,12 @@ object RealtimeSpatialBridge {
         sampleRate: Int,
         numObjects: Int,
         frameSize: Int = DEFAULT_FRAME_SIZE,
-        sofaPath: String? = null,
     ): MultiSpatialSessionHandle {
         loadResult.getOrThrow()
         val handle = nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             numObjects = numObjects.coerceIn(1, 6),
-            sofaPath = sofaPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
         return MultiSpatialSessionHandle(handle)
@@ -64,10 +59,13 @@ object RealtimeSpatialBridge {
         sampleRate: Int = 48_000,
         frameSize: Int = 1_024,
         flushTail: Boolean = true,
+        isStreamingPipe: Boolean = false,
     ) {
         loadResult.getOrThrow()
         nativeSetRenderCancelled(false)
-        require(inputPcm.isFile && inputPcm.length() >= 8L) { "PCM stereo đầu vào không hợp lệ" }
+        require(inputPcm.exists() && (isStreamingPipe || (inputPcm.isFile && inputPcm.length() >= 8L))) {
+            "PCM đầu vào không hợp lệ"
+        }
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
         val v = config.normalized()
@@ -75,7 +73,6 @@ object RealtimeSpatialBridge {
         val ok = nativeRenderFile(
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
-            sofaPath = v.customSofaPath.orEmpty(),
             brirPath = brirPath.orEmpty(),
             inputChannels = inputChannels,
             sampleRate = sampleRate,
@@ -88,7 +85,6 @@ object RealtimeSpatialBridge {
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
-            hoaOrder = v.hoaOrder.order,
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -153,14 +149,12 @@ object RealtimeSpatialBridge {
         val ok = nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
             outputPath = outputPcm.absolutePath,
-            sofaPath = v.customSofaPath.orEmpty(),
             sampleRate = sampleRate,
             frameSize = frameSize,
             enabled = v.enabled,
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
-            hoaOrder = v.hoaOrder.order,
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -202,7 +196,6 @@ object RealtimeSpatialBridge {
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
-            hoaOrder = v.hoaOrder.order,
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -245,7 +238,6 @@ object RealtimeSpatialBridge {
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
             preserveBass = v.preserveBass,
-            hoaOrder = v.hoaOrder.order,
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -298,24 +290,24 @@ object RealtimeSpatialBridge {
     const val DEFAULT_FRAME_SIZE = 512
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
-    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, sofaPath: String, brirPath: String): Long
-    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean)
+    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String): Long
+    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean)
     private external fun nativeUpdateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, inputChannels: Int, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, sofaPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
-    private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
-    private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
+    private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int): Long
+    private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
     private external fun nativeUpdateMultiListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeUpdateMultiObjectParams(handle: Long, objIndex: Int, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, gainDb: Float, muted: Boolean, solo: Boolean, reverbSend: Float)
     private external fun nativeSetMultiHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessMultiInterleaved(handle: Long, objectInputsFlat: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetMultiSession(handle: Long)
     private external fun nativeDestroyMultiSession(handle: Long)
-    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, hoaOrder: Int, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 }
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {

@@ -3,6 +3,7 @@
 #include "openal_spatial_common.h"
 
 #include "headphone_eq.h"
+#include "pffft.h"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace {
 
 using mediatool_openal::kPi;
@@ -27,80 +32,175 @@ using mediatool_openal::directionFromAngles;
 
 constexpr const char* kTag = "MediaToolRealtimeSpatial";
 
-class Radix2Fft {
+// SIMD-accelerated Real-FFT powered by PFFFT (ARM NEON on arm64/armv7, SSE on x86_64).
+class RealFft {
 public:
+    RealFft() = default;
+    ~RealFft() { release(); }
+    RealFft(const RealFft&) = delete;
+    RealFft& operator=(const RealFft&) = delete;
+
     void configure(int n) {
+        release();
         n_ = n;
-        bitRev_.assign(static_cast<size_t>(n), 0);
-        int bits = 0;
-        while ((1 << bits) < n) ++bits;
-        for (int i = 0; i < n; ++i) {
-            int rev = 0;
-            int x = i;
-            for (int b = 0; b < bits; ++b) {
-                rev = (rev << 1) | (x & 1);
-                x >>= 1;
-            }
-            bitRev_[static_cast<size_t>(i)] = rev;
-        }
-        cosTable_.resize(static_cast<size_t>(n / 2));
-        sinTable_.resize(static_cast<size_t>(n / 2));
-        for (int i = 0; i < n / 2; ++i) {
-            const float angle = -2.0f * kPi * static_cast<float>(i) / static_cast<float>(n);
-            cosTable_[static_cast<size_t>(i)] = std::cos(angle);
-            sinTable_[static_cast<size_t>(i)] = std::sin(angle);
+        half_ = n / 2;
+        invN_ = 1.0f / static_cast<float>(n_);
+        setup_ = pffft_new_setup(n_, PFFFT_REAL);
+        inBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
+        outBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
+        workBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
+    }
+
+    void release() {
+        if (setup_) { pffft_destroy_setup(setup_); setup_ = nullptr; }
+        if (inBuf_) { pffft_aligned_free(inBuf_); inBuf_ = nullptr; }
+        if (outBuf_) { pffft_aligned_free(outBuf_); outBuf_ = nullptr; }
+        if (workBuf_) { pffft_aligned_free(workBuf_); workBuf_ = nullptr; }
+        n_ = 0;
+        half_ = 0;
+    }
+
+    // timeIn: N real samples -> outRe, outIm: N/2 + 1 complex bins
+    void forward(const float* timeIn, float* outRe, float* outIm) {
+        if (!setup_ || !inBuf_ || !outBuf_) return;
+        std::memcpy(inBuf_, timeIn, static_cast<size_t>(n_) * sizeof(float));
+        pffft_transform_ordered(setup_, inBuf_, outBuf_, workBuf_, PFFFT_FORWARD);
+        // PFFFT ordered real format: out[0]=DC, out[1]=Nyquist, out[2k]=Re(k), out[2k+1]=Im(k)
+        outRe[0] = outBuf_[0];
+        outIm[0] = 0.0f;
+        outRe[half_] = outBuf_[1];
+        outIm[half_] = 0.0f;
+        for (int k = 1; k < half_; ++k) {
+            outRe[k] = outBuf_[2 * k];
+            outIm[k] = outBuf_[2 * k + 1];
         }
     }
 
-    void transform(float* re, float* im, bool inverse) const {
+    // inRe, inIm: N/2 + 1 complex bins -> timeOut: N real samples (scaled by 1/N)
+    void inverse(const float* inRe, const float* inIm, float* timeOut) {
+        if (!setup_ || !inBuf_ || !outBuf_) return;
+        inBuf_[0] = inRe[0];
+        inBuf_[1] = inRe[half_];
+        for (int k = 1; k < half_; ++k) {
+            inBuf_[2 * k] = inRe[k];
+            inBuf_[2 * k + 1] = inIm[k];
+        }
+        pffft_transform_ordered(setup_, inBuf_, outBuf_, workBuf_, PFFFT_BACKWARD);
         for (int i = 0; i < n_; ++i) {
-            const int j = bitRev_[static_cast<size_t>(i)];
-            if (i < j) {
-                std::swap(re[i], re[j]);
-                std::swap(im[i], im[j]);
-            }
-        }
-        const float sign = inverse ? -1.0f : 1.0f;
-        for (int len = 2; len <= n_; len <<= 1) {
-            const int half = len >> 1;
-            const int step = n_ / len;
-            for (int i = 0; i < n_; i += len) {
-                for (int j = 0; j < half; ++j) {
-                    const int tw = j * step;
-                    const float wr = cosTable_[static_cast<size_t>(tw)];
-                    const float wi = sign * sinTable_[static_cast<size_t>(tw)];
-                    const int u = i + j;
-                    const int v = u + half;
-                    const float tr = re[v] * wr - im[v] * wi;
-                    const float ti = re[v] * wi + im[v] * wr;
-                    re[v] = re[u] - tr;
-                    im[v] = im[u] - ti;
-                    re[u] += tr;
-                    im[u] += ti;
-                }
-            }
-        }
-        if (inverse) {
-            const float invN = 1.0f / static_cast<float>(n_);
-            for (int i = 0; i < n_; ++i) {
-                re[i] *= invN;
-                im[i] *= invN;
-            }
+            timeOut[i] = outBuf_[i] * invN_;
         }
     }
 
     int size() const { return n_; }
+    int halfBins() const { return half_ + 1; }
 
 private:
     int n_ = 0;
-    std::vector<int> bitRev_;
-    std::vector<float> cosTable_;
-    std::vector<float> sinTable_;
+    int half_ = 0;
+    float invN_ = 1.0f;
+    PFFFT_Setup* setup_ = nullptr;
+    float* inBuf_ = nullptr;
+    float* outBuf_ = nullptr;
+    float* workBuf_ = nullptr;
 };
 
-// Uniformly Partitioned Overlap-Add True-Stereo (4-path: LL, LR, RL, RR) BRIR Convolver.
+// ARM NEON-accelerated complex spectrum multiply-accumulate (L & R ears simultaneously).
+inline void accumulateComplexSpectrum(
+    const float* xRe,
+    const float* xIm,
+    const float* hLRe,
+    const float* hLIm,
+    const float* hRRe,
+    const float* hRIm,
+    float* yLRe,
+    float* yLIm,
+    float* yRRe,
+    float* yRIm,
+    int count
+) {
+    int k = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const int vecEnd = count & ~3;
+    for (; k < vecEnd; k += 4) {
+        const float32x4_t xr = vld1q_f32(xRe + k);
+        const float32x4_t xi = vld1q_f32(xIm + k);
+
+        const float32x4_t hlr = vld1q_f32(hLRe + k);
+        const float32x4_t hli = vld1q_f32(hLIm + k);
+        float32x4_t ylr = vld1q_f32(yLRe + k);
+        float32x4_t yli = vld1q_f32(yLIm + k);
+        ylr = vmlaq_f32(ylr, xr, hlr);
+        ylr = vmlsq_f32(ylr, xi, hli);
+        yli = vmlaq_f32(yli, xr, hli);
+        yli = vmlaq_f32(yli, xi, hlr);
+        vst1q_f32(yLRe + k, ylr);
+        vst1q_f32(yLIm + k, yli);
+
+        const float32x4_t hrr = vld1q_f32(hRRe + k);
+        const float32x4_t hri = vld1q_f32(hRIm + k);
+        float32x4_t yrr = vld1q_f32(yRRe + k);
+        float32x4_t yri = vld1q_f32(yRIm + k);
+        yrr = vmlaq_f32(yrr, xr, hrr);
+        yrr = vmlsq_f32(yrr, xi, hri);
+        yri = vmlaq_f32(yri, xr, hri);
+        yri = vmlaq_f32(yri, xi, hrr);
+        vst1q_f32(yRRe + k, yrr);
+        vst1q_f32(yRIm + k, yri);
+    }
+#endif
+    for (; k < count; ++k) {
+        const float xR = xRe[k], xI = xIm[k];
+        yLRe[k] += (xR * hLRe[k] - xI * hLIm[k]);
+        yLIm[k] += (xR * hLIm[k] + xI * hLRe[k]);
+        yRRe[k] += (xR * hRRe[k] - xI * hRIm[k]);
+        yRIm[k] += (xR * hRIm[k] + xI * hRRe[k]);
+    }
+}
+
+// Schroeder/Moorer All-Pass filter for flat-magnitude surround decorrelation (no comb-filtering).
+struct AllPassFilter {
+    void configure(int delaySamples, float feedback) {
+        delay_ = std::max(1, delaySamples);
+        g_ = clampFinite(feedback, -0.85f, 0.85f, 0.55f);
+        buf_.assign(static_cast<size_t>(delay_), 0.0f);
+        pos_ = 0;
+    }
+
+    void reset() {
+        std::fill(buf_.begin(), buf_.end(), 0.0f);
+        pos_ = 0;
+    }
+
+    void release() {
+        std::vector<float>().swap(buf_);
+        delay_ = 1;
+        pos_ = 0;
+    }
+
+    inline float process(float x) {
+        if (buf_.empty()) return x;
+        const float delayed = buf_[pos_];
+        const float y = -g_ * x + delayed;
+        buf_[pos_] = x + g_ * y;
+        if (++pos_ >= buf_.size()) pos_ = 0;
+        return y;
+    }
+
+private:
+    int delay_ = 1;
+    float g_ = 0.55f;
+    size_t pos_ = 0;
+    std::vector<float> buf_;
+};
+
+// 2-Stage Non-Uniform Partitioned Real-FFT + NEON True-Stereo / 7.1 (14-filter) BRIR Convolver.
+// Short stage (blockSize_) covers the first 4 blocks (~42.7 ms @ 48 kHz) at zero extra latency;
+// Long stage (4 * blockSize_) covers the reverb tail up to 4.0 s at ~4x lower CPU cost.
 class TrueStereoBrirConvolver {
 public:
+    static constexpr int kShortPartitionsMax = 4;
+    static constexpr int kLongBlockFactor = 4;
+
     bool loadWav(const std::string& path, int targetSampleRate, int blockSize) {
         clear();
         if (path.empty() || blockSize <= 0) return false;
@@ -201,8 +301,8 @@ public:
                 ch[1][f] = decodeSample(base + 1 * bytesPerSample);
                 ch[2][f] = decodeSample(base + 2 * bytesPerSample);
                 ch[3][f] = decodeSample(base + 3 * bytesPerSample);
-            } else if (numChannels == 14) {
-                // HeSuVi 7.1 standard 14-ch order:
+            } else if (numChannels == 14 || numChannels == 16) {
+                // HeSuVi 7.1 standard 14-ch order (16-ch HeSuVi WAVs carry 14-ch HeSuVi + 2 aux channels):
                 // 0:L0, 1:R1, 2:SL0, 3:SR1, 4:RL0, 5:RR1, 6:CL, 7:R0, 8:L1, 9:SR0, 10:SL1, 11:RR0, 12:RL1, 13:CR
                 // Speaker pairs (toLeftEar, toRightEar):
                 // 0:FL=(0,1), 1:FR=(8,7), 2:FC=(6,13), 3:SL=(2,3), 4:SR=(10,9), 5:RL=(4,5), 6:RR=(12,11)
@@ -220,27 +320,44 @@ public:
                 ch[11][f] = decodeSample(base + 5 * bytesPerSample);
                 ch[12][f] = decodeSample(base + 12 * bytesPerSample);
                 ch[13][f] = decodeSample(base + 11 * bytesPerSample);
-            } else if (numChannels == 16) {
-                for (int c = 0; c < 14; ++c) {
-                    ch[c][f] = decodeSample(base + c * bytesPerSample);
-                }
             } else {
                 ch[0][f] = decodeSample(base + 0 * bytesPerSample);
                 ch[3][f] = decodeSample(base + 1 * bytesPerSample);
             }
         }
 
+        // Blackman-windowed 16-tap sinc resampler with anti-aliasing cutoff (preserves HF pinna cues).
         if (static_cast<int>(sampleRate) != targetSampleRate) {
             const double ratio = static_cast<double>(targetSampleRate) / static_cast<double>(sampleRate);
             const size_t newFrames = std::max<size_t>(1, static_cast<size_t>(std::llround(rawFrames * ratio)));
+            const double cutoff = std::min(1.0, ratio);
+            constexpr int kHalfTaps = 16;
+            const double invHalfTaps = 1.0 / static_cast<double>(kHalfTaps);
             for (int c = 0; c < numIr; ++c) {
                 std::vector<float> resampled(newFrames, 0.0f);
+                const float* src = ch[c].data();
+                const int64_t srcLen = static_cast<int64_t>(rawFrames);
                 for (size_t i = 0; i < newFrames; ++i) {
                     const double srcPos = static_cast<double>(i) / ratio;
-                    const size_t i0 = std::min(rawFrames - 1, static_cast<size_t>(srcPos));
-                    const size_t i1 = std::min(rawFrames - 1, i0 + 1);
-                    const float frac = static_cast<float>(srcPos - static_cast<double>(i0));
-                    resampled[i] = ch[c][i0] * (1.0f - frac) + ch[c][i1] * frac;
+                    const int64_t center = static_cast<int64_t>(std::floor(srcPos));
+                    double acc = 0.0;
+                    double wSum = 0.0;
+                    for (int t = -kHalfTaps + 1; t <= kHalfTaps; ++t) {
+                        const int64_t idx = center + t;
+                        if (idx < 0 || idx >= srcLen) continue;
+                        const double dx = srcPos - static_cast<double>(idx);
+                        const double absDx = std::fabs(dx);
+                        if (absDx >= static_cast<double>(kHalfTaps)) continue;
+                        const double u = kPi * cutoff * dx;
+                        const double sincVal = (std::fabs(u) < 1e-8) ? 1.0 : (std::sin(u) / u);
+                        // Blackman window centered at 0 over [-kHalfTaps, +kHalfTaps]
+                        const double wn = 0.5 * (dx * invHalfTaps + 1.0);
+                        const double win = 0.42 - 0.5 * std::cos(2.0 * kPi * wn) + 0.08 * std::cos(4.0 * kPi * wn);
+                        const double w = cutoff * sincVal * win;
+                        acc += static_cast<double>(src[idx]) * w;
+                        wSum += w;
+                    }
+                    resampled[i] = (std::fabs(wSum) > 1e-9) ? static_cast<float>(acc / wSum) : 0.0f;
                 }
                 ch[c].swap(resampled);
             }
@@ -249,14 +366,32 @@ public:
         const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 4u;
         const size_t irFrames = std::min(ch[0].size(), maxFrames);
 
-        double energyL = 0.0;
-        double energyR = 0.0;
+        // Energy normalization across front AND surround speakers for 7.1 BRIR headroom safety.
+        double frontEnergyL = 0.0;
+        double frontEnergyR = 0.0;
         for (size_t i = 0; i < irFrames; ++i) {
-            energyL += static_cast<double>(ch[0][i]) * ch[0][i] + static_cast<double>(ch[2][i]) * ch[2][i];
-            energyR += static_cast<double>(ch[1][i]) * ch[1][i] + static_cast<double>(ch[3][i]) * ch[3][i];
+            frontEnergyL += static_cast<double>(ch[0][i]) * ch[0][i] + static_cast<double>(ch[2][i]) * ch[2][i];
+            frontEnergyR += static_cast<double>(ch[1][i]) * ch[1][i] + static_cast<double>(ch[3][i]) * ch[3][i];
         }
-        const double avgEnergy = std::max(1e-8, 0.5 * (energyL + energyR));
-        const float irScale = static_cast<float>(1.0 / std::sqrt(avgEnergy));
+        double refEnergy = 0.5 * (frontEnergyL + frontEnergyR);
+        if (numSpk == 7) {
+            double totalEnergyL = frontEnergyL;
+            double totalEnergyR = frontEnergyR;
+            for (int s = 2; s < 7; ++s) {
+                for (size_t i = 0; i < irFrames; ++i) {
+                    const double eL = static_cast<double>(ch[s * 2][i]);
+                    const double eR = static_cast<double>(ch[s * 2 + 1][i]);
+                    totalEnergyL += eL * eL;
+                    totalEnergyR += eR * eR;
+                }
+            }
+            // Weighted blend between stereo-front energy and 7-speaker average energy so
+            // both 2-ch and 5.1/7.1 sources stay well within headroom without sounding quiet.
+            const double avgAll = 0.5 * (totalEnergyL + totalEnergyR) * (2.0 / 7.0);
+            refEnergy = std::max(refEnergy, avgAll * 1.15);
+        }
+        const double safeEnergy = std::max(1e-8, refEnergy);
+        const float irScale = static_cast<float>(1.0 / std::sqrt(safeEnergy));
         for (int c = 0; c < numIr; ++c) {
             for (size_t i = 0; i < irFrames; ++i) {
                 ch[c][i] *= irScale;
@@ -279,56 +414,93 @@ public:
         fftSize_ = 1;
         while (fftSize_ < blockSize_ * 2) fftSize_ <<= 1;
         halfBins_ = (fftSize_ / 2) + 1;
-        fft_.configure(fftSize_);
+        realFft_.configure(fftSize_);
         irFrames_ = irFrames;
-
-        numPartitions_ = static_cast<int>((irFrames + static_cast<size_t>(blockSize_) - 1u) / static_cast<size_t>(blockSize_));
-        if (numPartitions_ <= 0) return false;
-
-        fftTmpRe_.assign(static_cast<size_t>(fftSize_), 0.0f);
-        fftTmpIm_.assign(static_cast<size_t>(fftSize_), 0.0f);
-
         numSpeakers_ = numSpk;
-        const size_t partStride = static_cast<size_t>(halfBins_);
+
+        const size_t shortLimitSamples = static_cast<size_t>(kShortPartitionsMax) * static_cast<size_t>(blockSize_);
+        const size_t shortSamples = std::min(irFrames, shortLimitSamples);
+        numShortPartitions_ = static_cast<int>((shortSamples + static_cast<size_t>(blockSize_) - 1u) / static_cast<size_t>(blockSize_));
+        if (numShortPartitions_ <= 0) return false;
+
+        timeTmp_.assign(static_cast<size_t>(fftSize_), 0.0f);
+        const size_t shortStride = static_cast<size_t>(halfBins_);
         for (int c = 0; c < numIr; ++c) {
-            irRe_[c].assign(static_cast<size_t>(numPartitions_) * partStride, 0.0f);
-            irIm_[c].assign(static_cast<size_t>(numPartitions_) * partStride, 0.0f);
-            for (int p = 0; p < numPartitions_; ++p) {
-                std::fill(fftTmpRe_.begin(), fftTmpRe_.end(), 0.0f);
-                std::fill(fftTmpIm_.begin(), fftTmpIm_.end(), 0.0f);
+            irRe_[c].assign(static_cast<size_t>(numShortPartitions_) * shortStride, 0.0f);
+            irIm_[c].assign(static_cast<size_t>(numShortPartitions_) * shortStride, 0.0f);
+            for (int p = 0; p < numShortPartitions_; ++p) {
+                std::fill(timeTmp_.begin(), timeTmp_.end(), 0.0f);
                 const size_t start = static_cast<size_t>(p) * static_cast<size_t>(blockSize_);
-                const size_t copyLen = std::min<size_t>(static_cast<size_t>(blockSize_), irFrames - start);
-                for (size_t i = 0; i < copyLen; ++i) fftTmpRe_[i] = ch[c][start + i];
-                fft_.transform(fftTmpRe_.data(), fftTmpIm_.data(), false);
-                const size_t dstOff = static_cast<size_t>(p) * partStride;
-                std::copy(fftTmpRe_.begin(), fftTmpRe_.begin() + static_cast<std::ptrdiff_t>(partStride),
-                          irRe_[c].begin() + static_cast<std::ptrdiff_t>(dstOff));
-                std::copy(fftTmpIm_.begin(), fftTmpIm_.begin() + static_cast<std::ptrdiff_t>(partStride),
-                          irIm_[c].begin() + static_cast<std::ptrdiff_t>(dstOff));
+                const size_t copyLen = std::min<size_t>(static_cast<size_t>(blockSize_), shortSamples - start);
+                for (size_t i = 0; i < copyLen; ++i) timeTmp_[i] = ch[c][start + i];
+                const size_t dstOff = static_cast<size_t>(p) * shortStride;
+                realFft_.forward(timeTmp_.data(), irRe_[c].data() + dstOff, irIm_[c].data() + dstOff);
             }
         }
 
+        // Long stage for reverb tail beyond 4 * blockSize_ (~42.7 ms @ 48 kHz)
+        longBlockSize_ = blockSize_ * kLongBlockFactor;
+        longFftSize_ = fftSize_ * kLongBlockFactor;
+        longHalfBins_ = (longFftSize_ / 2) + 1;
+        if (irFrames > shortLimitSamples) {
+            const size_t tailSamples = irFrames - shortLimitSamples;
+            numLongPartitions_ = static_cast<int>((tailSamples + static_cast<size_t>(longBlockSize_) - 1u) / static_cast<size_t>(longBlockSize_));
+            longFft_.configure(longFftSize_);
+            longTimeTmp_.assign(static_cast<size_t>(longFftSize_), 0.0f);
+            const size_t longStride = static_cast<size_t>(longHalfBins_);
+            for (int c = 0; c < numIr; ++c) {
+                longIrRe_[c].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
+                longIrIm_[c].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
+                for (int p = 0; p < numLongPartitions_; ++p) {
+                    std::fill(longTimeTmp_.begin(), longTimeTmp_.end(), 0.0f);
+                    const size_t start = shortLimitSamples + static_cast<size_t>(p) * static_cast<size_t>(longBlockSize_);
+                    const size_t copyLen = std::min<size_t>(static_cast<size_t>(longBlockSize_), irFrames - start);
+                    for (size_t i = 0; i < copyLen; ++i) longTimeTmp_[i] = ch[c][start + i];
+                    const size_t dstOff = static_cast<size_t>(p) * longStride;
+                    longFft_.forward(longTimeTmp_.data(), longIrRe_[c].data() + dstOff, longIrIm_[c].data() + dstOff);
+                }
+            }
+            for (int s = 0; s < numSpeakers_; ++s) {
+                longFdlRe_[s].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
+                longFdlIm_[s].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
+                longInBuf_[s].assign(static_cast<size_t>(longBlockSize_), 0.0f);
+            }
+            for (int ear = 0; ear < 2; ++ear) {
+                longOverlap_[ear].assign(static_cast<size_t>(longBlockSize_), 0.0f);
+                longOut_[ear].assign(static_cast<size_t>(longBlockSize_), 0.0f);
+                longAccumRe_[ear].assign(longStride, 0.0f);
+                longAccumIm_[ear].assign(longStride, 0.0f);
+            }
+        } else {
+            numLongPartitions_ = 0;
+        }
+
         for (int s = 0; s < numSpeakers_; ++s) {
-            fdlRe_[s].assign(static_cast<size_t>(numPartitions_) * partStride, 0.0f);
-            fdlIm_[s].assign(static_cast<size_t>(numPartitions_) * partStride, 0.0f);
+            fdlRe_[s].assign(static_cast<size_t>(numShortPartitions_) * shortStride, 0.0f);
+            fdlIm_[s].assign(static_cast<size_t>(numShortPartitions_) * shortStride, 0.0f);
             upmixBuf_[s].assign(static_cast<size_t>(blockSize_), 0.0f);
             fifoIn_[s].assign(static_cast<size_t>(blockSize_), 0.0f);
         }
         for (int ear = 0; ear < 2; ++ear) {
             overlap_[ear].assign(static_cast<size_t>(blockSize_), 0.0f);
-            accumRe_[ear].assign(static_cast<size_t>(fftSize_), 0.0f);
-            accumIm_[ear].assign(static_cast<size_t>(fftSize_), 0.0f);
+            accumRe_[ear].assign(shortStride, 0.0f);
+            accumIm_[ear].assign(shortStride, 0.0f);
             fifoOut_[ear].assign(static_cast<size_t>(blockSize_) * 2u, 0.0f);
             fifoBlockOut_[ear].assign(static_cast<size_t>(blockSize_), 0.0f);
         }
+
+        // Configure 2-stage Schroeder All-Pass decorrelators for Stereo -> 7.1 surround channels.
+        apSide1_.configure(std::max(17, targetSampleRate * 73 / 10000), 0.58f);  // ~7.3 ms
+        apSide2_.configure(std::max(29, targetSampleRate * 119 / 10000), 0.54f); // ~11.9 ms
+        apRear1_.configure(std::max(37, targetSampleRate * 137 / 10000), 0.58f); // ~13.7 ms
+        apRear2_.configure(std::max(53, targetSampleRate * 193 / 10000), 0.54f); // ~19.3 ms
+
         fifoInPos_ = 0;
         fifoOutRead_ = 0;
         fifoOutCount_ = 0;
-        sideDelaySamples1_ = std::max(1, targetSampleRate * 12 / 1000);
-        sideDelaySamples2_ = std::max(2, targetSampleRate * 22 / 1000);
-        sideDelayRing_.assign(static_cast<size_t>(sideDelaySamples2_ + 4), 0.0f);
-        sideDelayPos_ = 0;
         fdlPos_ = 0;
+        longFdlPos_ = 0;
+        longSubIdx_ = 0;
         loaded_ = true;
         return true;
     }
@@ -339,15 +511,28 @@ public:
             std::fill(fdlRe_[s].begin(), fdlRe_[s].end(), 0.0f);
             std::fill(fdlIm_[s].begin(), fdlIm_[s].end(), 0.0f);
             std::fill(fifoIn_[s].begin(), fifoIn_[s].end(), 0.0f);
+            if (numLongPartitions_ > 0) {
+                std::fill(longFdlRe_[s].begin(), longFdlRe_[s].end(), 0.0f);
+                std::fill(longFdlIm_[s].begin(), longFdlIm_[s].end(), 0.0f);
+                std::fill(longInBuf_[s].begin(), longInBuf_[s].end(), 0.0f);
+            }
         }
         for (int ear = 0; ear < 2; ++ear) {
             std::fill(overlap_[ear].begin(), overlap_[ear].end(), 0.0f);
             std::fill(fifoOut_[ear].begin(), fifoOut_[ear].end(), 0.0f);
             std::fill(fifoBlockOut_[ear].begin(), fifoBlockOut_[ear].end(), 0.0f);
+            if (numLongPartitions_ > 0) {
+                std::fill(longOverlap_[ear].begin(), longOverlap_[ear].end(), 0.0f);
+                std::fill(longOut_[ear].begin(), longOut_[ear].end(), 0.0f);
+            }
         }
-        std::fill(sideDelayRing_.begin(), sideDelayRing_.end(), 0.0f);
-        sideDelayPos_ = 0;
+        apSide1_.reset();
+        apSide2_.reset();
+        apRear1_.reset();
+        apRear2_.reset();
         fdlPos_ = 0;
+        longFdlPos_ = 0;
+        longSubIdx_ = 0;
         fifoInPos_ = 0;
         fifoOutRead_ = 0;
         fifoOutCount_ = 0;
@@ -356,10 +541,14 @@ public:
     void clear() {
         loaded_ = false;
         numSpeakers_ = 2;
-        numPartitions_ = 0;
+        numShortPartitions_ = 0;
+        numLongPartitions_ = 0;
         halfBins_ = 0;
+        longHalfBins_ = 0;
         irFrames_ = 0;
         fdlPos_ = 0;
+        longFdlPos_ = 0;
+        longSubIdx_ = 0;
         directDelaySamples_ = 0;
         fifoInPos_ = 0;
         fifoOutRead_ = 0;
@@ -367,10 +556,15 @@ public:
         for (int c = 0; c < 14; ++c) {
             std::vector<float>().swap(irRe_[c]);
             std::vector<float>().swap(irIm_[c]);
+            std::vector<float>().swap(longIrRe_[c]);
+            std::vector<float>().swap(longIrIm_[c]);
         }
         for (int s = 0; s < 7; ++s) {
             std::vector<float>().swap(fdlRe_[s]);
             std::vector<float>().swap(fdlIm_[s]);
+            std::vector<float>().swap(longFdlRe_[s]);
+            std::vector<float>().swap(longFdlIm_[s]);
+            std::vector<float>().swap(longInBuf_[s]);
             std::vector<float>().swap(upmixBuf_[s]);
             std::vector<float>().swap(fifoIn_[s]);
         }
@@ -378,12 +572,21 @@ public:
             std::vector<float>().swap(overlap_[ear]);
             std::vector<float>().swap(accumRe_[ear]);
             std::vector<float>().swap(accumIm_[ear]);
+            std::vector<float>().swap(longOverlap_[ear]);
+            std::vector<float>().swap(longOut_[ear]);
+            std::vector<float>().swap(longAccumRe_[ear]);
+            std::vector<float>().swap(longAccumIm_[ear]);
             std::vector<float>().swap(fifoOut_[ear]);
             std::vector<float>().swap(fifoBlockOut_[ear]);
         }
-        std::vector<float>().swap(sideDelayRing_);
-        std::vector<float>().swap(fftTmpRe_);
-        std::vector<float>().swap(fftTmpIm_);
+        std::vector<float>().swap(timeTmp_);
+        std::vector<float>().swap(longTimeTmp_);
+        realFft_.release();
+        longFft_.release();
+        apSide1_.release();
+        apSide2_.release();
+        apRear1_.release();
+        apRear2_.release();
     }
 
     bool isLoaded() const { return loaded_; }
@@ -398,24 +601,19 @@ public:
             return;
         }
         const int spkCount = std::min(activeSpk, numSpeakers_);
-        const size_t partStride = static_cast<size_t>(halfBins_);
-        const size_t slotOff = static_cast<size_t>(fdlPos_) * partStride;
+        const size_t shortStride = static_cast<size_t>(halfBins_);
+        const size_t slotOff = static_cast<size_t>(fdlPos_) * shortStride;
 
         for (int s = 0; s < spkCount; ++s) {
-            std::copy(inSpk[s], inSpk[s] + blockSize_, fftTmpRe_.data());
-            std::fill(fftTmpRe_.begin() + blockSize_, fftTmpRe_.end(), 0.0f);
-            std::fill(fftTmpIm_.begin(), fftTmpIm_.end(), 0.0f);
-            fft_.transform(fftTmpRe_.data(), fftTmpIm_.data(), false);
-            std::copy(fftTmpRe_.begin(), fftTmpRe_.begin() + static_cast<std::ptrdiff_t>(partStride),
-                      fdlRe_[s].begin() + static_cast<std::ptrdiff_t>(slotOff));
-            std::copy(fftTmpIm_.begin(), fftTmpIm_.begin() + static_cast<std::ptrdiff_t>(partStride),
-                      fdlIm_[s].begin() + static_cast<std::ptrdiff_t>(slotOff));
+            std::copy(inSpk[s], inSpk[s] + blockSize_, timeTmp_.data());
+            std::fill(timeTmp_.begin() + blockSize_, timeTmp_.end(), 0.0f);
+            realFft_.forward(timeTmp_.data(), fdlRe_[s].data() + slotOff, fdlIm_[s].data() + slotOff);
         }
         for (int s = spkCount; s < numSpeakers_; ++s) {
             float* curRe = fdlRe_[s].data() + slotOff;
             float* curIm = fdlIm_[s].data() + slotOff;
-            std::fill(curRe, curRe + partStride, 0.0f);
-            std::fill(curIm, curIm + partStride, 0.0f);
+            std::fill(curRe, curRe + shortStride, 0.0f);
+            std::fill(curIm, curIm + shortStride, 0.0f);
         }
 
         std::fill(accumRe_[0].begin(), accumRe_[0].end(), 0.0f);
@@ -423,53 +621,59 @@ public:
         std::fill(accumRe_[1].begin(), accumRe_[1].end(), 0.0f);
         std::fill(accumIm_[1].begin(), accumIm_[1].end(), 0.0f);
 
-        float* yLRe = accumRe_[0].data();
-        float* yLIm = accumIm_[0].data();
-        float* yRRe = accumRe_[1].data();
-        float* yRIm = accumIm_[1].data();
-
-        for (int p = 0; p < numPartitions_; ++p) {
+        for (int p = 0; p < numShortPartitions_; ++p) {
             int fdlIdx = fdlPos_ - p;
-            if (fdlIdx < 0) fdlIdx += numPartitions_;
-            const size_t fOff = static_cast<size_t>(fdlIdx) * partStride;
-            const size_t hOff = static_cast<size_t>(p) * partStride;
+            if (fdlIdx < 0) fdlIdx += numShortPartitions_;
+            const size_t fOff = static_cast<size_t>(fdlIdx) * shortStride;
+            const size_t hOff = static_cast<size_t>(p) * shortStride;
 
             for (int s = 0; s < spkCount; ++s) {
-                const float* xRe = fdlRe_[s].data() + fOff;
-                const float* xIm = fdlIm_[s].data() + fOff;
-                const float* hLRe = irRe_[s * 2].data() + hOff;
-                const float* hLIm = irIm_[s * 2].data() + hOff;
-                const float* hRRe = irRe_[s * 2 + 1].data() + hOff;
-                const float* hRIm = irIm_[s * 2 + 1].data() + hOff;
-                for (int k = 0; k < halfBins_; ++k) {
-                    const float xR = xRe[k], xI = xIm[k];
-                    yLRe[k] += (xR * hLRe[k] - xI * hLIm[k]);
-                    yLIm[k] += (xR * hLIm[k] + xI * hLRe[k]);
-                    yRRe[k] += (xR * hRRe[k] - xI * hRIm[k]);
-                    yRIm[k] += (xR * hRIm[k] + xI * hRRe[k]);
-                }
+                accumulateComplexSpectrum(
+                    fdlRe_[s].data() + fOff, fdlIm_[s].data() + fOff,
+                    irRe_[s * 2].data() + hOff, irIm_[s * 2].data() + hOff,
+                    irRe_[s * 2 + 1].data() + hOff, irIm_[s * 2 + 1].data() + hOff,
+                    accumRe_[0].data(), accumIm_[0].data(),
+                    accumRe_[1].data(), accumIm_[1].data(),
+                    halfBins_
+                );
             }
         }
 
-        for (int k = 1; k < fftSize_ / 2; ++k) {
-            const int mirror = fftSize_ - k;
-            accumRe_[0][static_cast<size_t>(mirror)] = accumRe_[0][static_cast<size_t>(k)];
-            accumIm_[0][static_cast<size_t>(mirror)] = -accumIm_[0][static_cast<size_t>(k)];
-            accumRe_[1][static_cast<size_t>(mirror)] = accumRe_[1][static_cast<size_t>(k)];
-            accumIm_[1][static_cast<size_t>(mirror)] = -accumIm_[1][static_cast<size_t>(k)];
-        }
-
-        fft_.transform(accumRe_[0].data(), accumIm_[0].data(), true);
-        fft_.transform(accumRe_[1].data(), accumIm_[1].data(), true);
-
+        realFft_.inverse(accumRe_[0].data(), accumIm_[0].data(), timeTmp_.data());
         for (int i = 0; i < blockSize_; ++i) {
-            outL[i] = accumRe_[0][static_cast<size_t>(i)] + overlap_[0][static_cast<size_t>(i)];
-            outR[i] = accumRe_[1][static_cast<size_t>(i)] + overlap_[1][static_cast<size_t>(i)];
-            overlap_[0][static_cast<size_t>(i)] = accumRe_[0][static_cast<size_t>(i + blockSize_)];
-            overlap_[1][static_cast<size_t>(i)] = accumRe_[1][static_cast<size_t>(i + blockSize_)];
+            outL[i] = timeTmp_[static_cast<size_t>(i)] + overlap_[0][static_cast<size_t>(i)];
+            overlap_[0][static_cast<size_t>(i)] = timeTmp_[static_cast<size_t>(i + blockSize_)];
         }
 
-        fdlPos_ = (fdlPos_ + 1) % numPartitions_;
+        realFft_.inverse(accumRe_[1].data(), accumIm_[1].data(), timeTmp_.data());
+        for (int i = 0; i < blockSize_; ++i) {
+            outR[i] = timeTmp_[static_cast<size_t>(i)] + overlap_[1][static_cast<size_t>(i)];
+            overlap_[1][static_cast<size_t>(i)] = timeTmp_[static_cast<size_t>(i + blockSize_)];
+        }
+
+        fdlPos_ = (fdlPos_ + 1) % numShortPartitions_;
+
+        // Long stage: add pre-computed tail slice for this sub-block, accumulate input,
+        // and trigger long-block FFT once every 4 short blocks (bit-exact alignment at 4*B).
+        if (numLongPartitions_ > 0) {
+            const size_t subOff = static_cast<size_t>(longSubIdx_) * static_cast<size_t>(blockSize_);
+            for (int i = 0; i < blockSize_; ++i) {
+                outL[i] += longOut_[0][subOff + static_cast<size_t>(i)];
+                outR[i] += longOut_[1][subOff + static_cast<size_t>(i)];
+            }
+            for (int s = 0; s < spkCount; ++s) {
+                std::copy(inSpk[s], inSpk[s] + blockSize_, longInBuf_[s].data() + subOff);
+            }
+            for (int s = spkCount; s < numSpeakers_; ++s) {
+                std::fill(longInBuf_[s].data() + subOff, longInBuf_[s].data() + subOff + blockSize_, 0.0f);
+            }
+
+            ++longSubIdx_;
+            if (longSubIdx_ == kLongBlockFactor) {
+                longSubIdx_ = 0;
+                processLongStage(spkCount);
+            }
+        }
     }
 
     void processBlock(const float* inL, const float* inR, float* outL, float* outR, bool upmix71 = false) {
@@ -479,26 +683,22 @@ public:
             return;
         }
         if (numSpeakers_ == 7 && upmix71) {
-            const size_t ringLen = sideDelayRing_.size();
+            // Balanced Mid/Side matrix (avoids Mid buildup across FL/FR/FC) + 2-stage All-Pass decorrelators.
             for (int i = 0; i < blockSize_; ++i) {
                 const float l = inL[i];
                 const float r = inR[i];
                 const float mid = 0.5f * (l + r);
                 const float side = 0.5f * (l - r);
-                sideDelayRing_[sideDelayPos_] = side;
-                const size_t idx1 = (sideDelayPos_ + ringLen - static_cast<size_t>(sideDelaySamples1_)) % ringLen;
-                const size_t idx2 = (sideDelayPos_ + ringLen - static_cast<size_t>(sideDelaySamples2_)) % ringLen;
-                const float s1 = sideDelayRing_[idx1];
-                const float s2 = sideDelayRing_[idx2];
-                sideDelayPos_ = (sideDelayPos_ + 1u) % ringLen;
+                const float apSide = apSide2_.process(apSide1_.process(side));
+                const float apRear = apRear2_.process(apRear1_.process(side));
 
-                upmixBuf_[0][static_cast<size_t>(i)] = l * 0.85f;
-                upmixBuf_[1][static_cast<size_t>(i)] = r * 0.85f;
-                upmixBuf_[2][static_cast<size_t>(i)] = mid * 0.42f;
-                upmixBuf_[3][static_cast<size_t>(i)] = s1 * 0.52f;
-                upmixBuf_[4][static_cast<size_t>(i)] = -s1 * 0.52f;
-                upmixBuf_[5][static_cast<size_t>(i)] = s2 * 0.38f;
-                upmixBuf_[6][static_cast<size_t>(i)] = -s2 * 0.38f;
+                upmixBuf_[0][static_cast<size_t>(i)] = 0.72f * mid + 0.90f * side;
+                upmixBuf_[1][static_cast<size_t>(i)] = 0.72f * mid - 0.90f * side;
+                upmixBuf_[2][static_cast<size_t>(i)] = 0.40f * mid;
+                upmixBuf_[3][static_cast<size_t>(i)] = 0.48f * apSide;
+                upmixBuf_[4][static_cast<size_t>(i)] = -0.48f * apSide;
+                upmixBuf_[5][static_cast<size_t>(i)] = 0.36f * apRear;
+                upmixBuf_[6][static_cast<size_t>(i)] = -0.36f * apRear;
             }
             const float* ptrs[7] = {
                 upmixBuf_[0].data(), upmixBuf_[1].data(), upmixBuf_[2].data(),
@@ -622,36 +822,109 @@ public:
     }
 
 private:
+    void processLongStage(int spkCount) {
+        const size_t longStride = static_cast<size_t>(longHalfBins_);
+        const size_t slotOff = static_cast<size_t>(longFdlPos_) * longStride;
+        for (int s = 0; s < spkCount; ++s) {
+            std::copy(longInBuf_[s].begin(), longInBuf_[s].end(), longTimeTmp_.begin());
+            std::fill(longTimeTmp_.begin() + longBlockSize_, longTimeTmp_.end(), 0.0f);
+            longFft_.forward(longTimeTmp_.data(), longFdlRe_[s].data() + slotOff, longFdlIm_[s].data() + slotOff);
+        }
+        for (int s = spkCount; s < numSpeakers_; ++s) {
+            float* curRe = longFdlRe_[s].data() + slotOff;
+            float* curIm = longFdlIm_[s].data() + slotOff;
+            std::fill(curRe, curRe + longStride, 0.0f);
+            std::fill(curIm, curIm + longStride, 0.0f);
+        }
+
+        std::fill(longAccumRe_[0].begin(), longAccumRe_[0].end(), 0.0f);
+        std::fill(longAccumIm_[0].begin(), longAccumIm_[0].end(), 0.0f);
+        std::fill(longAccumRe_[1].begin(), longAccumRe_[1].end(), 0.0f);
+        std::fill(longAccumIm_[1].begin(), longAccumIm_[1].end(), 0.0f);
+
+        for (int p = 0; p < numLongPartitions_; ++p) {
+            int fdlIdx = longFdlPos_ - p;
+            if (fdlIdx < 0) fdlIdx += numLongPartitions_;
+            const size_t fOff = static_cast<size_t>(fdlIdx) * longStride;
+            const size_t hOff = static_cast<size_t>(p) * longStride;
+
+            for (int s = 0; s < spkCount; ++s) {
+                accumulateComplexSpectrum(
+                    longFdlRe_[s].data() + fOff, longFdlIm_[s].data() + fOff,
+                    longIrRe_[s * 2].data() + hOff, longIrIm_[s * 2].data() + hOff,
+                    longIrRe_[s * 2 + 1].data() + hOff, longIrIm_[s * 2 + 1].data() + hOff,
+                    longAccumRe_[0].data(), longAccumIm_[0].data(),
+                    longAccumRe_[1].data(), longAccumIm_[1].data(),
+                    longHalfBins_
+                );
+            }
+        }
+
+        longFft_.inverse(longAccumRe_[0].data(), longAccumIm_[0].data(), longTimeTmp_.data());
+        for (int i = 0; i < longBlockSize_; ++i) {
+            longOut_[0][static_cast<size_t>(i)] = longTimeTmp_[static_cast<size_t>(i)] + longOverlap_[0][static_cast<size_t>(i)];
+            longOverlap_[0][static_cast<size_t>(i)] = longTimeTmp_[static_cast<size_t>(i + longBlockSize_)];
+        }
+
+        longFft_.inverse(longAccumRe_[1].data(), longAccumIm_[1].data(), longTimeTmp_.data());
+        for (int i = 0; i < longBlockSize_; ++i) {
+            longOut_[1][static_cast<size_t>(i)] = longTimeTmp_[static_cast<size_t>(i)] + longOverlap_[1][static_cast<size_t>(i)];
+            longOverlap_[1][static_cast<size_t>(i)] = longTimeTmp_[static_cast<size_t>(i + longBlockSize_)];
+        }
+
+        longFdlPos_ = (longFdlPos_ + 1) % numLongPartitions_;
+    }
+
     bool loaded_ = false;
     int numSpeakers_ = 2;
     int blockSize_ = 512;
     int fftSize_ = 1024;
     int halfBins_ = 513;
+    int longBlockSize_ = 2048;
+    int longFftSize_ = 4096;
+    int longHalfBins_ = 2049;
     size_t irFrames_ = 0;
-    int numPartitions_ = 0;
+    int numShortPartitions_ = 0;
+    int numLongPartitions_ = 0;
     int fdlPos_ = 0;
+    int longFdlPos_ = 0;
+    int longSubIdx_ = 0;
     int directDelaySamples_ = 0;
-    int sideDelaySamples1_ = 576;
-    int sideDelaySamples2_ = 1056;
-    size_t sideDelayPos_ = 0;
     int fifoInPos_ = 0;
     int fifoOutRead_ = 0;
     int fifoOutCount_ = 0;
-    Radix2Fft fft_;
-    std::vector<float> fftTmpRe_;
-    std::vector<float> fftTmpIm_;
+
+    RealFft realFft_;
+    RealFft longFft_;
+    std::vector<float> timeTmp_;
+    std::vector<float> longTimeTmp_;
+
     std::vector<float> irRe_[14];
     std::vector<float> irIm_[14];
     std::vector<float> fdlRe_[7];
     std::vector<float> fdlIm_[7];
+    std::vector<float> overlap_[2];
+    std::vector<float> accumRe_[2];
+    std::vector<float> accumIm_[2];
+
+    std::vector<float> longIrRe_[14];
+    std::vector<float> longIrIm_[14];
+    std::vector<float> longFdlRe_[7];
+    std::vector<float> longFdlIm_[7];
+    std::vector<float> longInBuf_[7];
+    std::vector<float> longOverlap_[2];
+    std::vector<float> longOut_[2];
+    std::vector<float> longAccumRe_[2];
+    std::vector<float> longAccumIm_[2];
+
     std::vector<float> upmixBuf_[7];
     std::vector<float> fifoIn_[7];
     std::vector<float> fifoOut_[2];
     std::vector<float> fifoBlockOut_[2];
-    std::vector<float> sideDelayRing_;
-    std::vector<float> overlap_[2];
-    std::vector<float> accumRe_[2];
-    std::vector<float> accumIm_[2];
+    AllPassFilter apSide1_;
+    AllPassFilter apSide2_;
+    AllPassFilter apRear1_;
+    AllPassFilter apRear2_;
 };
 
 std::string fromJString(JNIEnv* env, jstring value) {
@@ -672,7 +945,6 @@ struct SoundstageParams {
     int roomPreset = 1;
     float roomWet = 0.25f;
     bool preserveBass = true;
-    int hoaOrder = 2;
     float sourceRadiusM = 0.35f;
     float reverbDecayScale = 1.0f;
     float reverbBrightness = 1.0f;
@@ -689,14 +961,13 @@ public:
     RealtimeSpatialSession(
         int sampleRate,
         int frameSize,
-        const std::string& sofaPath,
         const std::string& brirPath,
-        bool /*asyncSimulation*/
+        bool asyncSimulation
     )
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
-          sofaPath_(sofaPath),
-          brirPath_(brirPath) {}
+          brirPath_(brirPath),
+          exportMode_(!asyncSimulation) {}
 
     ~RealtimeSpatialSession() { destroy(); }
 
@@ -793,6 +1064,7 @@ public:
         multiDryR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         downmixBuf_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
         lfeLowpass_.configureLowpass(static_cast<float>(sampleRate_), kBassCrossoverHz);
+        limiter_.configure(sampleRate_, exportMode_);
 
         bool brirLoaded = false;
         if (!brirPath_.empty()) {
@@ -874,6 +1146,7 @@ public:
     void reset() {
         std::lock_guard<std::mutex> lock(audioMutex_);
         headphoneEq_.reset();
+        limiter_.reset();
         crossoverL_.reset();
         crossoverR_.reset();
         bassDelayL_.reset();
@@ -899,6 +1172,15 @@ public:
         }
         motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
+        const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
+        smoothSideGain_ = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+        const float distExcess = std::max(0.0f, clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f) - 1.0f);
+        smoothDistAtten_ = 1.0f / (1.0f + 0.20f * distExcess);
+        const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
+        const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f);
+        smoothBrirGainL_ = std::cos(panAngle) * 1.41421356f;
+        smoothBrirGainR_ = std::sin(panAngle) * 1.41421356f;
+        bassPreserveEnv_ = params_.preserveBass ? 1.0f : 0.0f;
     }
 
     void processInterleavedMultiCh(const float* inInterleaved, int inChannels, float* outInterleaved, int numFrames) {
@@ -959,8 +1241,9 @@ public:
                     float outL = multiDryL_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
                     float outR = multiDryR_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
                     headphoneEq_.processStereo(outL, outR);
-                    outChunk[i * 2] = softLimitSample(outL);
-                    outChunk[i * 2 + 1] = softLimitSample(outR);
+                    limiter_.processStereo(outL, outR);
+                    outChunk[i * 2] = outL;
+                    outChunk[i * 2 + 1] = outR;
                 }
                 offset += count;
             }
@@ -1134,34 +1417,43 @@ private:
     void processBlockLocked(const float* inInterleaved, float* outInterleaved, int count) {
         consumePendingOrientationLocked();
         const float targetWet = params_.enabled ? 1.0f : 0.0f;
+        const float targetBassPreserve = params_.preserveBass ? 1.0f : 0.0f;
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
+        const float coeff1Pole = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_)));
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+        const float targetSideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
         const bool useBrir = brirConvolver_.isLoaded();
 
         if (useBrir) {
             const float distExcess = std::max(0.0f, clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f) - 1.0f);
-            const float distAtten = 1.0f / (1.0f + 0.20f * distExcess);
+            const float targetDistAtten = 1.0f / (1.0f + 0.20f * distExcess);
             const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
             const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f);
-            const float brirGainL = std::cos(panAngle) * 1.41421356f;
-            const float brirGainR = std::sin(panAngle) * 1.41421356f;
+            const float targetBrirGainL = std::cos(panAngle) * 1.41421356f;
+            const float targetBrirGainR = std::sin(panAngle) * 1.41421356f;
 
             for (int i = 0; i < count; ++i) {
+                smoothSideGain_ += coeff1Pole * (targetSideGain - smoothSideGain_);
+                smoothDistAtten_ += coeff1Pole * (targetDistAtten - smoothDistAtten_);
+                smoothBrirGainL_ += coeff1Pole * (targetBrirGainL - smoothBrirGainL_);
+                smoothBrirGainR_ += coeff1Pole * (targetBrirGainR - smoothBrirGainR_);
+                if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
+                else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
+
                 const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
                 const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-                float procL = rawL, procR = rawR;
-                if (params_.preserveBass) {
-                    float bL = 0.0f, bR = 0.0f;
-                    crossoverL_.split(rawL, bL, procL);
-                    crossoverR_.split(rawR, bR, procR);
-                    bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL);
-                    bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR);
-                }
+                float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
+                crossoverL_.split(rawL, bL, hiL);
+                crossoverR_.split(rawR, bR, hiR);
+                bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL) * bassPreserveEnv_;
+                bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR) * bassPreserveEnv_;
+                const float procL = rawL * (1.0f - bassPreserveEnv_) + hiL * bassPreserveEnv_;
+                const float procR = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
+
                 const float mid = 0.5f * (procL + procR);
-                const float side = 0.5f * (procL - procR) * sideGain;
-                brirInL_[static_cast<size_t>(i)] = (mid + side) * distAtten * brirGainL;
-                brirInR_[static_cast<size_t>(i)] = (mid - side) * distAtten * brirGainR;
+                const float side = 0.5f * (procL - procR) * smoothSideGain_;
+                brirInL_[static_cast<size_t>(i)] = (mid + side) * smoothDistAtten_ * smoothBrirGainL_;
+                brirInR_[static_cast<size_t>(i)] = (mid - side) * smoothDistAtten_ * smoothBrirGainR_;
             }
             brirConvolver_.processStream(brirInL_.data(), brirInR_.data(), brirOutL_.data(), brirOutR_.data(), count, params_.brirSurroundUpmix);
             for (int i = 0; i < count; ++i) {
@@ -1169,17 +1461,14 @@ private:
                 else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
                 const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
                 const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-                float spL = brirOutL_[static_cast<size_t>(i)];
-                float spR = brirOutR_[static_cast<size_t>(i)];
-                if (params_.preserveBass) {
-                    spL += bassL_[static_cast<size_t>(i)];
-                    spR += bassR_[static_cast<size_t>(i)];
-                }
+                const float spL = brirOutL_[static_cast<size_t>(i)] + bassL_[static_cast<size_t>(i)];
+                const float spR = brirOutR_[static_cast<size_t>(i)] + bassR_[static_cast<size_t>(i)];
                 float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
                 float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
                 headphoneEq_.processStereo(outL, outR);
-                outInterleaved[i * 2] = softLimitSample(outL);
-                outInterleaved[i * 2 + 1] = softLimitSample(outR);
+                limiter_.processStereo(outL, outR);
+                outInterleaved[i * 2] = outL;
+                outInterleaved[i * 2 + 1] = outR;
             }
             return;
         }
@@ -1196,18 +1485,22 @@ private:
             applySourcePositionsLocked(azOffset, angVel);
         }
         for (int i = 0; i < count; ++i) {
+            smoothSideGain_ += coeff1Pole * (targetSideGain - smoothSideGain_);
+            if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
+            else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
+
             const float rawL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
             const float rawR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-            float procL = rawL, procR = rawR;
-            if (params_.preserveBass) {
-                float bL = 0.0f, bR = 0.0f;
-                crossoverL_.split(rawL, bL, procL);
-                crossoverR_.split(rawR, bR, procR);
-                bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL);
-                bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR);
-            }
+            float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
+            crossoverL_.split(rawL, bL, hiL);
+            crossoverR_.split(rawR, bR, hiR);
+            bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL) * bassPreserveEnv_;
+            bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR) * bassPreserveEnv_;
+            const float procL = rawL * (1.0f - bassPreserveEnv_) + hiL * bassPreserveEnv_;
+            const float procR = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
+
             const float mid = 0.5f * (procL + procR);
-            const float side = 0.5f * (procL - procR) * sideGain;
+            const float side = 0.5f * (procL - procR) * smoothSideGain_;
             ringL_.pushSample(mid + side);
             ringR_.pushSample(mid - side);
         }
@@ -1228,17 +1521,14 @@ private:
 
             const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
             const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
-            float spL = renderOut_[static_cast<size_t>(i * 2)];
-            float spR = renderOut_[static_cast<size_t>(i * 2 + 1)];
-            if (params_.preserveBass) {
-                spL += bassL_[static_cast<size_t>(i)];
-                spR += bassR_[static_cast<size_t>(i)];
-            }
+            const float spL = renderOut_[static_cast<size_t>(i * 2)] + bassL_[static_cast<size_t>(i)];
+            const float spR = renderOut_[static_cast<size_t>(i * 2 + 1)] + bassR_[static_cast<size_t>(i)];
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
             float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
             headphoneEq_.processStereo(outL, outR);
-            outInterleaved[i * 2] = softLimitSample(outL);
-            outInterleaved[i * 2 + 1] = softLimitSample(outR);
+            limiter_.processStereo(outL, outR);
+            outInterleaved[i * 2] = outL;
+            outInterleaved[i * 2 + 1] = outR;
         }
     }
 
@@ -1305,8 +1595,8 @@ private:
 
     int sampleRate_;
     int frameSize_;
-    std::string sofaPath_;
     std::string brirPath_;
+    bool exportMode_ = false;
 
     std::mutex audioMutex_;
     bool initialized_ = false;
@@ -1320,11 +1610,17 @@ private:
     float listenerYawDeg_ = 0.0f;
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
+    float smoothSideGain_ = 1.0f;
+    float smoothDistAtten_ = 1.0f;
+    float smoothBrirGainL_ = 1.0f;
+    float smoothBrirGainR_ = 1.0f;
+    float bassPreserveEnv_ = 1.0f;
 
     SoundstageParams params_{};
     mediatool_openal::LR4Crossover crossoverL_{};
     mediatool_openal::LR4Crossover crossoverR_{};
     mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
+    mediatool_openal::LookaheadLimiter limiter_{};
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
     std::vector<float> bassL_;
@@ -1369,12 +1665,10 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeCreateSessi
     jobject,
     jint sampleRate,
     jint frameSize,
-    jstring sofaPathJ,
     jstring brirPathJ
 ) {
-    const std::string sofaPath = fromJString(env, sofaPathJ);
     const std::string brirPath = fromJString(env, brirPathJ);
-    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, sofaPath, brirPath, /*asyncSimulation=*/true);
+    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, brirPath, /*asyncSimulation=*/true);
     std::string error;
     if (!session->init(error)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "init failed: %s", error.c_str());
@@ -1397,7 +1691,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder,
     jfloat sourceRadiusM,
     jfloat reverbDecayScale,
     jfloat reverbBrightness,
@@ -1419,7 +1712,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     next.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     next.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
     next.preserveBass = (preserveBass == JNI_TRUE);
-    next.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
     next.sourceRadiusM = clampFinite(sourceRadiusM, 0.0f, 1.5f, 0.35f);
     next.reverbDecayScale = clampFinite(reverbDecayScale, 0.4f, 2.0f, 1.0f);
     next.reverbBrightness = clampFinite(reverbBrightness, 0.2f, 1.5f, 1.0f);
@@ -1497,7 +1789,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jobject,
     jstring inputPathJ,
     jstring outputPathJ,
-    jstring sofaPathJ,
     jstring brirPathJ,
     jint inputChannels,
     jint sampleRate,
@@ -1510,7 +1801,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jint roomPreset,
     jfloat roomWet,
     jboolean preserveBass,
-    jint hoaOrder,
     jfloat sourceRadiusM,
     jfloat reverbDecayScale,
     jfloat reverbBrightness,
@@ -1530,10 +1820,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     mediatool_openal::ScopedRenderCancelReset cancelGuard;
     const std::string inputPath = fromJString(env, inputPathJ);
     const std::string outputPath = fromJString(env, outputPathJ);
-    const std::string sofaPath = fromJString(env, sofaPathJ);
     const std::string brirPath = fromJString(env, brirPathJ);
 
-    RealtimeSpatialSession session(sampleRate, frameSize, sofaPath, brirPath, /*asyncSimulation=*/false);
+    RealtimeSpatialSession session(sampleRate, frameSize, brirPath, /*asyncSimulation=*/false);
     std::string error;
     if (!session.init(error)) return JNI_FALSE;
 
@@ -1546,7 +1835,6 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     params.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     params.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
     params.preserveBass = (preserveBass == JNI_TRUE);
-    params.hoaOrder = (hoaOrder >= 3) ? 3 : 2;
     params.sourceRadiusM = clampFinite(sourceRadiusM, 0.0f, 1.5f, 0.35f);
     params.reverbDecayScale = clampFinite(reverbDecayScale, 0.4f, 2.0f, 1.0f);
     params.reverbBrightness = clampFinite(reverbBrightness, 0.2f, 1.5f, 1.0f);

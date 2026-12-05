@@ -20,6 +20,8 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kBassCrossoverHz = 120.0f;
 constexpr float kSoftKneeThreshold = 0.92f;
 constexpr float kTargetPeak = 0.985f;
+constexpr float kExportSoftKneeThreshold = 0.82f;
+constexpr float kExportTargetPeak = 0.89125f; // -1.0 dBFS true-peak headroom for AAC/MP3/Opus export
 constexpr int kCallbackLookaheadFrames = 64;
 
 inline float clampFinite(float v, float lo, float hi, float fallback) {
@@ -27,15 +29,120 @@ inline float clampFinite(float v, float lo, float hi, float fallback) {
     return std::max(lo, std::min(hi, v));
 }
 
-inline float softLimitSample(float s) {
+inline float softLimitSample(float s, bool exportMode = false) {
     if (!std::isfinite(s)) return 0.0f;
+    const float knee = exportMode ? kExportSoftKneeThreshold : kSoftKneeThreshold;
+    const float target = exportMode ? kExportTargetPeak : kTargetPeak;
     const float absS = std::fabs(s);
-    if (absS <= kSoftKneeThreshold) return s;
-    const float headroom = kTargetPeak - kSoftKneeThreshold;
-    const float excess = (absS - kSoftKneeThreshold) / headroom;
-    const float limited = kSoftKneeThreshold + headroom * std::tanh(excess);
+    if (absS <= knee) return s;
+    const float headroom = target - knee;
+    const float excess = (absS - knee) / headroom;
+    const float limited = knee + headroom * std::tanh(excess);
     return std::copysign(limited, s);
 }
+
+// Transparent stereo-linked Lookahead Peak Limiter (3.0 ms lookahead, 60 ms smooth release).
+// Eliminates odd-order harmonic distortion produced by memoryless tanh soft-clipping.
+class LookaheadLimiter {
+public:
+    void configure(int sampleRate, bool exportMode) {
+        const int sr = std::max(8000, sampleRate);
+        ceiling_ = exportMode ? kExportTargetPeak : kTargetPeak;
+        lookahead_ = std::max(1, static_cast<int>(std::lround(0.003 * static_cast<double>(sr)))); // 3.0 ms
+        delayCap_ = static_cast<size_t>(lookahead_ + 1);
+        delayL_.assign(delayCap_, 0.0f);
+        delayR_.assign(delayCap_, 0.0f);
+        dequeCap_ = static_cast<size_t>(lookahead_ + 2);
+        dequeVal_.assign(dequeCap_, 0.0f);
+        dequeIdx_.assign(dequeCap_, 0);
+        attackStep_ = 1.0f / static_cast<float>(lookahead_);
+        releaseCoeff_ = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.060f * static_cast<float>(sr)));
+        reset();
+    }
+
+    void reset() {
+        std::fill(delayL_.begin(), delayL_.end(), 0.0f);
+        std::fill(delayR_.begin(), delayR_.end(), 0.0f);
+        writePos_ = 0;
+        sampleCounter_ = 0;
+        dqHead_ = 0;
+        dqTail_ = 0;
+        gain_ = 1.0f;
+    }
+
+    inline void processStereo(float& l, float& r) {
+        const float inL = std::isfinite(l) ? l : 0.0f;
+        const float inR = std::isfinite(r) ? r : 0.0f;
+        if (delayCap_ <= 1u) {
+            l = softLimitSample(inL, ceiling_ < 0.95f);
+            r = softLimitSample(inR, ceiling_ < 0.95f);
+            return;
+        }
+
+        // Push current stereo sample into lookahead delay ring and read delayed output sample.
+        const size_t readPos = (writePos_ + 1u) % delayCap_;
+        const float outL = delayL_[readPos];
+        const float outR = delayR_[readPos];
+        delayL_[writePos_] = inL;
+        delayR_[writePos_] = inR;
+        writePos_ = readPos;
+
+        // Maintain O(1) sliding window maximum peak across the lookahead window.
+        const float peak = std::max(std::fabs(inL), std::fabs(inR));
+        const int64_t idx = sampleCounter_++;
+        const int64_t expireBefore = idx - static_cast<int64_t>(lookahead_);
+        while (dqHead_ != dqTail_ && dequeIdx_[dqHead_] <= expireBefore) {
+            dqHead_ = (dqHead_ + 1u) % dequeCap_;
+        }
+        while (dqHead_ != dqTail_) {
+            const size_t back = (dqTail_ + dequeCap_ - 1u) % dequeCap_;
+            if (dequeVal_[back] <= peak) {
+                dqTail_ = back;
+            } else {
+                break;
+            }
+        }
+        dequeVal_[dqTail_] = peak;
+        dequeIdx_[dqTail_] = idx;
+        dqTail_ = (dqTail_ + 1u) % dequeCap_;
+
+        const float windowMax = dequeVal_[dqHead_];
+        const float targetGain = (windowMax > ceiling_) ? (ceiling_ / windowMax) : 1.0f;
+
+        if (targetGain < gain_) {
+            // Smooth linear attack spanning lookahead window, guaranteed to reach targetGain before peak exits.
+            const float step = std::max(attackStep_ * (1.0f - targetGain), (gain_ - targetGain) * attackStep_);
+            gain_ = std::max(targetGain, gain_ - std::max(step, (gain_ - targetGain) * 0.25f));
+        } else {
+            gain_ += releaseCoeff_ * (targetGain - gain_);
+        }
+
+        float yL = outL * gain_;
+        float yR = outR * gain_;
+        // Ultra-rare safety guard if an instantaneous transient slips past lookahead attack.
+        if (std::fabs(yL) > ceiling_) yL = std::copysign(ceiling_, yL);
+        if (std::fabs(yR) > ceiling_) yR = std::copysign(ceiling_, yR);
+        l = yL;
+        r = yR;
+    }
+
+private:
+    float ceiling_ = kTargetPeak;
+    int lookahead_ = 144;
+    size_t delayCap_ = 0;
+    size_t dequeCap_ = 0;
+    size_t writePos_ = 0;
+    int64_t sampleCounter_ = 0;
+    size_t dqHead_ = 0;
+    size_t dqTail_ = 0;
+    float attackStep_ = 0.01f;
+    float releaseCoeff_ = 0.0005f;
+    float gain_ = 1.0f;
+    std::vector<float> delayL_;
+    std::vector<float> delayR_;
+    std::vector<float> dequeVal_;
+    std::vector<int64_t> dequeIdx_;
+};
 
 struct Vec3 {
     float x;

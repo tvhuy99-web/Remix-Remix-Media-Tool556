@@ -88,9 +88,11 @@ struct EqBank {
         const float* freqs,
         const float* gains,
         const float* qs,
-        int count
+        int count,
+        bool preserveState = false
     ) {
         const int safeCount = std::max(0, std::min(kMaxEqBands, count));
+        const bool keepState = preserveState && (safeCount == bandCount);
         bandCount = safeCount;
         const float safePreamp = std::isfinite(preampDb) ? std::max(-18.0f, std::min(12.0f, preampDb)) : 0.0f;
         preampLinear = std::pow(10.0f, safePreamp / 20.0f);
@@ -98,8 +100,10 @@ struct EqBank {
         for (int i = 0; i < bandCount; ++i) {
             bandsL[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
             bandsR[i].configure(types[i], sampleRate, freqs[i], gains[i], qs[i]);
-            bandsL[i].reset();
-            bandsR[i].reset();
+            if (!keepState) {
+                bandsL[i].reset();
+                bandsR[i].reset();
+            }
         }
     }
 
@@ -132,13 +136,23 @@ public:
         const float* qs,
         int count
     ) {
+        const int fadeLen = std::max(1, static_cast<int>(std::max(8000.0f, sampleRate) * 0.015f));
         if (configured_) {
-            prev_ = curr_;
-            fadeTotal_ = std::max(1, static_cast<int>(std::max(8000.0f, sampleRate) * 0.015f));
-            fadeRemaining_ = fadeTotal_;
+            if (fadeRemaining_ <= 0) {
+                // Start a fresh 15 ms crossfade from the settled bank.
+                prev_ = curr_;
+                fadeTotal_ = fadeLen;
+                fadeRemaining_ = fadeLen;
+            } else {
+                // Continuous slider drag: keep prev_ running smoothly and update curr_ in place.
+                fadeTotal_ = std::max(fadeTotal_, fadeLen);
+                fadeRemaining_ = std::max(fadeRemaining_, fadeLen / 2);
+            }
+            curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count, /*preserveState=*/true);
+        } else {
+            curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count, /*preserveState=*/false);
+            configured_ = true;
         }
-        curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count);
-        configured_ = true;
     }
 
     void reset() {

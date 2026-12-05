@@ -49,10 +49,6 @@ import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
-import com.aistudio.mediatool.core.spatial.SpatialAudioConfig
-import com.aistudio.mediatool.core.spatial.SpatialAudioEngine
-import com.aistudio.mediatool.core.spatial.SpatialAudioPreferences
-import com.aistudio.mediatool.ui.components.SpatialAudioControls
 import kotlin.math.pow
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,7 +57,6 @@ fun OtherScreen(navController: NavController) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val mediaEngine = remember { MediaEngine(context) }
-    val spatialAudioEngine = remember { SpatialAudioEngine(context, mediaEngine) }
 
     var fileUriText by rememberSaveable { mutableStateOf<String?>(null) }
     val fileUri = fileUriText?.let(Uri::parse)
@@ -73,39 +68,6 @@ fun OtherScreen(navController: NavController) {
     var isProcessing by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var statusText by remember { mutableStateOf("Sẵn sàng") }
-    var enableSpatialAudio by rememberSaveable { mutableStateOf(false) }
-    var spatialAudioConfig by remember { mutableStateOf(SpatialAudioPreferences.load(context)) }
-
-    fun updateSpatialAudioConfig(next: SpatialAudioConfig) {
-        val normalized = next.normalized()
-        spatialAudioConfig = normalized
-        SpatialAudioPreferences.save(context, normalized)
-    }
-
-    val sofaLauncher = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
-        if (uri != null) {
-            coroutineScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val directory = File(context.filesDir, "hrtf").apply { mkdirs() }
-                    val target = File(directory, "custom_${System.currentTimeMillis()}.sofa")
-                    context.contentResolver.openInputStream(uri).use { input ->
-                        requireNotNull(input) { "Không thể mở tệp SOFA" }
-                        target.outputStream().use(input::copyTo)
-                    }
-                    require(target.length() > 0L) { "Tệp SOFA rỗng" }
-                    withContext(Dispatchers.Main) {
-                        spatialAudioConfig.customSofaPath?.let(::File)?.delete()
-                        updateSpatialAudioConfig(spatialAudioConfig.copy(customSofaPath = target.absolutePath))
-                        statusText = "Đã chọn HRTF SOFA: ${target.name}"
-                    }
-                }.onFailure { error ->
-                    withContext(Dispatchers.Main) {
-                        statusText = "Không thể nhập SOFA: ${error.message ?: "Tệp không hợp lệ"}"
-                    }
-                }
-            }
-        }
-    }
 
     var exoPlayer by remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
     var isPlayingBase by remember { mutableStateOf(false) }
@@ -513,47 +475,6 @@ fun OtherScreen(navController: NavController) {
                     audioFilters += "alimiter=limit=0.9886:level=0:latency=1"
                 }
 
-                if (enableSpatialAudio) {
-                    SpatialAudioPreferences.save(context, spatialAudioConfig)
-                    spatialAudioEngine.process(
-                        inputSaf = inputSaf,
-                        output = output,
-                        sourceDurationMs = sourceDurationMs,
-                        config = spatialAudioConfig,
-                        preFilters = audioFilters,
-                        isVideoMode = isVideoMode,
-                        modeIndex = modeIndex,
-                        extension = extension,
-                        preview = isPreview,
-                    ).collect { state ->
-                        when (state) {
-                            is SpatialAudioEngine.State.Progress -> withContext(Dispatchers.Main) {
-                                statusText = state.message
-                                progress = state.percent
-                            }
-                            is SpatialAudioEngine.State.Success -> withContext(Dispatchers.Main) {
-                                resultPath = output.absolutePath
-                                pendingOutput = null
-                                statusText = if (isPreview) {
-                                    "Đã tạo mẫu Spatial Audio 10 giây"
-                                } else {
-                                    "Spatial Audio hoàn tất • RMS ${String.format(java.util.Locale.US, "%.1f", state.metrics.rmsDbfs)} dBFS"
-                                }
-                                progress = 100f
-                                isProcessing = false
-                                if (isPreview) playAudio(Uri.fromFile(output), true)
-                            }
-                            is SpatialAudioEngine.State.Error -> withContext(Dispatchers.Main) {
-                                output.delete()
-                                statusText = "Lỗi Spatial Audio: ${state.message}"
-                                progress = 0f
-                                isProcessing = false
-                            }
-                        }
-                    }
-                    return@launch
-                }
-
                 val command = buildString {
                     append("-y -i \"$inputSaf\" ")
                     if (isPreview) append("-t 10 ")
@@ -825,18 +746,6 @@ fun OtherScreen(navController: NavController) {
                     }
                 }
                 
-                SpatialAudioControls(
-                    enabled = enableSpatialAudio,
-                    onEnabledChange = { enableSpatialAudio = it },
-                    config = spatialAudioConfig,
-                    onConfigChange = ::updateSpatialAudioConfig,
-                    onPickSofa = { sofaLauncher.launch(arrayOf("application/octet-stream", "*/*")) },
-                    onClearSofa = {
-                        spatialAudioConfig.customSofaPath?.let(::File)?.delete()
-                        updateSpatialAudioConfig(spatialAudioConfig.copy(customSofaPath = null))
-                    },
-                )
-
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         AccessibleCheckboxRow(checked = enableNorm, onCheckedChange = { enableNorm = it }, text = "Chuẩn hóa âm lượng")

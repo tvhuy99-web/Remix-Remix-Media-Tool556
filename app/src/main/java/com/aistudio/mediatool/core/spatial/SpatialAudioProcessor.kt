@@ -43,12 +43,9 @@ class SpatialAudioProcessor(
     private val resolvedAssets = AtomicReference<ResolvedAssets?>(null)
 
     private var appliedConfig: SoundstageConfig = initialConfig.normalized()
+    private var appliedAssetKey: String? = null
     private var activeSampleRate: Int = 0
     private var activeBrirPath: String? = null
-    private var activeEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF
-    private var activeEqPath: String? = null
-    private var activeBassBoostDb: Float = 0f
-    private var activeTrebleBoostDb: Float = 0f
     private var failedSessionKey: String? = null
     private var session: RealtimeSpatialSessionHandle? = null
 
@@ -287,14 +284,11 @@ class SpatialAudioProcessor(
             created.setHeadphoneEq(assets.eqProfile)
             session = created
             appliedConfig = target
+            appliedAssetKey = assets.configKey
             appliedYawDeg = 0f
             appliedPitchDeg = 0f
             activeSampleRate = sampleRate
             activeBrirPath = resolvedBrir
-            activeEqPreset = target.headphoneEqPreset
-            activeEqPath = target.customEqPath
-            activeBassBoostDb = target.bassBoostDb
-            activeTrebleBoostDb = target.trebleBoostDb
             failedSessionKey = null
         }.onFailure { err ->
             failedSessionKey = attemptKey
@@ -320,27 +314,18 @@ class SpatialAudioProcessor(
             ensureSession()
             return
         }
-        if (target == appliedConfig &&
-            target.headphoneEqPreset == activeEqPreset &&
-            target.customEqPath == activeEqPath &&
-            kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) <= 0.05f &&
-            kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) <= 0.05f
-        ) {
+        val assetsChanged = assets.configKey != appliedAssetKey
+        if (target == appliedConfig && !assetsChanged) {
             return
         }
-        session?.updateParams(target)
-        if (target.headphoneEqPreset != activeEqPreset ||
-            target.customEqPath != activeEqPath ||
-            kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
-            kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
-        ) {
-            session?.setHeadphoneEq(assets.eqProfile)
-            activeEqPreset = target.headphoneEqPreset
-            activeEqPath = target.customEqPath
-            activeBassBoostDb = target.bassBoostDb
-            activeTrebleBoostDb = target.trebleBoostDb
+        if (target != appliedConfig) {
+            session?.updateParams(target)
+            appliedConfig = target
         }
-        appliedConfig = target
+        if (assetsChanged) {
+            session?.setHeadphoneEq(assets.eqProfile)
+            appliedAssetKey = assets.configKey
+        }
     }
 
     private fun releaseSession() {
@@ -348,6 +333,7 @@ class SpatialAudioProcessor(
         session = null
         activeSampleRate = 0
         activeBrirPath = null
+        appliedAssetKey = null
         failedSessionKey = null
     }
 }

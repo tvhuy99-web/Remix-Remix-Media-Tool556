@@ -178,6 +178,7 @@ fun DiagnosticReportCard(
                     file = file,
                     saveLabel = "Lưu ZIP",
                     shareLabel = "Gửi ZIP",
+                    promptFileName = false,
                 )
             }
         }

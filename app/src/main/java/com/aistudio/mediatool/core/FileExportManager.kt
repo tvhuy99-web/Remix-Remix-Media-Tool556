@@ -144,13 +144,63 @@ object FileExportManager {
     fun discardPendingDefaultOutput(context: Context, uri: Uri): Boolean =
         PendingExportStore.discard(context, uri)
 
-    suspend fun saveToDefaultLocation(context: Context, source: File): Uri = withContext(Dispatchers.IO) {
+    fun buildSaveFileName(rawName: String, extension: String): String {
+        val cleanExt = extension.trim().trimStart('.')
+        val stripped = rawName.trim().let { input ->
+            if (cleanExt.isNotEmpty() && input.endsWith(".$cleanExt", ignoreCase = true)) {
+                input.dropLast(cleanExt.length + 1)
+            } else {
+                input
+            }
+        }
+        val safeBase = DocumentUtils.sanitizeFileName(stripped).trim('.').ifBlank { "result" }
+        return if (cleanExt.isNotEmpty()) "$safeBase.$cleanExt" else safeBase
+    }
+
+    suspend fun renameAndCommitPendingDefaultOutput(
+        context: Context,
+        uri: Uri,
+        newDisplayName: String,
+    ): Uri = withContext(Dispatchers.IO) {
+        val safeName = DocumentUtils.sanitizeFileName(newDisplayName).ifBlank { "result" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.authority == MediaStore.AUTHORITY) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val updated = runCatching { context.contentResolver.update(uri, values, null, null) }.getOrDefault(0)
+            if (updated <= 0) {
+                finalizeSystemDownloadDocument(context, uri)
+            }
+            PendingExportStore.commit(context, uri)
+            return@withContext uri
+        }
+        val renamed = runCatching {
+            DocumentsContract.renameDocument(context.contentResolver, uri, safeName)
+        }.getOrNull()
+        PendingExportStore.commit(context, uri)
+        if (renamed != null && renamed != uri) {
+            PendingExportStore.commit(context, renamed)
+            renamed
+        } else {
+            uri
+        }
+    }
+
+    suspend fun saveToDefaultLocation(
+        context: Context,
+        source: File,
+        customFileName: String? = null,
+    ): Uri = withContext(Dispatchers.IO) {
+        val targetName = customFileName?.takeIf { it.isNotBlank() }
+            ?.let { buildSaveFileName(it, source.extension) }
+            ?: source.name
         val useSystemDownloads =
             SettingsManager.getDefaultSaveTreeUri(context) == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val destination = if (useSystemDownloads) {
-            createSystemDownloadDocument(context, source.name, mimeTypeFor(source), pending = true)
+            createSystemDownloadDocument(context, targetName, mimeTypeFor(source), pending = true)
         } else {
-            createDefaultSaveDocument(context, source.name, mimeTypeFor(source))
+            createDefaultSaveDocument(context, targetName, mimeTypeFor(source))
         }
         try {
             copyToUri(context, source, destination)

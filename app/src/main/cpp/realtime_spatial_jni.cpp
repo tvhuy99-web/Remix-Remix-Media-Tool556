@@ -1123,7 +1123,7 @@ public:
             }
         }
         updateHasTailCacheLocked();
-        if (initialized_ && (roomChanged || poseChanged)) {
+        if (initialized_ && !brirConvolver_.isLoaded() && (roomChanged || poseChanged)) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
             if (motionReset && params_.motionMode != 3) {
                 mediatool_openal::applyListenerOrientation(0.0f, 0.0f);
@@ -1174,12 +1174,6 @@ public:
         wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         smoothSideGain_ = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
-        const float distExcess = std::max(0.0f, clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f) - 1.0f);
-        smoothDistAtten_ = 1.0f / (1.0f + 0.20f * distExcess);
-        const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
-        const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f);
-        smoothBrirGainL_ = std::cos(panAngle) * 1.41421356f;
-        smoothBrirGainR_ = std::sin(panAngle) * 1.41421356f;
         bassPreserveEnv_ = params_.preserveBass ? 1.0f : 0.0f;
     }
 
@@ -1425,18 +1419,9 @@ private:
         const bool useBrir = brirConvolver_.isLoaded();
 
         if (useBrir) {
-            const float distExcess = std::max(0.0f, clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f) - 1.0f);
-            const float targetDistAtten = 1.0f / (1.0f + 0.20f * distExcess);
-            const float panNorm = clampFinite(params_.azimuthDeg, -90.0f, 90.0f, 0.0f) / 90.0f;
-            const float panAngle = (panNorm + 1.0f) * (kPi * 0.25f);
-            const float targetBrirGainL = std::cos(panAngle) * 1.41421356f;
-            const float targetBrirGainR = std::sin(panAngle) * 1.41421356f;
-
+            // BRIR Real Room mode is acoustically self-contained: never bleed 3D OpenAL
+            // azimuth/distance/width controls into measured virtual speaker positions.
             for (int i = 0; i < count; ++i) {
-                smoothSideGain_ += coeff1Pole * (targetSideGain - smoothSideGain_);
-                smoothDistAtten_ += coeff1Pole * (targetDistAtten - smoothDistAtten_);
-                smoothBrirGainL_ += coeff1Pole * (targetBrirGainL - smoothBrirGainL_);
-                smoothBrirGainR_ += coeff1Pole * (targetBrirGainR - smoothBrirGainR_);
                 if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
                 else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
 
@@ -1447,13 +1432,8 @@ private:
                 crossoverR_.split(rawR, bR, hiR);
                 bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL) * bassPreserveEnv_;
                 bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR) * bassPreserveEnv_;
-                const float procL = rawL * (1.0f - bassPreserveEnv_) + hiL * bassPreserveEnv_;
-                const float procR = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
-
-                const float mid = 0.5f * (procL + procR);
-                const float side = 0.5f * (procL - procR) * smoothSideGain_;
-                brirInL_[static_cast<size_t>(i)] = (mid + side) * smoothDistAtten_ * smoothBrirGainL_;
-                brirInR_[static_cast<size_t>(i)] = (mid - side) * smoothDistAtten_ * smoothBrirGainR_;
+                brirInL_[static_cast<size_t>(i)] = rawL * (1.0f - bassPreserveEnv_) + hiL * bassPreserveEnv_;
+                brirInR_[static_cast<size_t>(i)] = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
             }
             brirConvolver_.processStream(brirInL_.data(), brirInR_.data(), brirOutL_.data(), brirOutR_.data(), count, params_.brirSurroundUpmix);
             for (int i = 0; i < count; ++i) {
@@ -1611,9 +1591,6 @@ private:
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
     float smoothSideGain_ = 1.0f;
-    float smoothDistAtten_ = 1.0f;
-    float smoothBrirGainL_ = 1.0f;
-    float smoothBrirGainR_ = 1.0f;
     float bassPreserveEnv_ = 1.0f;
 
     SoundstageParams params_{};

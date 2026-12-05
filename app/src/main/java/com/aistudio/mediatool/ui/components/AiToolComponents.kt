@@ -1,8 +1,10 @@
 package com.aistudio.mediatool.ui.components
 
 import android.net.Uri
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,6 +51,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -67,6 +70,8 @@ fun ToolSectionCard(
     subtitle: String? = null,
     icon: ImageVector? = null,
     trailing: @Composable (() -> Unit)? = null,
+    onHeaderClick: (() -> Unit)? = null,
+    headerStateDescription: String? = null,
     content: @Composable () -> Unit,
 ) {
     Card(
@@ -77,8 +82,25 @@ fun ToolSectionCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val headerModifier = if (onHeaderClick != null) {
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button, onClick = onHeaderClick)
+                    .semantics(mergeDescendants = true) {
+                        heading()
+                        if (headerStateDescription != null) {
+                            stateDescription = headerStateDescription
+                        }
+                    }
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {
+                        heading()
+                    }
+            }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = headerModifier,
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -94,7 +116,6 @@ fun ToolSectionCard(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.semantics { heading() },
                     )
                     subtitle?.let {
                         Text(
@@ -435,20 +456,32 @@ fun CompactDropdown(
     enabled: Boolean = true,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val selectedValue = values.getOrElse(selectedIndex) { values.firstOrNull().orEmpty() }
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { if (enabled) expanded = it },
         modifier = modifier.widthIn(min = 120.dp),
     ) {
         OutlinedTextField(
-            value = values.getOrElse(selectedIndex) { values.firstOrNull().orEmpty() },
+            value = selectedValue,
             onValueChange = {},
             readOnly = true,
             enabled = enabled,
             singleLine = true,
             label = { Text(label) },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier.menuAnchor().fillMaxWidth(),
+            trailingIcon = {
+                Box(modifier = Modifier.clearAndSetSemantics { }) {
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                }
+            },
+            modifier = Modifier
+                .menuAnchor()
+                .fillMaxWidth()
+                .semantics(mergeDescendants = true) {
+                    role = Role.DropdownList
+                    contentDescription = label
+                    stateDescription = selectedValue
+                },
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             values.forEachIndexed { index, value ->

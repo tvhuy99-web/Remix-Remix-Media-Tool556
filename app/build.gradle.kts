@@ -87,6 +87,8 @@ android {
             )
             if (hasReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("ciDebug")
             }
         }
         create("internal") {

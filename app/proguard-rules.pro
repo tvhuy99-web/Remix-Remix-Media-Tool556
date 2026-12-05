@@ -16,3 +16,9 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Keep Spatial Audio JNI bridge and ViewModel constructors for R8 Release builds.
+-keep class com.aistudio.mediatool.core.spatial.RealtimeSpatialBridge { *; }
+-keepclassmembers class * extends androidx.lifecycle.AndroidViewModel {
+    public <init>(android.app.Application);
+}

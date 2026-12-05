@@ -50,8 +50,8 @@ class HeadphoneEqParserTest {
     @Test
     fun resolveWithToneAddsBassAndTrebleShelvesWithoutExceedingNativeLimit() {
         val profile = HeadphoneEqParser.resolveWithTone(
-            preset = HeadphoneEqPreset.HARMAN_IEM,
-            customEqPath = null,
+            preset = HeadphoneEqPreset.entries.first { it != HeadphoneEqPreset.OFF && it != HeadphoneEqPreset.CUSTOM },
+            customPath = null,
             bassBoostDb = 4.5f,
             trebleBoostDb = -2.5f,
         )

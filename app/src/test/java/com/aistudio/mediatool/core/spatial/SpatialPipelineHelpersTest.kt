@@ -89,8 +89,8 @@ class SpatialPipelineHelpersTest {
                 SoundstageLayer.DRUMS to LayerSpatialPose(azimuthDeg = -20f, loop = false),
             ),
         )
-        val preset = SavedSoundstagePreset.fromConfig(id = "p1", name = "Loop Test", config = cfg)
-        val roundTrip = SoundstagePresetStore.fromJsonArray(SoundstagePresetStore.toJsonArray(listOf(preset))).first()
+        val preset = SavedSoundstagePreset(id = "p1", name = "Loop Test", config = cfg)
+        val roundTrip = SoundstagePresetStore.importFromJson(SoundstagePresetStore.exportToJson(preset))
         val applied = roundTrip.applyTo(SoundstageConfig())
         assertTrue(applied.poseFor(SoundstageLayer.VOCALS).loop)
         assertTrue(!applied.poseFor(SoundstageLayer.DRUMS).loop)

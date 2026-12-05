@@ -1068,7 +1068,7 @@ fun SpatialSoundstageScreen(
                             label = "Lớp đang chỉnh",
                             values = loadedLayers.map { it.label },
                             selectedIndex = layerIdx,
-                            onSelected = { idx -> selectedLayer = loadedLayers[idx] },
+                            onSelected = { idx -> vm.selectedLayer.value = loadedLayers[idx] },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         AccessibleSliderColumn(

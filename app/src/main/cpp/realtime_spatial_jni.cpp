@@ -732,7 +732,7 @@ public:
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> lock(audioMutex_);
             if (!initialized_ || !inInterleaved || !outInterleaved || numFrames <= 0) return;
             const int count = std::min(numFrames, frameSize_);
             const float targetWet = params_.enabled ? 1.0f : 0.0f;

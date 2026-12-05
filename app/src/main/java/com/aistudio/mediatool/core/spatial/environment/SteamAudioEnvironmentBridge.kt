@@ -1,0 +1,344 @@
+package com.aistudio.mediatool.core.spatial.environment
+
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Thread-safe JNI bridge to the native Steam Audio 3D Acoustic Environment Engine
+ * (`steam_audio_environment_jni.cpp` + `libphonon.so`).
+ */
+class SteamAudioEnvironmentBridge private constructor(
+    initialHandle: Long,
+    val sampleRate: Int,
+    val frameSize: Int,
+    val maxSources: Int,
+) : Closeable {
+
+    private val handleRef = AtomicLong(initialHandle)
+    private val telemetryScratch = FloatArray(12)
+
+    val isOpen: Boolean
+        get() = handleRef.get() != 0L
+
+    fun applyConfig(config: AcousticEnvironmentConfig, runSync: Boolean = false): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+
+        val safeRoom = config.room.sanitized()
+        val ok = nativeSetRoomGeometry(
+            handle = h,
+            widthX = safeRoom.widthX,
+            lengthY = safeRoom.lengthY,
+            heightZ = safeRoom.heightZ,
+            surfaceMaterials42 = config.surfaces.toPackedFloatArray(),
+            wallObstaclesFlat = WallObstacle.packAll(config.walls, safeRoom),
+        )
+        if (!ok) return false
+
+        updateListenerPose(config.listener.clampedTo(safeRoom))
+        config.sources.take(maxSources).forEach { src ->
+            updateSource(src.clampedTo(safeRoom))
+        }
+        updateSimulationOptions(config.options)
+
+        if (runSync) {
+            nativeRunSimulationSync(h)
+        }
+        return true
+    }
+
+    fun updateRoomGeometry(
+        room: RoomDimensions,
+        surfaces: RoomSurfaceMaterials,
+        walls: List<WallObstacle> = emptyList(),
+    ): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+        val safeRoom = room.sanitized()
+        return nativeSetRoomGeometry(
+            handle = h,
+            widthX = safeRoom.widthX,
+            lengthY = safeRoom.lengthY,
+            heightZ = safeRoom.heightZ,
+            surfaceMaterials42 = surfaces.toPackedFloatArray(),
+            wallObstaclesFlat = WallObstacle.packAll(walls, safeRoom),
+        )
+    }
+
+    fun updateListenerPose(pose: ListenerPose) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        nativeSetListenerPose(h, pose.x, pose.y, pose.z, pose.yawDeg, pose.pitchDeg, pose.rollDeg)
+    }
+
+    fun updateSource(source: EnvironmentSource) {
+        val h = handleRef.get()
+        if (h == 0L || source.index !in 0 until maxSources) return
+        nativeSetSourceSpec(
+            handle = h,
+            sourceIndex = source.index,
+            x = source.x,
+            y = source.y,
+            z = source.z,
+            radiusM = source.radiusM,
+            gain = source.gain,
+            directivityWeight = source.directivityWeight,
+            directivityPower = source.directivityPower,
+            yawDeg = source.yawDeg,
+            pitchDeg = source.pitchDeg,
+            active = source.active,
+        )
+    }
+
+    fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        val q = options.qualityTier
+        nativeSetQuality(
+            handle = h,
+            numRays = q.numRays,
+            numBounces = q.numBounces,
+            durationSec = q.durationSec,
+            ambisonicsOrder = q.ambisonicsOrder,
+            occlusionSamples = q.occlusionSamples,
+            numTransmissionRays = q.numTransmissionRays,
+            hybridTransitionSec = q.hybridTransitionSec,
+            hybridOverlap = q.hybridOverlap,
+            directMix = options.directMix,
+            reflectionsMix = options.reflectionsMix,
+            enableOcclusion = options.enableOcclusion,
+            enableTransmission = options.enableTransmission,
+            enableAirAbsorption = options.enableAirAbsorption,
+            enableReflections = options.enableReflections,
+        )
+    }
+
+    fun setSofaHrtf(sofaFilePath: String?): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+        return nativeSetSofaHrtf(h, sofaFilePath)
+    }
+
+    fun setHeadphoneEq(
+        preampDb: Float,
+        filterTypes: IntArray?,
+        freqs: FloatArray?,
+        gains: FloatArray?,
+        qs: FloatArray?,
+    ) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        nativeSetHeadphoneEq(h, preampDb, filterTypes, freqs, gains, qs)
+    }
+
+    fun runSimulationSync() {
+        val h = handleRef.get()
+        if (h != 0L) nativeRunSimulationSync(h)
+    }
+
+    fun resetAudioState() {
+        val h = handleRef.get()
+        if (h != 0L) nativeResetAudioState(h)
+    }
+
+    fun processStereoInterleaved(
+        stereoIn: FloatArray,
+        stereoOut: FloatArray,
+        numFrames: Int,
+    ): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+        return nativeProcessStereoInterleaved(h, stereoIn, stereoOut, numFrames)
+    }
+
+    /**
+     * Renders up to [maxSources] independent mono sources packed planarly in [planarInputs]
+     * (`sourceCount * numFrames` floats: `[src0[0..N-1], src1[0..N-1], ...]`) to binaural stereo.
+     */
+    fun processMultiSourcePlanar(
+        planarInputs: FloatArray,
+        sourceCount: Int,
+        stereoOut: FloatArray,
+        numFrames: Int,
+    ): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+        return nativeProcessMultiSourcePlanar(h, planarInputs, sourceCount, stereoOut, numFrames)
+    }
+
+    /**
+     * Flushes the room's natural reflection/reverb tail by feeding silence (for offline export).
+     */
+    fun processTail(stereoOut: FloatArray, numFrames: Int): Boolean {
+        val h = handleRef.get()
+        if (h == 0L) return false
+        return nativeProcessTail(h, stereoOut, numFrames)
+    }
+
+    @Synchronized
+    fun readSourceTelemetry(sourceIndex: Int): SourceAcousticTelemetry? {
+        val h = handleRef.get()
+        if (h == 0L || sourceIndex !in 0 until maxSources) return null
+        if (!nativeGetSourceTelemetry(h, sourceIndex, telemetryScratch)) return null
+        return SourceAcousticTelemetry(
+            sourceIndex = sourceIndex,
+            distanceMeters = telemetryScratch[0],
+            distanceAttenuation = telemetryScratch[1],
+            occlusionFactor = telemetryScratch[2],
+            transmissionLow = telemetryScratch[3],
+            transmissionMid = telemetryScratch[4],
+            transmissionHigh = telemetryScratch[5],
+            airAbsorptionLow = telemetryScratch[6],
+            airAbsorptionMid = telemetryScratch[7],
+            airAbsorptionHigh = telemetryScratch[8],
+            rt60LowSeconds = telemetryScratch[9],
+            rt60MidSeconds = telemetryScratch[10],
+            rt60HighSeconds = telemetryScratch[11],
+        )
+    }
+
+    override fun close() {
+        val h = handleRef.getAndSet(0L)
+        if (h != 0L) {
+            nativeDestroy(h)
+        }
+    }
+
+    private external fun nativeCreate(
+        sampleRate: Int,
+        frameSize: Int,
+        maxSources: Int,
+        maxOrder: Int,
+        maxDurationSec: Float,
+        sofaPath: String?,
+    ): Long
+
+    private external fun nativeDestroy(handle: Long)
+
+    private external fun nativeSetRoomGeometry(
+        handle: Long,
+        widthX: Float,
+        lengthY: Float,
+        heightZ: Float,
+        surfaceMaterials42: FloatArray,
+        wallObstaclesFlat: FloatArray,
+    ): Boolean
+
+    private external fun nativeSetListenerPose(
+        handle: Long,
+        x: Float,
+        y: Float,
+        z: Float,
+        yawDeg: Float,
+        pitchDeg: Float,
+        rollDeg: Float,
+    )
+
+    private external fun nativeSetSourceSpec(
+        handle: Long,
+        sourceIndex: Int,
+        x: Float,
+        y: Float,
+        z: Float,
+        radiusM: Float,
+        gain: Float,
+        directivityWeight: Float,
+        directivityPower: Float,
+        yawDeg: Float,
+        pitchDeg: Float,
+        active: Boolean,
+    )
+
+    private external fun nativeSetQuality(
+        handle: Long,
+        numRays: Int,
+        numBounces: Int,
+        durationSec: Float,
+        ambisonicsOrder: Int,
+        occlusionSamples: Int,
+        numTransmissionRays: Int,
+        hybridTransitionSec: Float,
+        hybridOverlap: Float,
+        directMix: Float,
+        reflectionsMix: Float,
+        enableOcclusion: Boolean,
+        enableTransmission: Boolean,
+        enableAirAbsorption: Boolean,
+        enableReflections: Boolean,
+    )
+
+    private external fun nativeSetSofaHrtf(handle: Long, sofaPath: String?): Boolean
+
+    private external fun nativeSetHeadphoneEq(
+        handle: Long,
+        preampDb: Float,
+        filterTypes: IntArray?,
+        freqs: FloatArray?,
+        gains: FloatArray?,
+        qs: FloatArray?,
+    )
+
+    private external fun nativeRunSimulationSync(handle: Long)
+    private external fun nativeResetAudioState(handle: Long)
+
+    private external fun nativeProcessStereoInterleaved(
+        handle: Long,
+        stereoIn: FloatArray,
+        stereoOut: FloatArray,
+        numFrames: Int,
+    ): Boolean
+
+    private external fun nativeProcessMultiSourcePlanar(
+        handle: Long,
+        planarInputs: FloatArray,
+        sourceCount: Int,
+        stereoOut: FloatArray,
+        numFrames: Int,
+    ): Boolean
+
+    private external fun nativeProcessTail(
+        handle: Long,
+        stereoOut: FloatArray,
+        numFrames: Int,
+    ): Boolean
+
+    private external fun nativeGetSourceTelemetry(
+        handle: Long,
+        sourceIndex: Int,
+        outTelemetry12: FloatArray,
+    ): Boolean
+
+    companion object {
+        @Volatile
+        private var nativeLoaded = false
+
+        @Synchronized
+        fun ensureNativeLoaded(): Boolean {
+            if (nativeLoaded) return true
+            return try {
+                System.loadLibrary("phonon")
+                System.loadLibrary("mediatool_spatial")
+                nativeLoaded = true
+                true
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+        }
+
+        fun create(
+            sampleRate: Int = 48000,
+            frameSize: Int = 512,
+            maxSources: Int = 2,
+            maxOrder: Int = 2,
+            maxDurationSec: Float = 2.5f,
+            sofaPath: String? = null,
+        ): SteamAudioEnvironmentBridge? {
+            if (!ensureNativeLoaded()) return null
+            val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
+            val handle = bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath)
+            if (handle == 0L) return null
+            bridge.handleRef.set(handle)
+            return bridge
+        }
+    }
+}

@@ -10,6 +10,7 @@ enum class SoundstageMode(val label: String) {
     BRIR_ROOM("Phòng thu thật (BRIR)"),
     MULTI_LAYER("Đa lớp"),
     MULTI_SPEAKER("Phòng nhiều loa (tối đa 6 loa)"),
+    ENVIRONMENT_3D("Môi trường 3D (Steam Audio)"),
     ;
 
     companion object {
@@ -371,6 +372,7 @@ data class SoundstageConfig(
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
     val customBrirPath: String? = null,
     val selectedBrirRoomId: String? = null,
+    val selectedEnvironmentPresetId: String? = null,
     val brirSurroundUpmix: Boolean = true,
     val preferredStemModelId: String? = null,
     val exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
@@ -564,6 +566,7 @@ object SoundstagePreferences {
             brirPreset = rawBrirPreset,
             customBrirPath = prefs.getString("custom_brir_path", null),
             selectedBrirRoomId = savedRoomId,
+            selectedEnvironmentPresetId = prefs.getString("selected_environment_preset_id", null),
             brirSurroundUpmix = prefs.getBoolean("brir_surround_upmix", true),
             preferredStemModelId = prefs.getString("preferred_stem_model_id", null),
             exportFormat = SoundstageExportFormat.fromName(prefs.getString("export_format", null)),
@@ -670,6 +673,8 @@ object SoundstagePreferences {
                 else putString("custom_brir_path", v.customBrirPath)
                 if (v.selectedBrirRoomId == null) remove("selected_brir_room_id")
                 else putString("selected_brir_room_id", v.selectedBrirRoomId)
+                if (v.selectedEnvironmentPresetId == null) remove("selected_environment_preset_id")
+                else putString("selected_environment_preset_id", v.selectedEnvironmentPresetId)
                 if (v.preferredStemModelId == null) remove("preferred_stem_model_id")
                 else putString("preferred_stem_model_id", v.preferredStemModelId)
                 if (v.customEqPath == null) remove("custom_eq_path")

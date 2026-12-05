@@ -22,3 +22,7 @@
 -keepclassmembers class * extends androidx.lifecycle.AndroidViewModel {
     public <init>(android.app.Application);
 }
+
+-keep class com.aistudio.mediatool.core.spatial.environment.SteamAudioEnvironmentBridge {
+    native <methods>;
+}

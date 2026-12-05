@@ -1,0 +1,356 @@
+package com.aistudio.mediatool.core.spatial.environment
+
+/**
+ * Architectural room dimensions in meters:
+ * - [widthX]: left (-X) to right (+X)
+ * - [lengthY]: back (-Y) to front (+Y)
+ * - [heightZ]: floor (0) to ceiling (+Z)
+ */
+data class RoomDimensions(
+    val widthX: Float = 6.0f,
+    val lengthY: Float = 8.0f,
+    val heightZ: Float = 3.2f,
+) {
+    val volumeCubicMeters: Float
+        get() = sanitized().let { it.widthX * it.lengthY * it.heightZ }
+
+    fun sanitized(): RoomDimensions = RoomDimensions(
+        widthX = widthX.coerceIn(MIN_SPAN_M, MAX_SPAN_M),
+        lengthY = lengthY.coerceIn(MIN_SPAN_M, MAX_SPAN_M),
+        heightZ = heightZ.coerceIn(MIN_HEIGHT_M, MAX_HEIGHT_M),
+    )
+
+    companion object {
+        const val MIN_SPAN_M = 1.5f
+        const val MAX_SPAN_M = 80.0f
+        const val MIN_HEIGHT_M = 2.0f
+        const val MAX_HEIGHT_M = 30.0f
+    }
+}
+
+/**
+ * Independent acoustic materials for the 6 enclosing room boundaries.
+ */
+data class RoomSurfaceMaterials(
+    val floor: AcousticMaterial = AcousticMaterialPreset.WOOD.toMaterial(),
+    val ceiling: AcousticMaterial = AcousticMaterialPreset.PLASTER.toMaterial(),
+    val frontWall: AcousticMaterial = AcousticMaterialPreset.PLASTER.toMaterial(),
+    val backWall: AcousticMaterial = AcousticMaterialPreset.PLASTER.toMaterial(),
+    val leftWall: AcousticMaterial = AcousticMaterialPreset.PLASTER.toMaterial(),
+    val rightWall: AcousticMaterial = AcousticMaterialPreset.PLASTER.toMaterial(),
+) {
+    fun toPackedFloatArray(): FloatArray {
+        val out = FloatArray(42)
+        floor.packInto(out, 0)
+        ceiling.packInto(out, 7)
+        frontWall.packInto(out, 14)
+        backWall.packInto(out, 21)
+        leftWall.packInto(out, 28)
+        rightWall.packInto(out, 35)
+        return out
+    }
+}
+
+/**
+ * Calibrated real-world room templates with physical (X, Y, Z) dimensions and surface materials.
+ */
+enum class AcousticRoomPreset(
+    val displayNameVi: String,
+    val dimensions: RoomDimensions,
+    val surfaces: RoomSurfaceMaterials,
+) {
+    MASTERING_STUDIO(
+        displayNameVi = "Phòng thu Mastering (4.5 × 5.5 × 2.8 m)",
+        dimensions = RoomDimensions(widthX = 4.5f, lengthY = 5.5f, heightZ = 2.8f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.WOOD.toMaterial(),
+            ceiling = AcousticMaterialPreset.ACOUSTIC_FOAM.toMaterial(),
+            frontWall = AcousticMaterialPreset.ACOUSTIC_FOAM.toMaterial(),
+            backWall = AcousticMaterialPreset.HEAVY_CURTAIN.toMaterial(),
+            leftWall = AcousticMaterialPreset.ACOUSTIC_FOAM.toMaterial(),
+            rightWall = AcousticMaterialPreset.ACOUSTIC_FOAM.toMaterial(),
+        ),
+    ),
+    LIVING_ROOM(
+        displayNameVi = "Phòng khách gia đình (5.0 × 6.5 × 3.0 m)",
+        dimensions = RoomDimensions(widthX = 5.0f, lengthY = 6.5f, heightZ = 3.0f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.CARPET.toMaterial(),
+            ceiling = AcousticMaterialPreset.PLASTER.toMaterial(),
+            frontWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+            backWall = AcousticMaterialPreset.HEAVY_CURTAIN.toMaterial(),
+            leftWall = AcousticMaterialPreset.GLASS.toMaterial(),
+            rightWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+        ),
+    ),
+    RECITAL_HALL(
+        displayNameVi = "Phòng hòa nhạc vừa (10 × 14 × 6 m)",
+        dimensions = RoomDimensions(widthX = 10.0f, lengthY = 14.0f, heightZ = 6.0f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.WOOD.toMaterial(),
+            ceiling = AcousticMaterialPreset.WOOD.toMaterial(),
+            frontWall = AcousticMaterialPreset.WOOD.toMaterial(),
+            backWall = AcousticMaterialPreset.HEAVY_CURTAIN.toMaterial(),
+            leftWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+            rightWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+        ),
+    ),
+    CONCERT_HALL(
+        displayNameVi = "Nhà hát lớn (18 × 26 × 12 m)",
+        dimensions = RoomDimensions(widthX = 18.0f, lengthY = 26.0f, heightZ = 12.0f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.WOOD.toMaterial(),
+            ceiling = AcousticMaterialPreset.PLASTER.toMaterial(),
+            frontWall = AcousticMaterialPreset.WOOD.toMaterial(),
+            backWall = AcousticMaterialPreset.CARPET.toMaterial(),
+            leftWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+            rightWall = AcousticMaterialPreset.PLASTER.toMaterial(),
+        ),
+    ),
+    CONCRETE_GARAGE(
+        displayNameVi = "Phòng bê tông dội mạnh (7 × 9 × 3.2 m)",
+        dimensions = RoomDimensions(widthX = 7.0f, lengthY = 9.0f, heightZ = 3.2f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.CONCRETE.toMaterial(),
+            ceiling = AcousticMaterialPreset.CONCRETE.toMaterial(),
+            frontWall = AcousticMaterialPreset.CONCRETE.toMaterial(),
+            backWall = AcousticMaterialPreset.CONCRETE.toMaterial(),
+            leftWall = AcousticMaterialPreset.BRICK.toMaterial(),
+            rightWall = AcousticMaterialPreset.BRICK.toMaterial(),
+        ),
+    ),
+    OUTDOOR_OPEN(
+        displayNameVi = "Ngoài trời mở (30 × 30 × 15 m)",
+        dimensions = RoomDimensions(widthX = 30.0f, lengthY = 30.0f, heightZ = 15.0f),
+        surfaces = RoomSurfaceMaterials(
+            floor = AcousticMaterialPreset.GENERIC.toMaterial(),
+            ceiling = AcousticMaterialPreset.OPEN_AIR.toMaterial(),
+            frontWall = AcousticMaterialPreset.OPEN_AIR.toMaterial(),
+            backWall = AcousticMaterialPreset.OPEN_AIR.toMaterial(),
+            leftWall = AcousticMaterialPreset.OPEN_AIR.toMaterial(),
+            rightWall = AcousticMaterialPreset.OPEN_AIR.toMaterial(),
+        ),
+    );
+
+    fun toDefaultConfig(): AcousticEnvironmentConfig = AcousticEnvironmentConfig(
+        room = dimensions,
+        surfaces = surfaces,
+        listener = ListenerPose(x = 0.0f, y = -dimensions.lengthY * 0.15f, z = 1.65f).clampedTo(dimensions),
+        sources = AcousticEnvironmentConfig.defaultStereoSources(dimensions),
+    )
+}
+
+/**
+ * A 3D interior wall, acoustic panel, or divider placed inside the room.
+ * Steam Audio ray traces volumetric occlusion, 3-band transmission, and reflections against it.
+ */
+data class WallObstacle(
+    val id: String,
+    val label: String = "Vách ngăn",
+    val centerX: Float = 0.0f,
+    val centerY: Float = 0.0f,
+    val centerZ: Float = 1.5f,
+    val width: Float = 2.0f,
+    val height: Float = 3.0f,
+    val thickness: Float = 0.2f,
+    val yawDeg: Float = 0.0f,
+    val material: AcousticMaterial = AcousticMaterialPreset.CONCRETE.toMaterial(),
+) {
+    fun clampedTo(room: RoomDimensions): WallObstacle {
+        val r = room.sanitized()
+        val w = width.coerceIn(0.2f, r.widthX)
+        val h = height.coerceIn(0.2f, r.heightZ)
+        val t = thickness.coerceIn(0.05f, 2.0f)
+        return copy(
+            centerX = centerX.coerceIn(-r.widthX * 0.49f, r.widthX * 0.49f),
+            centerY = centerY.coerceIn(-r.lengthY * 0.49f, r.lengthY * 0.49f),
+            centerZ = centerZ.coerceIn(h * 0.5f, r.heightZ - h * 0.5f),
+            width = w,
+            height = h,
+            thickness = t,
+            yawDeg = ((yawDeg % 360f) + 540f) % 360f - 180f,
+            material = material.sanitized(),
+        )
+    }
+
+    companion object {
+        const val FLOATS_PER_WALL = 14
+
+        fun packAll(walls: List<WallObstacle>, room: RoomDimensions): FloatArray {
+            if (walls.isEmpty()) return FloatArray(0)
+            val limited = walls.take(32)
+            val out = FloatArray(limited.size * FLOATS_PER_WALL)
+            limited.forEachIndexed { idx, raw ->
+                val w = raw.clampedTo(room)
+                val b = idx * FLOATS_PER_WALL
+                out[b + 0] = w.centerX
+                out[b + 1] = w.centerY
+                out[b + 2] = w.centerZ
+                out[b + 3] = w.width
+                out[b + 4] = w.height
+                out[b + 5] = w.thickness
+                out[b + 6] = w.yawDeg
+                w.material.packInto(out, b + 7)
+            }
+            return out
+        }
+    }
+}
+
+/**
+ * 6DoF listener position and head orientation inside the room (architectural coordinates).
+ */
+data class ListenerPose(
+    val x: Float = 0.0f,
+    val y: Float = -1.2f,
+    val z: Float = 1.65f,
+    val yawDeg: Float = 0.0f,
+    val pitchDeg: Float = 0.0f,
+    val rollDeg: Float = 0.0f,
+) {
+    fun clampedTo(room: RoomDimensions): ListenerPose {
+        val r = room.sanitized()
+        return ListenerPose(
+            x = x.coerceIn(-r.widthX * 0.48f, r.widthX * 0.48f),
+            y = y.coerceIn(-r.lengthY * 0.48f, r.lengthY * 0.48f),
+            z = z.coerceIn(0.25f, r.heightZ - 0.15f),
+            yawDeg = ((yawDeg % 360f) + 540f) % 360f - 180f,
+            pitchDeg = pitchDeg.coerceIn(-85f, 85f),
+            rollDeg = rollDeg.coerceIn(-60f, 60f),
+        )
+    }
+}
+
+/**
+ * A 3D sound source (speaker or instrument) placed at an architectural coordinate inside the room.
+ */
+data class EnvironmentSource(
+    val index: Int,
+    val label: String,
+    val x: Float,
+    val y: Float,
+    val z: Float = 1.4f,
+    val radiusM: Float = 0.25f,
+    val gain: Float = 1.0f,
+    val directivityWeight: Float = 0.0f,
+    val directivityPower: Float = 1.0f,
+    val yawDeg: Float = 180.0f,
+    val pitchDeg: Float = 0.0f,
+    val active: Boolean = true,
+) {
+    fun clampedTo(room: RoomDimensions): EnvironmentSource {
+        val r = room.sanitized()
+        return copy(
+            x = x.coerceIn(-r.widthX * 0.48f, r.widthX * 0.48f),
+            y = y.coerceIn(-r.lengthY * 0.48f, r.lengthY * 0.48f),
+            z = z.coerceIn(0.15f, r.heightZ - 0.15f),
+            radiusM = radiusM.coerceIn(0.05f, 2.0f),
+            gain = gain.coerceIn(0.0f, 2.0f),
+            directivityWeight = directivityWeight.coerceIn(0.0f, 1.0f),
+            directivityPower = directivityPower.coerceIn(0.5f, 8.0f),
+        )
+    }
+}
+
+enum class EnvironmentQualityTier(
+    val numRays: Int,
+    val numBounces: Int,
+    val durationSec: Float,
+    val ambisonicsOrder: Int,
+    val occlusionSamples: Int,
+    val numTransmissionRays: Int,
+    val hybridTransitionSec: Float,
+    val hybridOverlap: Float,
+) {
+    MOBILE_BALANCED(
+        numRays = 1024,
+        numBounces = 5,
+        durationSec = 1.5f,
+        ambisonicsOrder = 1,
+        occlusionSamples = 16,
+        numTransmissionRays = 2,
+        hybridTransitionSec = 0.5f,
+        hybridOverlap = 0.25f,
+    ),
+    HIGH_FIDELITY(
+        numRays = 2048,
+        numBounces = 8,
+        durationSec = 2.0f,
+        ambisonicsOrder = 2,
+        occlusionSamples = 32,
+        numTransmissionRays = 3,
+        hybridTransitionSec = 0.8f,
+        hybridOverlap = 0.25f,
+    ),
+    ULTRA_OFFLINE(
+        numRays = 4096,
+        numBounces = 12,
+        durationSec = 2.5f,
+        ambisonicsOrder = 2,
+        occlusionSamples = 64,
+        numTransmissionRays = 4,
+        hybridTransitionSec = 1.2f,
+        hybridOverlap = 0.25f,
+    ),
+}
+
+data class EnvironmentSimulationOptions(
+    val qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
+    val directMix: Float = 1.0f,
+    val reflectionsMix: Float = 1.0f,
+    val enableOcclusion: Boolean = true,
+    val enableTransmission: Boolean = true,
+    val enableAirAbsorption: Boolean = true,
+    val enableReflections: Boolean = true,
+)
+
+/**
+ * Full configuration snapshot of an acoustic room environment.
+ */
+data class AcousticEnvironmentConfig(
+    val room: RoomDimensions = RoomDimensions(),
+    val surfaces: RoomSurfaceMaterials = RoomSurfaceMaterials(),
+    val walls: List<WallObstacle> = emptyList(),
+    val listener: ListenerPose = ListenerPose(),
+    val sources: List<EnvironmentSource> = defaultStereoSources(room),
+    val options: EnvironmentSimulationOptions = EnvironmentSimulationOptions(),
+    val sofaHrtfPath: String? = null,
+) {
+    companion object {
+        fun defaultStereoSources(room: RoomDimensions = RoomDimensions()): List<EnvironmentSource> {
+            val r = room.sanitized()
+            val halfSpan = (r.widthX * 0.22f).coerceIn(0.6f, 3.0f)
+            val frontY = (r.lengthY * 0.25f).coerceIn(0.6f, r.lengthY * 0.42f)
+            val z = 1.4f.coerceIn(0.3f, r.heightZ - 0.3f)
+            return listOf(
+                EnvironmentSource(index = 0, label = "Loa trái (L)", x = -halfSpan, y = frontY, z = z),
+                EnvironmentSource(index = 1, label = "Loa phải (R)", x = halfSpan, y = frontY, z = z),
+            )
+        }
+    }
+}
+
+/**
+ * Physics telemetry computed by Steam Audio's ray tracer at the listener's current position.
+ */
+data class SourceAcousticTelemetry(
+    val sourceIndex: Int,
+    val distanceMeters: Float,
+    val distanceAttenuation: Float,
+    val occlusionFactor: Float,
+    val transmissionLow: Float,
+    val transmissionMid: Float,
+    val transmissionHigh: Float,
+    val airAbsorptionLow: Float,
+    val airAbsorptionMid: Float,
+    val airAbsorptionHigh: Float,
+    val rt60LowSeconds: Float,
+    val rt60MidSeconds: Float,
+    val rt60HighSeconds: Float,
+) {
+    val averageRt60Seconds: Float
+        get() = (rt60LowSeconds + rt60MidSeconds + rt60HighSeconds) / 3.0f
+
+    val isOccluded: Boolean
+        get() = occlusionFactor < 0.99f
+}

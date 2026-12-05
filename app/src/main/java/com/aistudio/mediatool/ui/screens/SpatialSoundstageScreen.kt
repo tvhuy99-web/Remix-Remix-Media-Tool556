@@ -98,6 +98,7 @@ import com.aistudio.mediatool.core.spatial.SoundstageExportFormat
 import com.aistudio.mediatool.core.spatial.SoundstageExporter
 import com.aistudio.mediatool.core.spatial.SoundstageLayer
 import com.aistudio.mediatool.core.spatial.SoundstageMode
+import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
 import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SoundstageSpeakerSlot
 import com.aistudio.mediatool.core.spatial.SpeakerPositionPreset
@@ -197,6 +198,8 @@ fun SpatialSoundstageScreen(
     val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers
     val useMultiPlayer = isMultiReady || isSpeakerReady
     val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
+    val isEnvironmentMode = config.mode == SoundstageMode.ENVIRONMENT_3D
+    var activeEnvironmentPreset by remember { mutableStateOf<SavedEnvironmentPreset?>(null) }
 
     fun updateConfig(next: SoundstageConfig, preservePreset: Boolean = false) {
         if (!preservePreset) {
@@ -887,7 +890,22 @@ fun SpatialSoundstageScreen(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (isBrirActive) {
+                if (isEnvironmentMode) {
+                    EnvironmentModeSection(
+                        selectedPresetId = config.selectedEnvironmentPresetId,
+                        onSelectedPresetIdChange = { nextId ->
+                            updateConfig(
+                                config.copy(selectedEnvironmentPresetId = nextId),
+                                preservePreset = true,
+                            )
+                        },
+                        onEnterEnvironment = { preset ->
+                            player.pause()
+                            multiPlayer.pause()
+                            activeEnvironmentPreset = preset
+                        },
+                    )
+                } else if (isBrirActive) {
                     val activeBrirRoom = brirRooms.firstOrNull { it.id == config.selectedBrirRoomId }
                         ?: brirRooms.firstOrNull()
                     val activeBrirLabel = activeBrirRoom?.name ?: "Chưa có phòng BRIR"
@@ -1166,7 +1184,7 @@ fun SpatialSoundstageScreen(
                             )
                         }
                     }
-                } else if (!isBrirActive) {
+                } else if (!isBrirActive && !isEnvironmentMode) {
                     AccessibleValueSlider(
                         label = "Độ rộng",
                         valueDescription = "${config.widthPercent.roundToInt()}%",
@@ -1196,7 +1214,7 @@ fun SpatialSoundstageScreen(
                         valueRange = 0.8f..5.0f,
                     )
                 }
-                if (!isBrirActive) {
+                if (!isBrirActive && !isEnvironmentMode) {
                     AccessibleValueSlider(
                         label = "Độ dày nguồn âm",
                         valueDescription = "${String.format(Locale.US, "%.2f", config.sourceRadiusM)} m",
@@ -1225,6 +1243,7 @@ fun SpatialSoundstageScreen(
             }
 
             // 3. Tốc độ, tông & âm sắc (chỉnh trực tiếp cho bài hát, đặt trước Môi trường)
+            if (!isEnvironmentMode) {
             ToolSectionCard(title = "Tốc độ, tông & âm sắc") {
                 val semiRounded = config.pitchSemitones.roundToInt()
                 val semiText = if (semiRounded > 0) "+$semiRounded nửa cung" else "$semiRounded nửa cung"
@@ -1259,8 +1278,10 @@ fun SpatialSoundstageScreen(
                 )
             }
 
+            }
+
             // 4. Môi trường & Phòng nghe (chỉ dùng cho chế độ OpenAL Soft)
-            if (!isBrirActive) {
+            if (!isBrirActive && !isEnvironmentMode) {
                 ToolSectionCard(title = "Môi trường & Phòng nghe") {
                     CompactDropdown(
                         label = "Không gian",
@@ -1319,6 +1340,13 @@ fun SpatialSoundstageScreen(
                 }
             }
         }
+    }
+
+    activeEnvironmentPreset?.let { envPreset ->
+        InteractiveEnvironmentOverlay(
+            preset = envPreset,
+            onExit = { activeEnvironmentPreset = null },
+        )
     }
 
     if (showPresetPickerDialog) {

@@ -55,11 +55,19 @@ target_compile_options(
     -O3
 )
 
+add_library(phonon SHARED IMPORTED)
+set_target_properties(
+    phonon
+    PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libphonon.so"
+)
+
 add_library(
     mediatool_spatial
     SHARED
     realtime_spatial_jni.cpp
     multi_object_spatial_jni.cpp
+    steam_audio_environment_jni.cpp
 )
 
 target_compile_definitions(
@@ -73,6 +81,7 @@ target_include_directories(
     mediatool_spatial
     PRIVATE
     "${openal_soft_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steam_audio/include"
 )
 
 target_compile_options(
@@ -90,6 +99,7 @@ target_link_libraries(
     PRIVATE
     OpenAL
     pffft
+    phonon
     android
     log
 )

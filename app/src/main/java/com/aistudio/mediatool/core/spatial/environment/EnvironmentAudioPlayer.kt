@@ -5,7 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
-import com.aistudio.mediatool.core.media.MediaEngine
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -162,7 +161,10 @@ class EnvironmentAudioPlayer(
             }
 
             val id = "dev_${UUID.randomUUID().toString().take(8)}"
-            val srcCopy = MediaEngine.copyUriToTempFile(appContext, uri, "env_src_$id")
+            val srcCopy = File(cacheDir, "env_src_$id.tmp")
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                srcCopy.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("Không mở được tệp âm thanh")
             val pcmFile = File(cacheDir, "$id.f32")
             try {
                 val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${pcmFile.absolutePath}\""

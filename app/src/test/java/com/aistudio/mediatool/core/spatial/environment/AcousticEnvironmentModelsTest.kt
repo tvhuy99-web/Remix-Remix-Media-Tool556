@@ -2,6 +2,8 @@ package com.aistudio.mediatool.core.spatial.environment
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -108,5 +110,64 @@ class AcousticEnvironmentModelsTest {
 
         val blocked = clear.copy(occlusionFactor = 0.15f)
         assertTrue(blocked.isOccluded)
+    }
+
+    @Test
+    fun verticalWallObstacleUsesMaxRoomSpanNotJustWidthX() {
+        val narrowLongRoom = RoomDimensions(widthX = 4.0f, lengthY = 12.0f, heightZ = 3.2f)
+        val verticalWall = WallObstacle(
+            id = "w_vert",
+            centerX = 0f,
+            centerY = 0f,
+            centerZ = 1.6f,
+            width = 9.0f,
+            height = 3.2f,
+            thickness = 0.15f,
+            yawDeg = 90f,
+        ).clampedTo(narrowLongRoom)
+        assertEquals(9.0f, verticalWall.width, 1e-4f)
+    }
+
+    @Test
+    fun segmentCollisionPreventsTunnelingThroughThinWallOnLargeStep() {
+        val thinWall = WallObstacle(
+            id = "w_thin",
+            label = "Vách bê tông",
+            centerX = 0f,
+            centerY = 0.5f,
+            centerZ = 1.5f,
+            width = 4.0f,
+            height = 3.0f,
+            thickness = 0.2f,
+            yawDeg = 0f,
+        )
+        // 1.0m step from Y=0.0 to Y=1.0 completely jumps over Y=0.5 wall, must still collide
+        val hit = findCollidingWallObstacleSegment(
+            walls = listOf(thinWall),
+            fromX = 0f, fromY = 0.0f, fromZ = 1.6f,
+            toX = 0f, toY = 1.0f, toZ = 1.6f,
+        )
+        assertNotNull(hit)
+        assertEquals("w_thin", hit!!.wall.id)
+        // Expanded half-thickness is 0.1 + 0.22 = 0.32 -> impact at Y = 0.5 - 0.32 = 0.18
+        assertEquals(0.18f, hit.impactY, 1e-3f)
+
+        // Rotated 90-degree vertical wall at X=0.5: 1.0m step from X=0 to X=1 must collide
+        val vertWall = thinWall.copy(id = "w_vert", centerX = 0.5f, centerY = 0f, yawDeg = 90f)
+        val hitVert = findCollidingWallObstacleSegment(
+            walls = listOf(vertWall),
+            fromX = 0.0f, fromY = 0f, fromZ = 1.6f,
+            toX = 1.0f, toY = 0f, toZ = 1.6f,
+        )
+        assertNotNull(hitVert)
+        assertEquals(0.18f, hitVert!!.impactX, 1e-3f)
+
+        // Stepping out when already starting inside a wall is allowed so user cannot get stuck
+        val escape = findCollidingWallObstacleSegment(
+            walls = listOf(thinWall),
+            fromX = 0f, fromY = 0.5f, fromZ = 1.6f,
+            toX = 0f, toY = 1.5f, toZ = 1.6f,
+        )
+        assertNull(escape)
     }
 }

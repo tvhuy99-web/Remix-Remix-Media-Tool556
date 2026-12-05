@@ -1049,7 +1049,7 @@ private fun WallObstaclesDialog(
                                 centerX = 0f,
                                 centerY = 0f,
                                 centerZ = roomDims.heightZ * 0.5f,
-                                width = (roomDims.lengthY * 0.65f).coerceIn(0.6f, roomDims.widthX),
+                                width = (roomDims.lengthY * 0.65f).coerceIn(0.6f, maxOf(roomDims.widthX, roomDims.lengthY)),
                                 height = roomDims.heightZ,
                                 thickness = 0.1f,
                                 yawDeg = 90f,

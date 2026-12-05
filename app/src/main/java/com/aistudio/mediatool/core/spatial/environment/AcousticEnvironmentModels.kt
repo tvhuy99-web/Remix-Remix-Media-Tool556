@@ -1,5 +1,9 @@
 package com.aistudio.mediatool.core.spatial.environment
 
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
 /**
  * Architectural room dimensions in meters:
  * - [widthX]: left (-X) to right (+X)
@@ -158,7 +162,7 @@ data class WallObstacle(
 ) {
     fun clampedTo(room: RoomDimensions): WallObstacle {
         val r = room.sanitized()
-        val w = width.coerceIn(0.2f, r.widthX)
+        val w = width.coerceIn(0.2f, maxOf(r.widthX, r.lengthY))
         val h = height.coerceIn(0.2f, r.heightZ)
         val t = thickness.coerceIn(0.05f, 2.0f)
         return copy(
@@ -353,4 +357,108 @@ data class SourceAcousticTelemetry(
 
     val isOccluded: Boolean
         get() = occlusionFactor < 0.99f
+}
+
+/**
+ * Result of a 3D movement segment colliding with an interior [WallObstacle].
+ */
+data class WallCollisionHit(
+    val wall: WallObstacle,
+    val impactX: Float,
+    val impactY: Float,
+    val impactZ: Float,
+)
+
+/**
+ * Checks whether the 3D movement segment from `(fromX, fromY, fromZ)` to `(toX, toY, toZ)`
+ * intersects any interior [WallObstacle] expanded by [listenerRadiusM] horizontally and 0.10m vertically.
+ *
+ * Uses the Slab Method in each wall's local rotated frame so large steps (e.g. 1.0 m) cannot tunnel
+ * through thin walls (e.g. 0.2 m). If the listener starts already inside a wall and steps out into
+ * free space, movement is allowed so they never get permanently stuck.
+ */
+fun findCollidingWallObstacleSegment(
+    walls: List<WallObstacle>,
+    fromX: Float,
+    fromY: Float,
+    fromZ: Float,
+    toX: Float,
+    toY: Float,
+    toZ: Float,
+    listenerRadiusM: Float = 0.22f,
+): WallCollisionHit? {
+    var bestHit: WallCollisionHit? = null
+    var bestT = Float.POSITIVE_INFINITY
+
+    for (wall in walls) {
+        val rad = Math.toRadians(wall.yawDeg.toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+
+        val dx0 = fromX - wall.centerX
+        val dy0 = fromY - wall.centerY
+        val p0x = dx0 * c + dy0 * s
+        val p0y = -dx0 * s + dy0 * c
+        val p0z = fromZ - wall.centerZ
+
+        val dx1 = toX - wall.centerX
+        val dy1 = toY - wall.centerY
+        val p1x = dx1 * c + dy1 * s
+        val p1y = -dx1 * s + dy1 * c
+        val p1z = toZ - wall.centerZ
+
+        val halfW = wall.width * 0.5f + listenerRadiusM
+        val halfT = wall.thickness * 0.5f + listenerRadiusM
+        val halfH = wall.height * 0.5f + 0.10f
+
+        val startInside = abs(p0x) <= halfW && abs(p0y) <= halfT && abs(p0z) <= halfH
+        val endInside = abs(p1x) <= halfW && abs(p1y) <= halfT && abs(p1z) <= halfH
+        if (startInside && !endInside) {
+            continue
+        }
+
+        var tMin = 0f
+        var tMax = 1f
+        var hit = true
+
+        val p0Arr = floatArrayOf(p0x, p0y, p0z)
+        val p1Arr = floatArrayOf(p1x, p1y, p1z)
+        val extArr = floatArrayOf(halfW, halfT, halfH)
+        for (axis in 0 until 3) {
+            val d = p1Arr[axis] - p0Arr[axis]
+            val ext = extArr[axis]
+            if (abs(d) < 1e-6f) {
+                if (p0Arr[axis] < -ext || p0Arr[axis] > ext) {
+                    hit = false
+                    break
+                }
+            } else {
+                val invD = 1f / d
+                var t1 = (-ext - p0Arr[axis]) * invD
+                var t2 = (ext - p0Arr[axis]) * invD
+                if (t1 > t2) {
+                    val tmp = t1
+                    t1 = t2
+                    t2 = tmp
+                }
+                if (t1 > tMin) tMin = t1
+                if (t2 < tMax) tMax = t2
+                if (tMin > tMax) {
+                    hit = false
+                    break
+                }
+            }
+        }
+
+        if (hit && tMin < bestT) {
+            bestT = tMin
+            bestHit = WallCollisionHit(
+                wall = wall,
+                impactX = fromX + (toX - fromX) * tMin,
+                impactY = fromY + (toY - fromY) * tMin,
+                impactZ = fromZ + (toZ - fromZ) * tMin,
+            )
+        }
+    }
+    return bestHit
 }

@@ -422,7 +422,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
-        bridge?.runDirectSimulationSync()
+        scope.launch { bridge?.runDirectSimulationSync() }
         synchronized(sfxLock) {
             sfxFootstepState.samples = clip
             sfxFootstepState.cursor = 0
@@ -450,7 +450,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
-        bridge?.runDirectSimulationSync()
+        scope.launch { bridge?.runDirectSimulationSync() }
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -477,7 +477,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
-        bridge?.runDirectSimulationSync()
+        scope.launch { bridge?.runDirectSimulationSync() }
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -503,7 +503,7 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims()),
         )
-        bridge?.runDirectSimulationSync()
+        scope.launch { bridge?.runDirectSimulationSync() }
         synchronized(sfxLock) {
             sfxWorldState.samples = clip
             sfxWorldState.cursor = 0
@@ -703,7 +703,7 @@ class EnvironmentAudioPlayer(
 
             try {
                 val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
-                val cmd = "-y -i "${srcCopy.absolutePath}" -vn -filter_complex "$filter" -map "[L]" -f f32le "${pcmFileL.absolutePath}" -map "[R]" -f f32le "${pcmFileR.absolutePath}""
+                val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -filter_complex \"$filter\" -map \"[L]\" -f f32le \"${pcmFileL.absolutePath}\" -map \"[R]\" -f f32le \"${pcmFileR.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
                 if (!ReturnCode.isSuccess(session.returnCode) || !pcmFileL.isFile || !pcmFileR.isFile || pcmFileL.length() < 4L || pcmFileR.length() < 4L) {
                     runCatching { pcmFileL.delete() }
@@ -1159,6 +1159,16 @@ class EnvironmentAudioPlayer(
             runCatching { track.pause() }
             runCatching { track.flush() }
             runCatching { track.release() }
+        }
+    }
+
+    /**
+     * Safe fire-and-forget cleanup for UI `DisposableEffect.onDispose` blocks where the
+     * Composable's `rememberCoroutineScope()` is already cancelled.
+     */
+    fun releaseAsync() {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            release()
         }
     }
 

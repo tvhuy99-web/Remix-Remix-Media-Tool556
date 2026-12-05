@@ -431,7 +431,7 @@ public:
             walls_.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 WallObstacle w = walls[i];
-                w.width = clampF(w.width, 0.2f, room_.widthX, 2.0f);
+                w.width = clampF(w.width, 0.2f, std::max(room_.widthX, room_.lengthY), 2.0f);
                 w.height = clampF(w.height, 0.2f, room_.heightZ, 2.5f);
                 w.thickness = clampF(w.thickness, 0.05f, 2.0f, 0.2f);
                 w.material = sanitizeMaterial(w.material);
@@ -589,7 +589,11 @@ public:
 
     void runDirectSimulationSync() {
         if (!initialized_) return;
-        std::lock_guard<std::mutex> simLock(simRunMutex_);
+        std::unique_lock<std::mutex> simLock(simRunMutex_, std::try_to_lock);
+        if (!simLock.owns_lock()) {
+            // Worker is currently running reflections; directDirty_ is already set and will run next without blocking caller.
+            return;
+        }
         ListenerPose listenerSnap{};
         QualitySettings qSnap{};
         std::vector<SourceSpec> specsSnap;

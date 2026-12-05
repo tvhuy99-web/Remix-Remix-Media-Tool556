@@ -84,9 +84,8 @@ import com.aistudio.mediatool.core.spatial.environment.GesturePoint
 import com.aistudio.mediatool.core.spatial.environment.ListenerPose
 import com.aistudio.mediatool.core.spatial.environment.RoomDimensions
 import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
-import com.aistudio.mediatool.core.spatial.environment.WallObstacle
+import com.aistudio.mediatool.core.spatial.environment.findCollidingWallObstacleSegment
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -295,15 +294,21 @@ fun InteractiveEnvironmentOverlay(
         }
     }
 
+    DisposableEffect(player) {
+        onDispose {
+            player.releaseAsync()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             exportJob?.cancel()
+            twoFingerTapJob?.cancel()
             sfx.close()
             runCatching {
                 tts.stop()
                 tts.shutdown()
             }
-            scope.launch { player.release() }
         }
     }
 
@@ -667,15 +672,19 @@ fun InteractiveEnvironmentOverlay(
             y = rawY.coerceIn(-halfY, halfY),
             z = rawZ.coerceIn(minZ, maxZ),
         )
-        val hitObstacle = if (!hitWall) {
-            findCollidingWallObstacle(safePreset.walls, candidate.x, candidate.y, candidate.z)
-        } else {
-            null
-        }
+        val hitObstacle = findCollidingWallObstacleSegment(
+            walls = safePreset.walls,
+            fromX = listenerPose.x,
+            fromY = listenerPose.y,
+            fromZ = listenerPose.z,
+            toX = candidate.x,
+            toY = candidate.y,
+            toZ = candidate.z,
+        )
         if (hitObstacle != null) {
             vibrate(75L, 240)
-            player.play3dWallBump(candidate.x, candidate.y, candidate.z)
-            speak("Chạm ${hitObstacle.label}")
+            player.play3dWallBump(hitObstacle.impactX, hitObstacle.impactY, hitObstacle.impactZ)
+            speak("Chạm ${hitObstacle.wall.label}")
             return
         }
         val next = candidate
@@ -1883,29 +1892,3 @@ private fun Modifier.swipeDownLeftToExit(
     }
 }
 
-private fun findCollidingWallObstacle(
-    walls: List<WallObstacle>,
-    x: Float,
-    y: Float,
-    z: Float,
-    listenerRadiusM: Float = 0.22f,
-): WallObstacle? {
-    for (wall in walls) {
-        val minZ = wall.centerZ - wall.height * 0.5f
-        val maxZ = wall.centerZ + wall.height * 0.5f
-        if (z < minZ - 0.1f || z > maxZ + 0.1f) continue
-        val rad = Math.toRadians(wall.yawDeg.toDouble())
-        val c = cos(rad).toFloat()
-        val s = sin(rad).toFloat()
-        val dx = x - wall.centerX
-        val dy = y - wall.centerY
-        val localX = dx * c + dy * s
-        val localY = -dx * s + dy * c
-        if (abs(localX) <= wall.width * 0.5f + listenerRadiusM &&
-            abs(localY) <= wall.thickness * 0.5f + listenerRadiusM
-        ) {
-            return wall
-        }
-    }
-    return null
-}

@@ -203,14 +203,14 @@ dependencies {
 }
 
 
-afterEvaluate {
-    tasks.matching { task ->
-        task.name.contains("Release", ignoreCase = false) &&
-            (task.name.startsWith("assemble") || task.name.startsWith("bundle") || task.name.startsWith("package"))
-    }.configureEach {
-        doFirst {
-            check(hasReleaseKeystore) {
-                "Bản release yêu cầu keystore.properties. Dùng assembleInternal để tạo APK cài thử bằng debug key."
+if (!hasReleaseKeystore && !hasCiKeystore) {
+    afterEvaluate {
+        tasks.matching { task ->
+            task.name.contains("Release", ignoreCase = false) &&
+                (task.name.startsWith("assemble") || task.name.startsWith("bundle") || task.name.startsWith("package"))
+        }.configureEach {
+            doFirst {
+                error("Bản release yêu cầu keystore.properties hoặc .ci/mediatool-ci-debug.keystore. Dùng assembleInternal để tạo APK cài thử bằng debug key.")
             }
         }
     }

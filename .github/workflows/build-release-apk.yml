@@ -103,7 +103,7 @@ jobs:
               assert libs and all(n.startswith("lib/arm64-v8a/") for n in libs), libs
               assert "lib/arm64-v8a/libmediatool_spatial.so" in libs, libs
               assert "lib/arm64-v8a/libphonon.so" not in libs, "Legacy libphonon.so should not be packaged"
-              brirs = [n for n in names if n.startswith("assets/brir/") and n.endswith(".wav.gz")]
+              brirs = [n for n in names if n.startswith("assets/brir/") and n.endswith(".wav.brirgz")]
               assert len(brirs) == 11, f"Expected 11 compressed BRIRs, got {len(brirs)}"
               print(f"Verified Release APK: {len(libs)} arm64-v8a libs, {len(brirs)} lossless BRIR assets.")
           PYAPK

@@ -484,7 +484,7 @@ object BrirAssetStore {
         if (!target.isFile || target.length() == 0L) {
             val tmp = File(dir, "$assetFileName.tmp")
             val extracted = runCatching {
-                GZIPInputStream(context.assets.open("brir/$assetFileName.gz")).use { input ->
+                GZIPInputStream(context.assets.open("brir/$assetFileName.brirgz")).use { input ->
                     tmp.outputStream().use(input::copyTo)
                 }
                 true

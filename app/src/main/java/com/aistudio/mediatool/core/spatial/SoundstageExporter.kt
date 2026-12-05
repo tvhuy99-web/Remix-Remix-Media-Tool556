@@ -30,9 +30,10 @@ import kotlin.coroutines.coroutineContext
  * Uses the exact same C++ HOA + LR4 bass-management + AutoEQ engine as live playback.
  */
 class SoundstageExporter(
-    private val context: Context,
+    context: Context,
     private val mediaEngine: MediaEngine,
 ) {
+    private val context = context.applicationContext
     sealed interface ExportState {
         data class Progress(val fraction: Float) : ExportState
         data class Success(val outputFile: File) : ExportState
@@ -82,7 +83,11 @@ class SoundstageExporter(
             emit(ExportState.Progress(0.20f))
             val brirPath = BrirAssetStore.resolveBrirPath(context, config)
             val sourceChannels = probeAudioChannels(localSource)
-            val decodeChannels = if (brirPath != null && sourceChannels >= 6) 8 else 2
+            val decodeChannels = when {
+                sourceChannels >= 8 -> 8
+                sourceChannels >= 6 -> 6
+                else -> 2
+            }
             val speedPitchFilter = buildSpeedPitchAudioFilter(config)
             val decodeFilterArg = if (speedPitchFilter != null) "-af \"$speedPitchFilter\" " else ""
             val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
@@ -181,10 +186,28 @@ class SoundstageExporter(
             }
 
             emit(ExportState.Progress(0.25f))
+            val multiSpeedPitch = buildSpeedPitchAudioFilter(config)
+            val renderInputs = if (multiSpeedPitch != null) {
+                MediaProcessingForegroundController.update(context, taskId, "Đang điều chỉnh tốc độ/tông các lớp âm thanh")
+                tracks.mapIndexed { idx, t ->
+                    val shifted = File(workDir, "pre_sp_layer_$idx.f32")
+                    val cmd = "-y -f f32le -ar 48000 -ac 2 -i \"${t.pcmFile.absolutePath}\" " +
+                        "-af \"$multiSpeedPitch\" -ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${shifted.absolutePath}\""
+                    val rc = runFfmpeg(cmd)
+                    require(ReturnCode.isSuccess(rc) && shifted.isFile && shifted.length() >= 8L) {
+                        "Không thể điều chỉnh tốc độ/tông cho lớp âm thanh"
+                    }
+                    coroutineContext.ensureActive()
+                    shifted
+                }
+            } else {
+                tracks.map { it.pcmFile }
+            }
+
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D đa lớp")
             try {
                 RealtimeSpatialBridge.renderMultiFiles(
-                    inputPcmFiles = tracks.map { it.pcmFile },
+                    inputPcmFiles = renderInputs,
                     layers = tracks.map { it.layer },
                     outputPcm = renderedPcm,
                     config = config,
@@ -200,8 +223,6 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.75f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D đa lớp")
-            val multiSpeedPitch = buildSpeedPitchAudioFilter(config)
-            val multiAfArg = if (multiSpeedPitch != null) "-af \"$multiSpeedPitch\" " else ""
             val speedChanged = kotlin.math.abs(config.normalized().playbackSpeed - 1.0f) > 0.005f
             val videoCodecArg = if (speedChanged) {
                 val invSpeed = String.format(java.util.Locale.US, "%.5f", 1.0 / config.normalized().playbackSpeed.toDouble())
@@ -211,11 +232,11 @@ class SoundstageExporter(
             }
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "-map 0:v:0 -map 1:a:0 $videoCodecArg $multiAfArg-c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "$multiAfArg${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                    "${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
@@ -240,7 +261,10 @@ class SoundstageExporter(
         poses: List<LayerSpatialPose>,
         config: SoundstageConfig,
     ): Flow<ExportState> = flow {
-        require(tracks.isNotEmpty() && tracks.size == poses.size) { "Chưa có loa nào để xuất" }
+        val safeCount = minOf(tracks.size, poses.size, 6)
+        require(safeCount > 0) { "Chưa có loa nào để xuất" }
+        val safeTracks = tracks.take(safeCount)
+        val safePoses = poses.take(safeCount)
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
@@ -253,11 +277,29 @@ class SoundstageExporter(
         MediaProcessingForegroundController.acquire(context, taskId, "Đang xuất Phòng nhiều loa 3D")
         try {
             emit(ExportState.Progress(0.15f))
+            val speedPitch = buildSpeedPitchAudioFilter(config)
+            val renderInputs = if (speedPitch != null) {
+                MediaProcessingForegroundController.update(context, taskId, "Đang điều chỉnh tốc độ/tông các loa")
+                safeTracks.mapIndexed { idx, t ->
+                    val shifted = File(workDir, "pre_sp_spk_$idx.f32")
+                    val cmd = "-y -f f32le -ar 48000 -ac 2 -i \"${t.pcmFile.absolutePath}\" " +
+                        "-af \"$speedPitch\" -ac 2 -ar 48000 -c:a pcm_f32le -f f32le \"${shifted.absolutePath}\""
+                    val rc = runFfmpeg(cmd)
+                    require(ReturnCode.isSuccess(rc) && shifted.isFile && shifted.length() >= 8L) {
+                        "Không thể điều chỉnh tốc độ/tông cho loa"
+                    }
+                    coroutineContext.ensureActive()
+                    shifted
+                }
+            } else {
+                safeTracks.map { it.pcmFile }
+            }
+
             MediaProcessingForegroundController.update(context, taskId, "Đang render Phòng nhiều loa 3D")
             try {
                 RealtimeSpatialBridge.renderCustomObjects(
-                    inputPcmFiles = tracks.map { it.pcmFile },
-                    poses = poses,
+                    inputPcmFiles = renderInputs,
+                    poses = safePoses,
                     outputPcm = renderedPcm,
                     config = config,
                     sampleRate = 48_000,
@@ -272,10 +314,8 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.75f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Phòng nhiều loa 3D")
-            val speedPitch = buildSpeedPitchAudioFilter(config)
-            val afArg = if (speedPitch != null) "-af \"$speedPitch\" " else ""
             val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                "$afArg${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
+                "${config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context)} \"${outputFile.absolutePath}\""
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {
                 "Không thể mã hóa tệp đầu ra nhiều loa"

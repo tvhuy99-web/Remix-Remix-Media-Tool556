@@ -445,6 +445,16 @@ inline bool isRenderCancelled() {
     return renderCancelFlag().load(std::memory_order_acquire);
 }
 
+class ScopedRenderCancelReset {
+public:
+    ScopedRenderCancelReset() = default;
+    ~ScopedRenderCancelReset() {
+        setRenderCancelled(false);
+    }
+    ScopedRenderCancelReset(const ScopedRenderCancelReset&) = delete;
+    ScopedRenderCancelReset& operator=(const ScopedRenderCancelReset&) = delete;
+};
+
 // Measure the actual direct-sound peak delay (in samples) through OpenAL Soft's
 // loopback + resampler + HRTF FIR pipeline so preserved 120 Hz bass is phase-aligned.
 inline int measureOpenAlDirectDelaySamples(

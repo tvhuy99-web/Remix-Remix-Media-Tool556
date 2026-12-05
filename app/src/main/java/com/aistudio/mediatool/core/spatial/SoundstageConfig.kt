@@ -549,6 +549,7 @@ object SoundstagePreferences {
                                 muted = prefs.getBoolean("${keyPrefix}mute", def.muted),
                                 solo = prefs.getBoolean("${keyPrefix}solo", def.solo),
                                 reverbSend = prefs.getFloat("${keyPrefix}reverb", def.reverbSend),
+                                loop = prefs.getBoolean("${keyPrefix}loop", def.loop),
                             ),
                         )
                     }
@@ -572,6 +573,7 @@ object SoundstagePreferences {
                 editor.putBoolean("${keyPrefix}mute", pose.muted)
                 editor.putBoolean("${keyPrefix}solo", pose.solo)
                 editor.putFloat("${keyPrefix}reverb", pose.reverbSend)
+                editor.putBoolean("${keyPrefix}loop", pose.loop)
             } else {
                 editor.remove("${keyPrefix}width")
                 editor.remove("${keyPrefix}el")
@@ -581,6 +583,7 @@ object SoundstagePreferences {
                 editor.remove("${keyPrefix}mute")
                 editor.remove("${keyPrefix}solo")
                 editor.remove("${keyPrefix}reverb")
+                editor.remove("${keyPrefix}loop")
             }
         }
         editor

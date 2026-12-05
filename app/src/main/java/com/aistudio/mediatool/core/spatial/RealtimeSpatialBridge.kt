@@ -3,6 +3,9 @@ package com.aistudio.mediatool.core.spatial
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 object RealtimeSpatialBridge {
     private val loadResult: Result<Unit> by lazy {
@@ -317,23 +320,24 @@ object RealtimeSpatialBridge {
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
     private val handle = AtomicLong(initialHandle)
+    private val rwLock = ReentrantReadWriteLock()
 
-    fun updateParams(config: SoundstageConfig) {
+    fun updateParams(config: SoundstageConfig) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateParams(ptr, config)
     }
 
-    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateListenerOrientation(ptr, yawDeg, pitchDeg)
     }
 
-    fun setHeadphoneEq(eq: HeadphoneEqProfile) {
+    fun setHeadphoneEq(eq: HeadphoneEqProfile) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.setHeadphoneEq(ptr, eq)
     }
 
-    fun processInterleaved(input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) {
+    fun processInterleaved(input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) {
             RealtimeSpatialBridge.processInterleaved(ptr, input, output, numFrames, inputChannels)
@@ -349,12 +353,12 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
         }
     }
 
-    fun reset() {
+    fun reset() = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.resetSession(ptr)
     }
 
-    override fun close() {
+    override fun close() = rwLock.write {
         val ptr = handle.getAndSet(0L)
         if (ptr != 0L) RealtimeSpatialBridge.destroySession(ptr)
     }
@@ -362,40 +366,41 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
 
 class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
     private val handle = AtomicLong(initialHandle)
+    private val rwLock = ReentrantReadWriteLock()
 
-    fun updateGlobal(config: SoundstageConfig) {
+    fun updateGlobal(config: SoundstageConfig) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateMultiGlobal(ptr, config)
     }
 
-    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
+    fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateMultiListenerOrientation(ptr, yawDeg, pitchDeg)
     }
 
-    fun updateObject(index: Int, pose: LayerSpatialPose) {
+    fun updateObject(index: Int, pose: LayerSpatialPose) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.updateMultiObject(ptr, index, pose)
     }
 
-    fun setHeadphoneEq(eq: HeadphoneEqProfile) {
+    fun setHeadphoneEq(eq: HeadphoneEqProfile) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.setMultiHeadphoneEq(ptr, eq)
     }
 
-    fun processMultiInterleaved(flatInputs: FloatArray, output: FloatArray, numFrames: Int) {
+    fun processMultiInterleaved(flatInputs: FloatArray, output: FloatArray, numFrames: Int) = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) {
             RealtimeSpatialBridge.processMultiInterleaved(ptr, flatInputs, output, numFrames)
         }
     }
 
-    fun reset() {
+    fun reset() = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.resetMultiSession(ptr)
     }
 
-    override fun close() {
+    override fun close() = rwLock.write {
         val ptr = handle.getAndSet(0L)
         if (ptr != 0L) RealtimeSpatialBridge.destroyMultiSession(ptr)
     }

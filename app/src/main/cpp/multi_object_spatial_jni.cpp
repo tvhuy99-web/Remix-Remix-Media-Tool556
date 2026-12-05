@@ -5,6 +5,7 @@
 #include "openal_spatial_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -187,6 +188,7 @@ public:
         alSourcePlayv(numObjects_ * 2, sources_);
 
         initialized_ = true;
+        updateHasTailCacheLocked();
         return true;
     }
 
@@ -211,6 +213,7 @@ public:
                 listenerPitchDeg_ = 0.0f;
             }
         }
+        updateHasTailCacheLocked();
         if (initialized_ && changed) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
             if (motionReset && global_.motionMode != 3) {
@@ -221,16 +224,9 @@ public:
     }
 
     void updateListenerOrientation(float yawDeg, float pitchDeg) {
-        std::lock_guard<std::mutex> lock(audioMutex_);
-        listenerYawDeg_ = clampF(yawDeg, -180.0f, 180.0f, 0.0f);
-        listenerPitchDeg_ = clampF(pitchDeg, -60.0f, 60.0f, 0.0f);
-        if (initialized_ && global_.motionMode == 3) {
-            mediatool_openal::ScopedThreadContext ctxGuard(context_);
-            mediatool_openal::applyListenerOrientation(listenerYawDeg_, listenerPitchDeg_);
-            for (int obj = 0; obj < numObjects_; ++obj) {
-                applyObjectPoseLocked(obj, 0.0f, 0.0f);
-            }
-        }
+        pendingYawDeg_.store(clampF(yawDeg, -180.0f, 180.0f, 0.0f), std::memory_order_relaxed);
+        pendingPitchDeg_.store(clampF(pitchDeg, -60.0f, 60.0f, 0.0f), std::memory_order_relaxed);
+        hasPendingOrientation_.store(true, std::memory_order_release);
     }
 
     void updateObject(int index, const ObjectPoseParams& next) {
@@ -305,6 +301,7 @@ public:
         std::lock_guard<std::mutex> lock(audioMutex_);
         if (!initialized_ || numFrames <= 0 || !objectInputsFlat || !outInterleaved) return;
         mediatool_openal::ScopedThreadContext ctxGuard(context_);
+        consumePendingOrientationLocked();
         int offset = 0;
         while (offset < numFrames) {
             const int chunk = std::min(frameSize_, numFrames - offset);
@@ -315,11 +312,31 @@ public:
 
     int sampleRate() const { return sampleRate_; }
     int frameSize() const { return frameSize_; }
+    int numObjects() const { return numObjects_; }
     bool hasTail() const {
-        return efxAvailable_ && ((global_.roomPreset > 0 && global_.roomWet > 0.001f) || (global_.auxEffect > 0 && global_.auxEffectMix > 0.001f));
+        return hasTailCached_.load(std::memory_order_acquire);
     }
 
 private:
+    void updateHasTailCacheLocked() {
+        const bool tail = efxAvailable_ &&
+            ((global_.roomPreset > 0 && global_.roomWet > 0.001f) || (global_.auxEffect > 0 && global_.auxEffectMix > 0.001f));
+        hasTailCached_.store(tail, std::memory_order_release);
+    }
+
+    void consumePendingOrientationLocked() {
+        if (hasPendingOrientation_.exchange(false, std::memory_order_acquire)) {
+            listenerYawDeg_ = pendingYawDeg_.load(std::memory_order_relaxed);
+            listenerPitchDeg_ = pendingPitchDeg_.load(std::memory_order_relaxed);
+            if (initialized_ && global_.motionMode == 3) {
+                mediatool_openal::applyListenerOrientation(listenerYawDeg_, listenerPitchDeg_);
+                for (int obj = 0; obj < numObjects_; ++obj) {
+                    applyObjectPoseLocked(obj, 0.0f, 0.0f);
+                }
+            }
+        }
+    }
+
     void applyObjectPoseLocked(int obj, float azimuthOffsetDeg = 0.0f, float angularVelRadPerSec = 0.0f) {
         const auto& op = objects_[obj];
         const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
@@ -637,6 +654,10 @@ private:
     ALuint directFilters_[kMaxObjects * 2]{};
     mediatool_openal::MonoRingBuffer ringsL_[kMaxObjects]{};
     mediatool_openal::MonoRingBuffer ringsR_[kMaxObjects]{};
+    std::atomic<bool> hasPendingOrientation_{false};
+    std::atomic<float> pendingYawDeg_{0.0f};
+    std::atomic<float> pendingPitchDeg_{0.0f};
+    std::atomic<bool> hasTailCached_{false};
 };
 
 } // namespace
@@ -750,8 +771,17 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetMultiHea
 ) {
     if (handle == 0L) return;
     auto* session = reinterpret_cast<MultiObjectSpatialSession*>(handle);
-    const int count = typesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(typesJ)) : 0;
-    if (count <= 0 || !freqsJ || !gainsJ || !qsJ) {
+    int count = 0;
+    if (typesJ && freqsJ && gainsJ && qsJ) {
+        count = std::min<int>(
+            mediatool_spatial::kMaxEqBands,
+            std::min<int>(
+                std::min<int>(env->GetArrayLength(typesJ), env->GetArrayLength(freqsJ)),
+                std::min<int>(env->GetArrayLength(gainsJ), env->GetArrayLength(qsJ))
+            )
+        );
+    }
+    if (count <= 0) {
         session->setHeadphoneEq(0.0f, nullptr, nullptr, nullptr, nullptr, 0);
         return;
     }
@@ -780,10 +810,16 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeProcessMult
     jint numFrames
 ) {
     if (handle == 0L || !objectInputsFlat || !outputArray || numFrames <= 0) return;
+    auto* session = reinterpret_cast<MultiObjectSpatialSession*>(handle);
+    const jsize inLen = env->GetArrayLength(objectInputsFlat);
+    const jsize outLen = env->GetArrayLength(outputArray);
+    const int64_t needIn = static_cast<int64_t>(session->numObjects()) * static_cast<int64_t>(numFrames) * 2LL;
+    const int64_t needOut = static_cast<int64_t>(numFrames) * 2LL;
+    if (inLen < needIn || outLen < needOut) return;
     jfloat* inPtr = env->GetFloatArrayElements(objectInputsFlat, nullptr);
     jfloat* outPtr = env->GetFloatArrayElements(outputArray, nullptr);
     if (inPtr && outPtr) {
-        reinterpret_cast<MultiObjectSpatialSession*>(handle)->processMultiInterleaved(inPtr, outPtr, numFrames);
+        session->processMultiInterleaved(inPtr, outPtr, numFrames);
     }
     if (inPtr) env->ReleaseFloatArrayElements(objectInputsFlat, inPtr, JNI_ABORT);
     if (outPtr) env->ReleaseFloatArrayElements(outputArray, outPtr, 0);
@@ -845,6 +881,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jfloatArray eqQsJ,
     jboolean flushTail
 ) {
+    mediatool_openal::ScopedRenderCancelReset cancelGuard;
     if (!inputPathsJ) return JNI_FALSE;
     const int numObjects = std::min<int>(kMaxObjects, env->GetArrayLength(inputPathsJ));
     if (numObjects <= 0) return JNI_FALSE;
@@ -877,6 +914,14 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     gp.auxEffectMix = clampF(auxEffectMix, 0.0f, 0.8f, 0.25f);
     session.updateGlobal(gp);
 
+    const int wLen = widthsJ ? env->GetArrayLength(widthsJ) : 0;
+    const int elLen = elevationsJ ? env->GetArrayLength(elevationsJ) : 0;
+    const int azLen = azimuthsJ ? env->GetArrayLength(azimuthsJ) : 0;
+    const int dLen = distancesJ ? env->GetArrayLength(distancesJ) : 0;
+    const int gLen = gainsJ ? env->GetArrayLength(gainsJ) : 0;
+    const int mLen = mutesJ ? env->GetArrayLength(mutesJ) : 0;
+    const int soLen = solosJ ? env->GetArrayLength(solosJ) : 0;
+    const int rsLen = reverbSendsJ ? env->GetArrayLength(reverbSendsJ) : 0;
     jfloat* w = widthsJ ? env->GetFloatArrayElements(widthsJ, nullptr) : nullptr;
     jfloat* el = elevationsJ ? env->GetFloatArrayElements(elevationsJ, nullptr) : nullptr;
     jfloat* az = azimuthsJ ? env->GetFloatArrayElements(azimuthsJ, nullptr) : nullptr;
@@ -887,14 +932,14 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jfloat* rs = reverbSendsJ ? env->GetFloatArrayElements(reverbSendsJ, nullptr) : nullptr;
     for (int i = 0; i < numObjects; ++i) {
         ObjectPoseParams op{};
-        if (w) op.widthPercent = w[i];
-        if (el) op.elevationDeg = el[i];
-        if (az) op.azimuthDeg = az[i];
-        if (d) op.distanceM = d[i];
-        if (g) op.gainDb = g[i];
-        if (m) op.muted = (m[i] == JNI_TRUE);
-        if (so) op.solo = (so[i] == JNI_TRUE);
-        if (rs) op.reverbSend = clampF(rs[i], 0.0f, 1.0f, 1.0f);
+        if (w && i < wLen) op.widthPercent = w[i];
+        if (el && i < elLen) op.elevationDeg = el[i];
+        if (az && i < azLen) op.azimuthDeg = az[i];
+        if (d && i < dLen) op.distanceM = d[i];
+        if (g && i < gLen) op.gainDb = g[i];
+        if (m && i < mLen) op.muted = (m[i] == JNI_TRUE);
+        if (so && i < soLen) op.solo = (so[i] == JNI_TRUE);
+        if (rs && i < rsLen) op.reverbSend = clampF(rs[i], 0.0f, 1.0f, 1.0f);
         session.updateObject(i, op);
     }
     if (w) env->ReleaseFloatArrayElements(widthsJ, w, JNI_ABORT);
@@ -906,8 +951,17 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     if (so) env->ReleaseBooleanArrayElements(solosJ, so, JNI_ABORT);
     if (rs) env->ReleaseFloatArrayElements(reverbSendsJ, rs, JNI_ABORT);
 
-    const int eqCount = eqTypesJ ? std::min<int>(mediatool_spatial::kMaxEqBands, env->GetArrayLength(eqTypesJ)) : 0;
-    if (eqCount > 0 && eqFreqsJ && eqGainsJ && eqQsJ) {
+    int eqCount = 0;
+    if (eqTypesJ && eqFreqsJ && eqGainsJ && eqQsJ) {
+        eqCount = std::min<int>(
+            mediatool_spatial::kMaxEqBands,
+            std::min<int>(
+                std::min<int>(env->GetArrayLength(eqTypesJ), env->GetArrayLength(eqFreqsJ)),
+                std::min<int>(env->GetArrayLength(eqGainsJ), env->GetArrayLength(eqQsJ))
+            )
+        );
+    }
+    if (eqCount > 0) {
         jint* et = env->GetIntArrayElements(eqTypesJ, nullptr);
         jfloat* ef = env->GetFloatArrayElements(eqFreqsJ, nullptr);
         jfloat* eg = env->GetFloatArrayElements(eqGainsJ, nullptr);

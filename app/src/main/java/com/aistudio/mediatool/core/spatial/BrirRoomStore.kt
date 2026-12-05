@@ -2,6 +2,9 @@ package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +17,7 @@ data class SavedBrirRoom(
 )
 
 /**
- * Persistent library for True-Stereo BRIR rooms (4 bundled studio rooms + user-imported .wav/.irs).
+ * Persistent library for True-Stereo & 7.1 BRIR rooms (11 bundled rooms + user-imported .wav/.irs).
  * Built-in rooms are materialized into the library JSON on first load so every entry supports
  * rename, delete, export (.wav/.irs), and import uniformly.
  */
@@ -22,6 +25,7 @@ object BrirRoomStore {
     private const val FILE_NAME = "brir_rooms_library.json"
     private const val ROOMS_DIR = "brir_rooms"
     private const val SCHEMA_VERSION = 3
+    private const val MAX_BRIR_FILE_BYTES = 16L * 1024L * 1024L
     private val lock = Any()
 
     fun defaultRooms(): List<SavedBrirRoom> =
@@ -86,6 +90,8 @@ object BrirRoomStore {
         val cleanName = name.trim().take(60)
         require(cleanName.isNotEmpty()) { "Vui lòng nhập tên phòng BRIR" }
         require(sourceFile.isFile && sourceFile.length() >= 44L) { "Tệp BRIR không hợp lệ" }
+        require(sourceFile.length() <= MAX_BRIR_FILE_BYTES) { "Tệp BRIR vượt quá giới hạn 16 MB" }
+        validateWavFile(sourceFile)
         val cleanExt = extension.lowercase().trimStart('.').takeIf { it == "wav" || it == "irs" } ?: "wav"
         val dir = File(context.applicationContext.filesDir, ROOMS_DIR).apply { mkdirs() }
         val id = "user_${UUID.randomUUID().toString().take(8)}"
@@ -178,6 +184,62 @@ object BrirRoomStore {
             val path = obj.optString("file_path", "").trim().ifEmpty { null }
             if (asset == null && path == null) continue
             add(SavedBrirRoom(id = id, name = name, assetFileName = asset, filePath = path))
+        }
+    }
+
+    private fun validateWavFile(file: File) {
+        RandomAccessFile(file, "r").use { raf ->
+            val riff = ByteArray(12)
+            raf.readFully(riff)
+            val riffId = String(riff, 0, 4, Charsets.US_ASCII)
+            val waveId = String(riff, 8, 4, Charsets.US_ASCII)
+            require(riffId == "RIFF" && waveId == "WAVE") {
+                "Tệp BRIR không đúng định dạng RIFF/WAVE"
+            }
+            var audioFormat = 0
+            var numChannels = 0
+            var sampleRate = 0
+            var bitsPerSample = 0
+            var hasData = false
+            val header = ByteArray(8)
+            while (raf.filePointer + 8L <= raf.length()) {
+                raf.readFully(header)
+                val chunkId = String(header, 0, 4, Charsets.US_ASCII)
+                val chunkSize = ByteBuffer.wrap(header, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                if (chunkId == "fmt " && chunkSize >= 16L) {
+                    val fmtLen = minOf(chunkSize, 40L).toInt()
+                    val fmt = ByteArray(fmtLen)
+                    raf.readFully(fmt)
+                    val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
+                    audioFormat = bb.getShort(0).toInt() and 0xFFFF
+                    numChannels = bb.getShort(2).toInt() and 0xFFFF
+                    sampleRate = bb.getInt(4)
+                    bitsPerSample = bb.getShort(14).toInt() and 0xFFFF
+                    if (audioFormat == 0xFFFE && fmtLen >= 26) {
+                        audioFormat = bb.getShort(24).toInt() and 0xFFFF
+                    }
+                    val remaining = chunkSize - fmtLen
+                    if (remaining > 0L) raf.seek(raf.filePointer + remaining)
+                } else if (chunkId == "data") {
+                    hasData = chunkSize > 0L
+                    break
+                } else {
+                    val nextPos = raf.filePointer + chunkSize
+                    if (nextPos > raf.length()) break
+                    raf.seek(nextPos)
+                }
+                if ((chunkSize and 1L) != 0L && raf.filePointer < raf.length()) {
+                    raf.seek(raf.filePointer + 1L)
+                }
+            }
+            require(hasData) { "Tệp BRIR không có dữ liệu âm thanh" }
+            require(sampleRate >= 8000) { "Tần số lấy mẫu BRIR không hợp lệ ($sampleRate Hz)" }
+            require(numChannels == 2 || numChannels == 4 || numChannels == 14 || numChannels == 16) {
+                "Số kênh BRIR không được hỗ trợ ($numChannels kênh; cần 2, 4, 14 hoặc 16 kênh)"
+            }
+            require((audioFormat == 1 || audioFormat == 3) && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32)) {
+                "Mã hóa WAV BRIR không được hỗ trợ (cần PCM 16/24/32-bit hoặc Float 32-bit)"
+            }
         }
     }
 

@@ -22,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,7 +37,7 @@ import kotlinx.coroutines.withContext
  * (with different durations and optional per-speaker looping).
  */
 class MultiLayerAudioPlayer(
-    private val context: Context,
+    context: Context,
     initialConfig: SoundstageConfig = SoundstageConfig(),
 ) {
     data class LoadedStemTrack(
@@ -47,7 +49,9 @@ class MultiLayerAudioPlayer(
         val sourceUriText: String? = null,
     )
 
+    private val context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val released = AtomicBoolean(false)
     private val desiredConfig = AtomicReference(initialConfig.normalized())
     private val customSpeakerPoses = AtomicReference<List<LayerSpatialPose>?>(null)
     @Volatile private var desiredYawDeg = 0f
@@ -85,7 +89,7 @@ class MultiLayerAudioPlayer(
     }
 
     suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = withContext(Dispatchers.IO) {
-        stopPlayback()
+        stopPlaybackSuspend()
         cleanupCache()
         customSpeakerPoses.set(null)
         if (stems.isEmpty()) return@withContext false
@@ -138,7 +142,7 @@ class MultiLayerAudioPlayer(
         speakers: List<SoundstageSpeakerSlot>,
         mediaEngine: MediaEngine,
     ): Boolean = withContext(Dispatchers.IO) {
-        stopPlayback()
+        stopPlaybackSuspend()
         if (speakers.isEmpty()) {
             cleanupCache()
             customSpeakerPoses.set(emptyList())
@@ -243,16 +247,35 @@ class MultiLayerAudioPlayer(
     }
 
     fun release() {
-        stopPlayback()
-        cleanupCache()
-        scope.cancel()
-    }
-
-    private fun stopPlayback() {
+        released.set(true)
         playing.set(false)
         _isPlaying.value = false
-        playbackJob?.cancel()
+        val activeJob = playbackJob
         playbackJob = null
+        if (activeJob != null && activeJob.isActive) {
+            val dirToDelete = cacheDir
+            cacheDir = null
+            loadedTracks = emptyList()
+            totalFrames = 0L
+            _positionMs.value = 0L
+            _durationMs.value = 0L
+            activeJob.invokeOnCompletion {
+                runCatching { dirToDelete?.deleteRecursively() }
+                scope.cancel()
+            }
+            activeJob.cancel()
+        } else {
+            cleanupCache()
+            scope.cancel()
+        }
+    }
+
+    private suspend fun stopPlaybackSuspend() {
+        playing.set(false)
+        _isPlaying.value = false
+        val job = playbackJob
+        playbackJob = null
+        job?.cancelAndJoin()
     }
 
     private fun cleanupCache() {
@@ -347,44 +370,49 @@ class MultiLayerAudioPlayer(
                 }
             }
 
-            var nativeSession = RealtimeSpatialBridge.createMultiSession(
-                sampleRate = SAMPLE_RATE,
-                numObjects = numObjects,
-                frameSize = BLOCK_FRAMES,
-                sofaPath = activeSofa,
-            )
-
-            fun currentPoseFor(idx: Int, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?): LayerSpatialPose {
-                if (custom != null && idx in custom.indices) return custom[idx]
-                return cfg.poseFor(tracks[idx].layer)
-            }
-
-            fun pushAllParams(cfg: SoundstageConfig, custom: List<LayerSpatialPose>?) {
-                nativeSession.updateGlobal(cfg)
-                tracks.forEachIndexed { idx, _ ->
-                    nativeSession.updateObject(idx, currentPoseFor(idx, cfg, custom))
-                }
-                nativeSession.setHeadphoneEq(
-                    HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb),
-                )
-                applyAudioTrackPlaybackParams(cfg)
-            }
-            pushAllParams(appliedConfig, appliedCustomPoses)
-
-            val files = tracks.map { RandomAccessFile(it.pcmFile, "r") }
-            val rawBytes = ByteArray(BLOCK_FRAMES * BYTES_PER_FRAME)
-            val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
-            val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
-            var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
-
+            var nativeSession: MultiSpatialSessionHandle? = null
+            val files = mutableListOf<RandomAccessFile>()
             try {
+                var activeSession = RealtimeSpatialBridge.createMultiSession(
+                    sampleRate = SAMPLE_RATE,
+                    numObjects = numObjects,
+                    frameSize = BLOCK_FRAMES,
+                    sofaPath = activeSofa,
+                )
+                nativeSession = activeSession
+
+                fun currentPoseFor(idx: Int, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?): LayerSpatialPose {
+                    if (custom != null && idx in custom.indices) return custom[idx]
+                    return cfg.poseFor(tracks[idx].layer)
+                }
+
+                fun pushAllParams(cfg: SoundstageConfig, custom: List<LayerSpatialPose>?) {
+                    activeSession.updateGlobal(cfg)
+                    tracks.forEachIndexed { idx, _ ->
+                        activeSession.updateObject(idx, currentPoseFor(idx, cfg, custom))
+                    }
+                    activeSession.setHeadphoneEq(
+                        HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb),
+                    )
+                    applyAudioTrackPlaybackParams(cfg)
+                }
+                pushAllParams(appliedConfig, appliedCustomPoses)
+
+                for (t in tracks) {
+                    files += RandomAccessFile(t.pcmFile, "r")
+                }
+                val rawBytes = ByteArray(BLOCK_FRAMES * BYTES_PER_FRAME)
+                val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
+                val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
+                var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
+
                 audioTrack.play()
                 while (isActive) {
                     if (!playing.get()) {
                         if (audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
                             audioTrack.pause()
                         }
-                        Thread.sleep(30L)
+                        _isPlaying.first { it }
                         continue
                     } else if (audioTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                         audioTrack.play()
@@ -395,7 +423,7 @@ class MultiLayerAudioPlayer(
                         currentFrame = pendingSeek.coerceIn(0L, totalFrames)
                         audioTrack.pause()
                         audioTrack.flush()
-                        nativeSession.reset()
+                        activeSession.reset()
                         if (playing.get()) audioTrack.play()
                     }
 
@@ -404,14 +432,14 @@ class MultiLayerAudioPlayer(
                         _positionMs.value = 0L
                         playing.set(false)
                         _isPlaying.value = false
-                        nativeSession.reset()
+                        activeSession.reset()
                         continue
                     }
 
                     val curYaw = desiredYawDeg
                     val curPitch = desiredPitchDeg
                     if (kotlin.math.abs(curYaw - appliedYaw) > 0.25f || kotlin.math.abs(curPitch - appliedPitch) > 0.25f) {
-                        nativeSession.updateListenerOrientation(curYaw, curPitch)
+                        activeSession.updateListenerOrientation(curYaw, curPitch)
                         appliedYaw = curYaw
                         appliedPitch = curPitch
                     }
@@ -420,14 +448,16 @@ class MultiLayerAudioPlayer(
                     val targetCustom = customSpeakerPoses.get()
                     if (target != appliedConfig || targetCustom != appliedCustomPoses) {
                         if (target.customSofaPath != activeSofa) {
-                            nativeSession.close()
+                            activeSession.close()
+                            nativeSession = null
                             activeSofa = target.customSofaPath
-                            nativeSession = RealtimeSpatialBridge.createMultiSession(
+                            activeSession = RealtimeSpatialBridge.createMultiSession(
                                 sampleRate = SAMPLE_RATE,
                                 numObjects = numObjects,
                                 frameSize = BLOCK_FRAMES,
                                 sofaPath = activeSofa,
                             )
+                            nativeSession = activeSession
                             pushAllParams(target, targetCustom)
                             activeEqPreset = target.headphoneEqPreset
                             activeEqPath = target.customEqPath
@@ -436,16 +466,16 @@ class MultiLayerAudioPlayer(
                             activeSpeed = target.playbackSpeed
                             activePitch = target.pitchSemitones
                         } else {
-                            nativeSession.updateGlobal(target)
+                            activeSession.updateGlobal(target)
                             tracks.forEachIndexed { idx, _ ->
-                                nativeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))
+                                activeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))
                             }
                             if (target.headphoneEqPreset != activeEqPreset ||
                                 target.customEqPath != activeEqPath ||
                                 kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
                                 kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
                             ) {
-                                nativeSession.setHeadphoneEq(
+                                activeSession.setHeadphoneEq(
                                     HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb),
                                 )
                                 activeEqPreset = target.headphoneEqPreset
@@ -483,15 +513,17 @@ class MultiLayerAudioPlayer(
                         )
                     }
 
-                    nativeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
+                    activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
                     audioTrack.write(mixedOutput, 0, framesToRead * 2, AudioTrack.WRITE_BLOCKING)
 
                     currentFrame += framesToRead
                     _positionMs.value = currentFrame * 1_000L / SAMPLE_RATE
                 }
             } finally {
+                playing.set(false)
+                _isPlaying.value = false
                 files.forEach { runCatching { it.close() } }
-                runCatching { nativeSession.close() }
+                runCatching { nativeSession?.close() }
                 runCatching {
                     audioTrack.stop()
                     audioTrack.release()

@@ -52,11 +52,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -116,78 +124,68 @@ import kotlinx.coroutines.withContext
 @AndroidxOptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
+fun SpatialSoundstageScreen(
+    onNavigateBack: () -> Unit,
+    vm: SpatialSoundstageViewModel = viewModel(),
+) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val mediaEngine = remember { MediaEngine(context) }
-    val exporter = remember { SoundstageExporter(context, mediaEngine) }
+    val mediaEngine = vm.mediaEngine
+    val exporter = vm.exporter
+    val multiPlayer = vm.multiPlayer
+    val headTracker = vm.headTracker
+    val player = vm.player
 
-    var config by remember { mutableStateOf(SoundstagePreferences.load(context)) }
-    val spatialProcessor = remember {
-        SpatialAudioProcessor(context, config) { errMsg ->
-            scope.launch(Dispatchers.Main) {
-                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-    val multiPlayer = remember { MultiLayerAudioPlayer(context, config) }
-    val headTracker = remember {
-        HeadTrackingController(context) { yawDeg, pitchDeg ->
-            spatialProcessor.updateListenerOrientation(yawDeg, pitchDeg)
-            multiPlayer.updateListenerOrientation(yawDeg, pitchDeg)
-        }
-    }
-
+    val config by vm.config.collectAsStateWithLifecycle()
     val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
-    val multiPosMs by multiPlayer.positionMs.collectAsStateWithLifecycle()
     val multiDurMs by multiPlayer.durationMs.collectAsStateWithLifecycle()
+    val exoPlaying by vm.exoPlaying.collectAsStateWithLifecycle()
+    val exoDurMs by vm.exoDurMs.collectAsStateWithLifecycle()
+    val presets by vm.presets.collectAsStateWithLifecycle()
+    val brirRooms by vm.brirRooms.collectAsStateWithLifecycle()
     val latestStemServiceState by StemService.separationState.collectAsStateWithLifecycle()
+
+    val loadedLayers by vm.loadedLayers.collectAsStateWithLifecycle()
+    val selectedLayer by vm.selectedLayer.collectAsStateWithLifecycle()
+    val speakerSlots by vm.speakerSlots.collectAsStateWithLifecycle()
+    val selectedSpeakerIndex by vm.selectedSpeakerIndex.collectAsStateWithLifecycle()
+    val isLoadingSpeakers by vm.isLoadingSpeakers.collectAsStateWithLifecycle()
+    val isSeparating by vm.isSeparating.collectAsStateWithLifecycle()
+    val separationProgress by vm.separationProgress.collectAsStateWithLifecycle()
+    val isExporting by vm.isExporting.collectAsStateWithLifecycle()
+    val exportProgress by vm.exportProgress.collectAsStateWithLifecycle()
 
     var sourceUriText by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceName by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceHasVideo by rememberSaveable { mutableStateOf(false) }
     var exportedPath by rememberSaveable { mutableStateOf<String?>(null) }
-    val exportedFile = exportedPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+    val exportedFile = remember(exportedPath) {
+        exportedPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+    }
 
-    var exoPlaying by remember { mutableStateOf(false) }
-    var exoPosMs by remember { mutableLongStateOf(0L) }
-    var exoDurMs by remember { mutableLongStateOf(0L) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var presets by remember { mutableStateOf(SoundstagePresetStore.loadAll(context)) }
     var selectedPresetId by rememberSaveable { mutableStateOf<String?>(null) }
     var showPresetPickerDialog by remember { mutableStateOf(false) }
     var showAddPresetDialog by remember { mutableStateOf(false) }
     var newPresetNameInput by remember { mutableStateOf("") }
     var actionTargetPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
+    var confirmDeletePreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
     var renameTargetPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
     var renamePresetInput by remember { mutableStateOf("") }
     var pendingExportPreset by remember { mutableStateOf<SavedSoundstagePreset?>(null) }
 
-    var brirRooms by remember { mutableStateOf(BrirRoomStore.loadAll(context)) }
     var showBrirPickerDialog by remember { mutableStateOf(false) }
     var showAddBrirDialog by remember { mutableStateOf(false) }
     var newBrirNameInput by remember { mutableStateOf("") }
     var pendingAddBrirTempFile by remember { mutableStateOf<File?>(null) }
     var pendingAddBrirExt by remember { mutableStateOf("wav") }
     var actionTargetBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
+    var confirmDeleteBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
     var renameTargetBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
     var renameBrirInput by remember { mutableStateOf("") }
     var pendingExportBrir by remember { mutableStateOf<SavedBrirRoom?>(null) }
-
-    var loadedLayers by remember { mutableStateOf<List<SoundstageLayer>>(emptyList()) }
-    var selectedLayer by remember { mutableStateOf(SoundstageLayer.VOCALS) }
-    var speakerSlots by remember { mutableStateOf<List<SoundstageSpeakerSlot>>(emptyList()) }
-    var selectedSpeakerIndex by remember { mutableStateOf(0) }
     var speakerPickerReplaceIndex by remember { mutableStateOf<Int?>(null) }
-    var isLoadingSpeakers by remember { mutableStateOf(false) }
-    var isSeparating by remember { mutableStateOf(false) }
-    var separationProgress by remember { mutableFloatStateOf(0f) }
-    var separationJob by remember { mutableStateOf<Job?>(null) }
-    var activeSeparator by remember { mutableStateOf<StemEngineRouter?>(null) }
-
-    var isExporting by remember { mutableStateOf(false) }
-    var exportProgress by remember { mutableFloatStateOf(0f) }
-    var exportJob by remember { mutableStateOf<Job?>(null) }
 
     val sourceUri = sourceUriText?.let(Uri::parse)
     val isMultiMode = config.mode == SoundstageMode.MULTI_LAYER
@@ -198,75 +196,55 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
 
     fun updateConfig(next: SoundstageConfig) {
-        val normalized = next.normalized()
-        config = normalized
-        spatialProcessor.updateConfig(normalized)
-        multiPlayer.updateConfig(normalized)
-        SoundstagePreferences.save(context, normalized)
+        vm.updateConfig(next)
     }
 
-    val player = remember {
-        val renderersFactory = object : DefaultRenderersFactory(context) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean,
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(spatialProcessor))
-                .build()
-        }
-        ExoPlayer.Builder(context, renderersFactory).build().apply {
-            addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(playing: Boolean) {
-                    exoPlaying = playing
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY) {
-                        exoDurMs = duration.coerceAtLeast(0L)
-                    } else if (playbackState == Player.STATE_ENDED) {
-                        exoPlaying = false
-                        seekTo(0L)
-                        pause()
-                    }
-                }
-            })
+    LaunchedEffect(vm) {
+        vm.toastMessages.collect { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
 
-    DisposableEffect(config.motionMode, isBrirActive) {
+    DisposableEffect(config.motionMode, isBrirActive, lifecycleOwner) {
         val wantHeadTracking = !isBrirActive && config.motionMode == SoundstageMotionMode.HEAD_TRACKING
         if (wantHeadTracking) {
             headTracker.start()
         } else {
             headTracker.stop()
         }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> headTracker.stop()
+                Lifecycle.Event.ON_RESUME -> if (wantHeadTracking) headTracker.start()
+                Lifecycle.Event.ON_STOP -> {
+                    player.pause()
+                    multiPlayer.pause()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             headTracker.stop()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            headTracker.stop()
-            activeSeparator?.cancel()
-            separationJob?.cancel()
-            exportJob?.cancel()
-            exporter.cancel()
-            multiPlayer.release()
-            player.release()
+            pendingAddBrirTempFile?.delete()
+            pendingAddBrirTempFile = null
         }
     }
 
     LaunchedEffect(sourceUriText) {
         val uri = sourceUri ?: return@LaunchedEffect
-        player.setMediaItem(MediaItem.fromUri(uri))
-        player.prepare()
-        player.playWhenReady = config.autoPlayOnSelect
-        exoPosMs = 0L
-        exoDurMs = 0L
+        if (vm.lastPreparedUriText != sourceUriText) {
+            vm.lastPreparedUriText = sourceUriText
+            player.setMediaItem(MediaItem.fromUri(uri))
+            player.prepare()
+            player.playWhenReady = config.autoPlayOnSelect
+        }
         sourceHasVideo = withContext(Dispatchers.IO) {
             runCatching {
                 val retriever = MediaMetadataRetriever()
@@ -285,14 +263,6 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
     }
 
-    LaunchedEffect(exoPlaying) {
-        while (exoPlaying) {
-            exoPosMs = player.currentPosition.coerceAtLeast(0L)
-            exoDurMs = player.duration.coerceAtLeast(0L)
-            delay(200L)
-        }
-    }
-
     fun loadStemSuccess(success: SeparationState.Success) {
         val pairs = buildList {
             add(SoundstageLayer.VOCALS to success.vocalsFile)
@@ -306,15 +276,17 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             }
         }
         player.pause()
-        isSeparating = true
-        separationProgress = 0.9f
-        scope.launch {
+        vm.isSeparating.value = true
+        vm.separationProgress.value = 0.9f
+        vm.stemLoadJob?.cancel()
+        vm.stemLoadJob = scope.launch {
             val ok = multiPlayer.loadStems(pairs)
-            isSeparating = false
-            separationProgress = 0f
+            vm.isSeparating.value = false
+            vm.separationProgress.value = 0f
             if (ok) {
-                loadedLayers = pairs.map { it.first }
-                selectedLayer = loadedLayers.first()
+                val nextLayers = pairs.map { it.first }
+                vm.loadedLayers.value = nextLayers
+                vm.selectedLayer.value = nextLayers.first()
                 exportedPath = null
             } else {
                 Toast.makeText(context, "Không thể nạp các lớp âm thanh", Toast.LENGTH_LONG).show()
@@ -327,9 +299,9 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         if (isSeparating) return
         player.pause()
         multiPlayer.pause()
-        isSeparating = true
-        separationProgress = 0.02f
-        separationJob = scope.launch(Dispatchers.IO) {
+        vm.isSeparating.value = true
+        vm.separationProgress.value = 0.02f
+        vm.separationJob = scope.launch(Dispatchers.IO) {
             val sepTaskId = "soundstage_sep_${UUID.randomUUID().toString().take(8)}"
             MediaProcessingForegroundController.acquire(context, sepTaskId, "Đang tách lớp cho Không gian 3D")
             try {
@@ -354,33 +326,33 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
                 val modelFile = downloader.modelFile(readyModel.modelSpec)
                 val router = StemEngineRouter(context, modelFile, readyModel, UUID.randomUUID().toString())
-                activeSeparator = router
+                vm.activeSeparator = router
                 router.separate(uri).collect { state ->
                     when (state) {
                         is SeparationState.Progress -> {
                             val pct = (state.value * 100f).roundToInt().coerceIn(0, 100)
                             MediaProcessingForegroundController.update(context, sepTaskId, "Đang tách lớp 3D ($pct%)")
                             withContext(Dispatchers.Main) {
-                                separationProgress = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                                vm.separationProgress.value = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
                             }
                         }
                         is SeparationState.Success -> withContext(Dispatchers.Main) {
-                            activeSeparator = null
+                            vm.activeSeparator = null
                             loadStemSuccess(state)
                         }
                     }
                 }
             } catch (_: CancellationException) {
                 withContext(Dispatchers.Main) {
-                    activeSeparator = null
-                    isSeparating = false
-                    separationProgress = 0f
+                    vm.activeSeparator = null
+                    vm.isSeparating.value = false
+                    vm.separationProgress.value = 0f
                 }
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {
-                    activeSeparator = null
-                    isSeparating = false
-                    separationProgress = 0f
+                    vm.activeSeparator = null
+                    vm.isSeparating.value = false
+                    vm.separationProgress.value = 0f
                     Toast.makeText(context, error.message ?: "Không thể tách lớp", Toast.LENGTH_LONG).show()
                 }
             } finally {
@@ -394,7 +366,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         sourceName = name
         exportedPath = null
         multiPlayer.pause()
-        loadedLayers = emptyList()
+        vm.loadedLayers.value = emptyList()
     }
 
     LaunchedEffect(Unit) {
@@ -413,17 +385,19 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
     fun reloadSpeakersIntoPlayer(nextSlots: List<SoundstageSpeakerSlot>, selectIndex: Int) {
         player.pause()
         multiPlayer.pause()
-        speakerSlots = nextSlots
-        selectedSpeakerIndex = selectIndex.coerceIn(0, (nextSlots.lastIndex).coerceAtLeast(0))
+        vm.speakerSlots.value = nextSlots
+        vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, (nextSlots.lastIndex).coerceAtLeast(0))
         exportedPath = null
+        vm.speakerLoadJob?.cancel()
         if (nextSlots.isEmpty()) {
-            scope.launch { multiPlayer.loadSpeakers(emptyList(), mediaEngine) }
+            vm.isLoadingSpeakers.value = false
+            vm.speakerLoadJob = scope.launch { multiPlayer.loadSpeakers(emptyList(), mediaEngine) }
             return
         }
-        isLoadingSpeakers = true
-        scope.launch {
+        vm.isLoadingSpeakers.value = true
+        vm.speakerLoadJob = scope.launch {
             val ok = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
-            isLoadingSpeakers = false
+            vm.isLoadingSpeakers.value = false
             if (!ok) {
                 Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
             }
@@ -454,7 +428,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         if (idx !in speakerSlots.indices) return
         val updated = speakerSlots.toMutableList()
         updated[idx] = transform(updated[idx]).let { it.copy(pose = it.pose.normalized()) }
-        speakerSlots = updated
+        vm.speakerSlots.value = updated
         multiPlayer.updateSpeakerPoses(updated.map { it.pose })
     }
 
@@ -518,7 +492,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 }
             }.onSuccess { (created, updatedList) ->
                 withContext(Dispatchers.Main) {
-                    brirRooms = updatedList
+                    vm.setBrirRooms(updatedList)
                     updateConfig(
                         config.copy(
                             mode = SoundstageMode.BRIR_ROOM,
@@ -620,7 +594,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 SoundstagePresetStore.importPreset(context, raw)
             }.onSuccess { (imported, updatedList) ->
                 withContext(Dispatchers.Main) {
-                    presets = updatedList
+                    vm.setPresets(updatedList)
                     selectedPresetId = imported.id
                     updateConfig(imported.applyTo(config))
                     Toast.makeText(context, "Đã nhập preset ${imported.name}", Toast.LENGTH_SHORT).show()
@@ -639,9 +613,9 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
         player.pause()
         multiPlayer.pause()
         exportedPath = null
-        isExporting = true
-        exportProgress = 0f
-        exportJob = scope.launch {
+        vm.isExporting.value = true
+        vm.exportProgress.value = 0f
+        vm.exportJob = scope.launch {
             try {
                 val flow = when {
                     isSpeakerReady -> exporter.exportMultiSpeakers(
@@ -662,28 +636,27 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 flow.collect { state ->
                     when (state) {
                         is SoundstageExporter.ExportState.Progress -> {
-                            exportProgress = state.fraction.coerceIn(0f, 1f)
+                            vm.exportProgress.value = state.fraction.coerceIn(0f, 1f)
                         }
                         is SoundstageExporter.ExportState.Success -> {
                             exportedPath = state.outputFile.absolutePath
-                            exportProgress = 1f
-                            isExporting = false
+                            vm.exportProgress.value = 1f
+                            vm.isExporting.value = false
                         }
                     }
                 }
             } catch (_: CancellationException) {
-                isExporting = false
-                exportProgress = 0f
+                vm.isExporting.value = false
+                vm.exportProgress.value = 0f
             } catch (error: Exception) {
-                isExporting = false
-                exportProgress = 0f
+                vm.isExporting.value = false
+                vm.exportProgress.value = 0f
                 Toast.makeText(context, error.message ?: "Không thể xuất tệp", Toast.LENGTH_LONG).show()
             }
         }
     }
 
     val activePlaying = if (useMultiPlayer) multiPlaying else exoPlaying
-    val activePosMs = if (useMultiPlayer) multiPosMs else exoPosMs
     val activeDurMs = if (useMultiPlayer) multiDurMs else exoDurMs
     val canPlay = when {
         isSpeakerRoomMode -> isSpeakerReady
@@ -705,7 +678,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 onClick = ::startExport,
                 onCancel = {
                     exporter.cancel()
-                    exportJob?.cancel()
+                    vm.exportJob?.cancel()
                 },
             )
         },
@@ -853,62 +826,22 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             }
 
             if (canPlay) {
-                ToolSectionCard(title = "Nghe trực tiếp") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = {
-                                    if (useMultiPlayer) {
-                                        if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
-                                    } else {
-                                        if (player.isPlaying) player.pause() else player.play()
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = if (activePlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = if (activePlaying) "Tạm dừng" else "Phát",
-                                )
-                            }
-                            Text(
-                                text = "${formatTimeMs(activePosMs)} / ${formatTimeMs(activeDurMs)}",
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                SpatialPlaybackCard(
+                    useMultiPlayer = useMultiPlayer,
+                    activePlaying = activePlaying,
+                    activeDurMs = activeDurMs,
+                    enabled3d = config.enabled,
+                    player = player,
+                    multiPlayer = multiPlayer,
+                    onTogglePlay = {
+                        if (useMultiPlayer) {
+                            if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
+                        } else {
+                            if (player.isPlaying) player.pause() else player.play()
                         }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text("3D", fontWeight = FontWeight.SemiBold)
-                            Switch(
-                                checked = config.enabled,
-                                onCheckedChange = { updateConfig(config.copy(enabled = it)) },
-                                modifier = Modifier.semantics {
-                                    contentDescription = "Bật hoặc tắt Không gian 3D"
-                                },
-                            )
-                        }
-                    }
-                    Slider(
-                        value = if (activeDurMs > 0L) activePosMs.toFloat() else 0f,
-                        onValueChange = { target ->
-                            if (useMultiPlayer) {
-                                multiPlayer.seekTo(target.toLong())
-                            } else {
-                                exoPosMs = target.toLong()
-                                player.seekTo(exoPosMs)
-                            }
-                        },
-                        valueRange = 0f..(activeDurMs.coerceAtLeast(1L).toFloat()),
-                        modifier = Modifier.fillMaxWidth().semantics {
-                            contentDescription = "Vị trí phát"
-                        },
-                    )
-                }
+                    },
+                    onToggle3d = { updateConfig(config.copy(enabled = it)) },
+                )
             }
 
             // 2. Sân khấu
@@ -992,7 +925,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                                 "Loa ${idx + 1} · ${slot.positionPreset.label.substringBefore(" (")} · ${slot.displayName}"
                             },
                             selectedIndex = spkIdx,
-                            onSelected = { idx -> selectedSpeakerIndex = idx },
+                            onSelected = { idx -> vm.selectedSpeakerIndex.value = idx },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         CompactDropdown(
@@ -1101,8 +1034,8 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         )
                         OutlinedButton(
                             onClick = {
-                                activeSeparator?.cancel()
-                                separationJob?.cancel()
+                                vm.activeSeparator?.cancel()
+                                vm.separationJob?.cancel()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -1354,6 +1287,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .semantics { selected = isSelected }
                                 .combinedClickable(
                                     onClickLabel = "Áp dụng preset ${preset.name}",
                                     onLongClickLabel = "Tùy chọn đổi tên, xóa, xuất, nhập cho ${preset.name}",
@@ -1377,8 +1311,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     if (presets.isEmpty()) {
                         OutlinedButton(
                             onClick = {
-                                presets = SoundstagePresetStore.restoreDefaults(context)
-                                Toast.makeText(context, "Đã khôi phục Preset mặc định", Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    val restored = withContext(Dispatchers.IO) { SoundstagePresetStore.restoreDefaults(context) }
+                                    vm.setPresets(restored)
+                                    Toast.makeText(context, "Đã khôi phục Preset mặc định", Toast.LENGTH_SHORT).show()
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -1393,6 +1330,15 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("+ Thêm mới")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showPresetPickerDialog = false
+                            importPresetLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Nhập Preset từ tệp (.json)")
                     }
                 }
             },
@@ -1421,17 +1367,25 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        runCatching { SoundstagePresetStore.addPreset(context, newPresetNameInput, config) }
-                            .onSuccess { (created, updatedList) ->
-                                presets = updatedList
-                                selectedPresetId = created.id
-                                showAddPresetDialog = false
-                                showPresetPickerDialog = false
-                                Toast.makeText(context, "Đã lưu preset ${created.name}", Toast.LENGTH_SHORT).show()
+                        val nameSnapshot = newPresetNameInput
+                        val cfgSnapshot = config
+                        scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    SoundstagePresetStore.addPreset(context, nameSnapshot, cfgSnapshot)
+                                }
                             }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
-                            }
+                                .onSuccess { (created, updatedList) ->
+                                    vm.setPresets(updatedList)
+                                    selectedPresetId = created.id
+                                    showAddPresetDialog = false
+                                    showPresetPickerDialog = false
+                                    Toast.makeText(context, "Đã lưu preset ${created.name}", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                                }
+                        }
                     },
                 ) {
                     Text("OK")
@@ -1464,9 +1418,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             actionTargetPreset = null
-                            presets = SoundstagePresetStore.deletePreset(context, target.id)
-                            if (selectedPresetId == target.id) selectedPresetId = null
-                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                            confirmDeletePreset = target
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -1520,15 +1472,22 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        runCatching { SoundstagePresetStore.renamePreset(context, target.id, renamePresetInput) }
-                            .onSuccess { updatedList ->
-                                presets = updatedList
-                                renameTargetPreset = null
-                                Toast.makeText(context, "Đã đổi tên preset", Toast.LENGTH_SHORT).show()
+                        val nameSnapshot = renamePresetInput
+                        scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    SoundstagePresetStore.renamePreset(context, target.id, nameSnapshot)
+                                }
                             }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
-                            }
+                                .onSuccess { updatedList ->
+                                    vm.setPresets(updatedList)
+                                    renameTargetPreset = null
+                                    Toast.makeText(context, "Đã đổi tên preset", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                                }
+                        }
                     },
                 ) {
                     Text("OK")
@@ -1565,6 +1524,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .semantics { selected = isSelected }
                                 .combinedClickable(
                                     onClickLabel = "Chọn phòng BRIR ${room.name}",
                                     onLongClickLabel = "Tùy chọn đổi tên, xóa, xuất, nhập cho ${room.name}",
@@ -1592,10 +1552,12 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     if (brirRooms.isEmpty()) {
                         OutlinedButton(
                             onClick = {
-                                val restored = BrirRoomStore.restoreDefaults(context)
-                                brirRooms = restored
-                                updateConfig(config.copy(selectedBrirRoomId = restored.firstOrNull()?.id))
-                                Toast.makeText(context, "Đã khôi phục danh sách phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    val restored = withContext(Dispatchers.IO) { BrirRoomStore.restoreDefaults(context) }
+                                    vm.setBrirRooms(restored)
+                                    updateConfig(config.copy(selectedBrirRoomId = restored.firstOrNull()?.id))
+                                    Toast.makeText(context, "Đã khôi phục danh sách phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -1612,6 +1574,15 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("+ Thêm mới")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showBrirPickerDialog = false
+                            importBrirLauncher.launch(arrayOf("audio/*", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Nhập phòng BRIR (.wav/.irs)")
                     }
                 }
             },
@@ -1647,7 +1618,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     ) {
                         Text(
                             if (pendingAddBrirTempFile == null) {
-                                "Chọn tệp BRIR (.wav/.irs — hỗ trợ 2/4/14 kênh)"
+                                "Chọn tệp BRIR (.wav/.irs — hỗ trợ 2/4/14/16 kênh)"
                             } else {
                                 "Đã chọn tệp (.$pendingAddBrirExt) · Chạm để đổi"
                             },
@@ -1663,24 +1634,32 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                             Toast.makeText(context, "Vui lòng chọn tệp BRIR (.wav/.irs)", Toast.LENGTH_SHORT).show()
                             return@TextButton
                         }
-                        runCatching { BrirRoomStore.addRoom(context, newBrirNameInput, temp, pendingAddBrirExt) }
-                            .onSuccess { (created, updatedList) ->
-                                temp.delete()
-                                pendingAddBrirTempFile = null
-                                brirRooms = updatedList
-                                updateConfig(
-                                    config.copy(
-                                        mode = SoundstageMode.BRIR_ROOM,
-                                        selectedBrirRoomId = created.id,
-                                    ),
-                                )
-                                showAddBrirDialog = false
-                                showBrirPickerDialog = false
-                                Toast.makeText(context, "Đã thêm phòng ${created.name}", Toast.LENGTH_SHORT).show()
+                        val nameSnapshot = newBrirNameInput
+                        val extSnapshot = pendingAddBrirExt
+                        scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    BrirRoomStore.addRoom(context, nameSnapshot, temp, extSnapshot)
+                                }
                             }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Không thể thêm phòng BRIR", Toast.LENGTH_SHORT).show()
-                            }
+                                .onSuccess { (created, updatedList) ->
+                                    temp.delete()
+                                    pendingAddBrirTempFile = null
+                                    vm.setBrirRooms(updatedList)
+                                    updateConfig(
+                                        config.copy(
+                                            mode = SoundstageMode.BRIR_ROOM,
+                                            selectedBrirRoomId = created.id,
+                                        ),
+                                    )
+                                    showAddBrirDialog = false
+                                    showBrirPickerDialog = false
+                                    Toast.makeText(context, "Đã thêm phòng ${created.name}", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Không thể thêm phòng BRIR", Toast.LENGTH_SHORT).show()
+                                }
+                        }
                     },
                 ) {
                     Text("OK")
@@ -1719,12 +1698,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             actionTargetBrir = null
-                            val updated = BrirRoomStore.deleteRoom(context, target.id)
-                            brirRooms = updated
-                            if (config.selectedBrirRoomId == target.id) {
-                                updateConfig(config.copy(selectedBrirRoomId = updated.firstOrNull()?.id))
-                            }
-                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                            confirmDeleteBrir = target
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -1779,15 +1753,22 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        runCatching { BrirRoomStore.renameRoom(context, target.id, renameBrirInput) }
-                            .onSuccess { updatedList ->
-                                brirRooms = updatedList
-                                renameTargetBrir = null
-                                Toast.makeText(context, "Đã đổi tên phòng BRIR", Toast.LENGTH_SHORT).show()
+                        val nameSnapshot = renameBrirInput
+                        scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    BrirRoomStore.renameRoom(context, target.id, nameSnapshot)
+                                }
                             }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
-                            }
+                                .onSuccess { updatedList ->
+                                    vm.setBrirRooms(updatedList)
+                                    renameTargetBrir = null
+                                    Toast.makeText(context, "Đã đổi tên phòng BRIR", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Tên không hợp lệ", Toast.LENGTH_SHORT).show()
+                                }
+                        }
                     },
                 ) {
                     Text("OK")
@@ -1797,6 +1778,163 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                 TextButton(onClick = { renameTargetBrir = null }) {
                     Text("Hủy")
                 }
+            },
+        )
+    }
+
+    confirmDeletePreset?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmDeletePreset = null },
+            title = { Text("Xác nhận xóa Preset") },
+            text = { Text("Bạn có chắc muốn xóa preset \"${target.name}\" không?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeletePreset = null
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                SoundstagePresetStore.deletePreset(context, target.id)
+                            }
+                            vm.setPresets(updated)
+                            if (selectedPresetId == target.id) selectedPresetId = null
+                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) {
+                    Text("Xóa")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeletePreset = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+
+    confirmDeleteBrir?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteBrir = null },
+            title = { Text("Xác nhận xóa phòng BRIR") },
+            text = { Text("Bạn có chắc muốn xóa phòng \"${target.name}\" không?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteBrir = null
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                BrirRoomStore.deleteRoom(context, target.id)
+                            }
+                            vm.setBrirRooms(updated)
+                            if (config.selectedBrirRoomId == target.id) {
+                                updateConfig(config.copy(selectedBrirRoomId = updated.firstOrNull()?.id))
+                            }
+                            Toast.makeText(context, "Đã xóa ${target.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) {
+                    Text("Xóa")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteBrir = null }) {
+                    Text("Hủy")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SpatialPlaybackCard(
+    useMultiPlayer: Boolean,
+    activePlaying: Boolean,
+    activeDurMs: Long,
+    enabled3d: Boolean,
+    player: ExoPlayer,
+    multiPlayer: MultiLayerAudioPlayer,
+    onTogglePlay: () -> Unit,
+    onToggle3d: (Boolean) -> Unit,
+) {
+    val multiPosMs by multiPlayer.positionMs.collectAsStateWithLifecycle()
+    var exoPosMs by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
+    var isSeeking by remember { mutableStateOf(false) }
+    var seekDragMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(activePlaying, useMultiPlayer) {
+        if (!useMultiPlayer) {
+            exoPosMs = player.currentPosition.coerceAtLeast(0L)
+            while (activePlaying) {
+                if (!isSeeking) {
+                    exoPosMs = player.currentPosition.coerceAtLeast(0L)
+                }
+                delay(200L)
+            }
+        }
+    }
+
+    val livePosMs = if (useMultiPlayer) multiPosMs else exoPosMs
+    val displayPosMs = if (isSeeking) seekDragMs else livePosMs
+
+    ToolSectionCard(title = "Nghe trực tiếp") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onTogglePlay) {
+                    Icon(
+                        imageVector = if (activePlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (activePlaying) "Tạm dừng" else "Phát",
+                    )
+                }
+                Text(
+                    text = "${formatTimeMs(displayPosMs)} / ${formatTimeMs(activeDurMs)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .toggleable(
+                        value = enabled3d,
+                        role = Role.Switch,
+                        onValueChange = onToggle3d,
+                    )
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "Không gian 3D"
+                        stateDescription = if (enabled3d) "Đang bật" else "Đang tắt"
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("3D", fontWeight = FontWeight.SemiBold)
+                Switch(
+                    checked = enabled3d,
+                    onCheckedChange = null,
+                )
+            }
+        }
+        Slider(
+            value = if (activeDurMs > 0L) displayPosMs.toFloat().coerceIn(0f, activeDurMs.toFloat()) else 0f,
+            onValueChange = { target ->
+                isSeeking = true
+                seekDragMs = target.toLong()
+            },
+            onValueChangeFinished = {
+                val target = seekDragMs
+                isSeeking = false
+                if (useMultiPlayer) {
+                    multiPlayer.seekTo(target)
+                } else {
+                    exoPosMs = target
+                    player.seekTo(target)
+                }
+            },
+            valueRange = 0f..(activeDurMs.coerceAtLeast(1L).toFloat()),
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = "Vị trí phát"
+                stateDescription = "${formatTimeMs(displayPosMs)} trên ${formatTimeMs(activeDurMs)}"
             },
         )
     }

@@ -149,7 +149,8 @@ public:
             if (chunkSize & 1u) file.seekg(1, std::ios::cur);
         }
 
-        if (pcmData.empty() || sampleRate < 8000 || (numChannels != 2 && numChannels != 4)) {
+        if (pcmData.empty() || sampleRate < 8000 ||
+            (numChannels != 2 && numChannels != 4 && numChannels != 14 && numChannels != 16)) {
             return false;
         }
         const int bytesPerSample = bitsPerSample / 8;
@@ -192,11 +193,19 @@ public:
 
         for (size_t f = 0; f < rawFrames; ++f) {
             const uint8_t* base = pcmData.data() + f * frameStride;
-            if (numChannels == 4) {
+            if (numChannels == 4 || numChannels == 16) {
+                // True-Stereo 4-ch (LL, LR, RL, RR) or 16-ch FFmpeg/ASH-Toolset (front L/R in first 4 channels)
                 ch[0][f] = decodeSample(base + 0 * bytesPerSample);
                 ch[1][f] = decodeSample(base + 1 * bytesPerSample);
                 ch[2][f] = decodeSample(base + 2 * bytesPerSample);
                 ch[3][f] = decodeSample(base + 3 * bytesPerSample);
+            } else if (numChannels == 14) {
+                // HeSuVi 7.1 standard 14-ch order: L0(0), R1(1), ..., R0(7), L1(8), ...
+                // Map front speakers to True-Stereo (LL=L0, LR=R1, RL=L1, RR=R0)
+                ch[0][f] = decodeSample(base + 0 * bytesPerSample);
+                ch[1][f] = decodeSample(base + 1 * bytesPerSample);
+                ch[2][f] = decodeSample(base + 8 * bytesPerSample);
+                ch[3][f] = decodeSample(base + 7 * bytesPerSample);
             } else {
                 ch[0][f] = decodeSample(base + 0 * bytesPerSample);
                 ch[3][f] = decodeSample(base + 1 * bytesPerSample);
@@ -219,7 +228,7 @@ public:
             }
         }
 
-        const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 5u / 2u;
+        const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 4u;
         const size_t irFrames = std::min(ch[0].size(), maxFrames);
 
         // Energy-normalize True-Stereo BRIR so any external WAV has consistent 0 dB loudness without clipping.

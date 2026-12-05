@@ -161,7 +161,8 @@ class SoundstageConfigTest {
     fun brirRoomModeAndLibraryRoundTripWorkCleanly() {
         assertEquals(SoundstageMode.BRIR_ROOM, SoundstageMode.fromName("BRIR_ROOM"))
         val defaults = BrirRoomStore.defaultRooms()
-        assertEquals(4, defaults.size)
+        assertEquals(11, defaults.size)
+        assertEquals("air_aula_carolina_cathedral.wav", BundledBrirPreset.AULA_CAROLINA_CATHEDRAL.assetFileName)
         val roundTripped = BrirRoomStore.fromJsonArray(BrirRoomStore.toJsonArray(defaults))
         assertEquals(defaults, roundTripped)
         assertEquals(SoundstageExportFormat.FLAC, SoundstageExportFormat.fromName("FLAC"))

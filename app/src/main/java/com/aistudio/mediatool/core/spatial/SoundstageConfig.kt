@@ -265,6 +265,13 @@ enum class HoaOrder(val order: Int, val label: String) {
 
 enum class BundledBrirPreset(val assetFileName: String?, val label: String) {
     NONE(null, "Mô phỏng 3D (OpenAL Soft)"),
+    AULA_CAROLINA_CATHEDRAL("air_aula_carolina_cathedral.wav", "Thánh đường lớn Aula Carolina (570 m²)"),
+    WDR_BROADCAST_HALL("ash_wdr_broadcast_hall.wav", "Hội trường phát thanh WDR (17×11 m)"),
+    ILMENAU_TV_HALL("ash_ilmenau_tv_hall.wav", "Trường quay lớn TV Ilmenau (19,5×11,5 m)"),
+    AUDITORIUM_BERLIN("ash_auditorium_berlin.wav", "Khán phòng Auditorium Berlin (10×9 m)"),
+    SURREY_SEMINAR_HALL("ash_surrey_seminar_hall.wav", "Hội trường lớn Surrey (8×9 m)"),
+    AACHEN_STAIRWAY_HALL("air_aachen_stairway_hall.wav", "Sảnh vòm cầu thang Aachen"),
+    AACHEN_LECTURE_HALL("air_aachen_lecture_hall.wav", "Giảng đường lớn Aachen"),
     WDR_CONTROL_ROOM("wdr_control_room_ku100.wav", "Phòng thu WDR (KU100)"),
     BINAURAL_LISTENING_ROOM("binaural_listening_room.wav", "Phòng nghe Binaural"),
     KU100_STUDIO("ku100_anechoic_stereo.wav", "Loa kiểm âm KU100"),

@@ -1590,11 +1590,11 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                                 val restored = BrirRoomStore.restoreDefaults(context)
                                 brirRooms = restored
                                 updateConfig(config.copy(selectedBrirRoomId = restored.firstOrNull()?.id))
-                                Toast.makeText(context, "Đã khôi phục 4 phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Đã khôi phục danh sách phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Khôi phục 4 phòng mặc định")
+                            Text("Khôi phục danh sách mặc định")
                         }
                     }
                     FilledTonalButton(
@@ -1642,7 +1642,7 @@ fun SpatialSoundstageScreen(onNavigateBack: () -> Unit) {
                     ) {
                         Text(
                             if (pendingAddBrirTempFile == null) {
-                                "Chọn tệp BRIR (.wav/.irs)"
+                                "Chọn tệp BRIR (.wav/.irs — hỗ trợ 2/4/14 kênh)"
                             } else {
                                 "Đã chọn tệp (.$pendingAddBrirExt) · Chạm để đổi"
                             },

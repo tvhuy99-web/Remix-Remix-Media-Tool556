@@ -68,39 +68,40 @@ object EnvironmentGestureClassifier {
 
         val firstDir = dominantDir(points[firstIdx].x - start.x, points[firstIdx].y - start.y)
 
-        // Locate the extreme apex point along firstDir.
-        var apex = points[firstIdx]
-        var apexIdx = firstIdx
-        for (i in firstIdx until points.size) {
-            val p = points[i]
-            val isFurther = when (firstDir) {
-                Dir.UP -> p.y < apex.y
-                Dir.DOWN -> p.y > apex.y
-                Dir.LEFT -> p.x < apex.x
-                Dir.RIGHT -> p.x > apex.x
-            }
-            if (isFurther) {
-                apex = p
-                apexIdx = i
+        // Find the sharpest turning corner where leg1 matches firstDir and leg2 turns into a distinct direction.
+        var bestSecondDir: Dir? = null
+        var bestScore = 0f
+        for (i in firstIdx until points.lastIndex) {
+            val corner = points[i]
+            val dx1 = corner.x - start.x
+            val dy1 = corner.y - start.y
+            val len1 = hypot(dx1, dy1)
+            if (len1 < minFirstLegPx || dominantDir(dx1, dy1) != firstDir) continue
+
+            val dx2 = end.x - corner.x
+            val dy2 = end.y - corner.y
+            val len2 = hypot(dx2, dy2)
+            if (len2 < minSecondLegPx) continue
+
+            val secondDir = dominantDir(dx2, dy2)
+            if (secondDir != firstDir) {
+                val score = minOf(len1, len2)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestSecondDir = secondDir
+                }
             }
         }
 
-        if (apexIdx < points.lastIndex) {
-            val dx2 = end.x - apex.x
-            val dy2 = end.y - apex.y
-            if (hypot(dx2, dy2) >= minSecondLegPx) {
-                val secondDir = dominantDir(dx2, dy2)
-                if (secondDir != firstDir) {
-                    return when (firstDir to secondDir) {
-                        Dir.DOWN to Dir.UP -> EnvironmentGesture.MOVE_Z_UP
-                        Dir.UP to Dir.DOWN -> EnvironmentGesture.MOVE_Z_DOWN
-                        Dir.DOWN to Dir.LEFT -> EnvironmentGesture.READ_COORDINATES
-                        Dir.DOWN to Dir.RIGHT -> EnvironmentGesture.READ_ENVIRONMENT_INFO
-                        Dir.UP to Dir.RIGHT -> EnvironmentGesture.TOGGLE_STEP_SIZE
-                        Dir.UP to Dir.LEFT -> EnvironmentGesture.EXIT_ENVIRONMENT
-                        else -> null
-                    }
-                }
+        if (bestSecondDir != null) {
+            return when (firstDir to bestSecondDir) {
+                Dir.DOWN to Dir.UP -> EnvironmentGesture.MOVE_Z_UP
+                Dir.UP to Dir.DOWN -> EnvironmentGesture.MOVE_Z_DOWN
+                Dir.DOWN to Dir.LEFT -> EnvironmentGesture.READ_COORDINATES
+                Dir.DOWN to Dir.RIGHT -> EnvironmentGesture.READ_ENVIRONMENT_INFO
+                Dir.UP to Dir.RIGHT -> EnvironmentGesture.TOGGLE_STEP_SIZE
+                Dir.UP to Dir.LEFT -> EnvironmentGesture.EXIT_ENVIRONMENT
+                else -> null
             }
         }
 

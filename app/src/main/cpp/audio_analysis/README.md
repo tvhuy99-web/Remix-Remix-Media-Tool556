@@ -17,3 +17,11 @@ Vendored libebur128 v1.2.6 (MIT) and PFFFT v1.0.0 (FFTPACK/UCAR BSD terms), with
 - marton78/pffft@v1.0.0:src/simd/pf_neon_float.h: c7a547f017ca126fa7a3ab34a1a7fedd7aca316a
 - marton78/pffft@v1.0.0:src/simd/pf_altivec_float.h: ef2526df317f7f91c84997206859088caec8e53e
 - marton78/pffft@v1.0.0:src/simd/pf_scalar_float.h: 4588588a53346f60fb98f2cc9d3cbc62c34f4071
+
+## Measurement contract (P3 audit)
+
+- FFprobe reads only required metadata; FFmpeg decoding rejects rate/layout changes and reported decoder errors. The explicit aresample filter converts sample format only to float64. Input is opened read-only; no decoded intermediate file.
+- Integrated loudness/LRA use libebur128 histogram mode (approximately 0.1 LU bins). True-peak method is 4x below 96 kHz, 2x below 192 kHz, sample peak only at 192 kHz. These are estimates, not a claim of complete EBU certification.
+- FFT energy is grouped directly by FFT-bin frequency for the three broad bands; DC is excluded. The 64-band display cannot resolve frequencies below the FFT resolution. Short-term loudness is queried approximately once per second.
+- Full-scale warning ranges store exact first/last hit frames per block, then group nearby hits (up to 100 ms between groups); they do not imply continuous clipping. Quiet intervals are consecutive complete blocks with peak <= -60 dBFS for at least one second. Both lists are capped at 128 entries, with omitted counts. Timeline timestamps are decoded sample positions, not a guarantee of container PTS alignment.
+- Native CI tests exercise the host C++ implementation. Android instrumented tests exercise FFmpegKit, SAF, JNI, source preservation and lease release; these require a compatible ARM64 device and are not run by the existing host CI.

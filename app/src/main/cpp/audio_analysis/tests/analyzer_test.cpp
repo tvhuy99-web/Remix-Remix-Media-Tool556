@@ -36,7 +36,7 @@ int main(){
         assert(stereo[5]==rate*5.0);
         assert(stereo[6]==0 && stereo[7]==0);
         assert(stereo[2]>=stereo[3] && stereo[2]<0.101);
-        int peakBand=static_cast<int>(std::max_element(stereo.begin()+13,stereo.end())-(stereo.begin()+13));
+        int peakBand=static_cast<int>(std::max_element(stereo.begin()+13,stereo.begin()+13+BANDS)-(stereo.begin()+13));
         int expected=static_cast<int>(std::log(1000.0/20.0)/std::log(rate/40.0)*BANDS);
         assert(std::abs(peakBand-expected)<=1);
         assert(stereo[78]>0.0049 && stereo[77]<0.000001 && stereo[79]<0.000001);

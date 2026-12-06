@@ -110,7 +110,7 @@ internal fun AudioAnalyzerScreen(
                         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick={chooseA.launch(arrayOf("audio/*","video/*","application/ogg"))},
                                 enabled=!state.busy,modifier=Modifier.weight(1f)){Text("Đổi tệp")}
-                            Button(onClick={vm.analyze()},enabled=!state.busy,modifier=Modifier.weight(1f)){
+                            Button(onClick={seekRequest=null;listenSecond=false;vm.analyze()},enabled=!state.busy,modifier=Modifier.weight(1f)){
                                 Text(if(a==null)"Phân tích" else "Đo lại")
                             }
                         }
@@ -288,7 +288,7 @@ private fun AnalysisCharts(report: AudioAnalysisReport,chart:Int,onChart:(Int)->
         }
         1->{
             SpectrogramChart(report)
-            Text("Màu sáng hơn thể hiện năng lượng lớn hơn. Biểu đồ dùng dải 20 Hz đến ${report.frequencyLimitHz} Hz, thang log; tổng hợp các cửa sổ FFT.",
+            Text("Màu sáng hơn thể hiện năng lượng lớn hơn. Biểu đồ tổng hợp các cửa sổ FFT; không phân biệt riêng được tần số thấp hơn độ phân giải FFT.",
                 style=MaterialTheme.typography.bodySmall)
         }
         2->{

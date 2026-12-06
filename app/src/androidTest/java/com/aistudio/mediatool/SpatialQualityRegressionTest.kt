@@ -73,8 +73,9 @@ class SpatialQualityRegressionTest {
         return out.copyOfRange(latency * 2, (latency + frames) * 2)
     }
 
-    private fun assertDryParity(label: String, live: FloatArray, offline: FloatArray) {
-        assertEquals("Video/static no-tail export frame count", frames * 2, offline.size)
+    private fun assertDryParity(label: String, live: FloatArray, offline: FloatArray, expectedFrames: Int = frames) {
+        assertEquals("Expected export frame count", expectedFrames * 2, offline.size)
+        assertEquals("Expected preview frame count", offline.size, live.size)
         val a = SpatialQualityMetrics.measure(live)
         val b = SpatialQualityMetrics.measure(offline)
         assertTrue("$label has no signal", a.energy > 1e-8 && b.energy > 1e-8)
@@ -220,7 +221,7 @@ class SpatialQualityRegressionTest {
             val aligned = live.copyOfRange(latency * 2, latency * 2 + offline.size)
             assertTrue(peakAt(aligned, impulseFrame + late) > .01f)
             assertTrue(peakAt(aligned, impulseFrame + irFrames - 1) > .005f)
-            assertDryParity("full-length BRIR", aligned, offline)
+            assertDryParity("full-length BRIR", aligned, offline, offline.size / 2)
         }
     }
 

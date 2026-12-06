@@ -1556,7 +1556,10 @@ private:
 
         const bool needOpenAlWet = !useSofa || (efxAvailable_ &&
             ((params_.roomPreset > 0 && params_.roomWet > 0.001f) || (params_.auxEffect > 0 && params_.auxEffectMix > 0.001f)));
-        if (needOpenAlWet) {
+        // The callback rings are fed every block. Advance OpenAL even with SOFA wet disabled
+        // so re-enabling EFX cannot replay buffered samples from an earlier time.
+        // Its output is still mixed only when needOpenAlWet is true.
+        {
             for (int s = 0; s < 2; ++s) {
                 ALint state = AL_INITIAL;
                 alGetSourcei(sources_[s], AL_SOURCE_STATE, &state);

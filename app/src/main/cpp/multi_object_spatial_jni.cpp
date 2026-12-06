@@ -309,12 +309,14 @@ public:
         bassPreserveEnv_ = global_.preserveBass ? 1.0f : 0.0f;
         bool anySolo = false;
         for (int obj = 0; obj < numObjects_; ++obj) {
-            if (objects_[obj].solo) { anySolo = true; break; }
+            if (objects_[obj].solo && !objects_[obj].muted) { anySolo = true; break; }
         }
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
-            const bool audible = anySolo ? op.solo : !op.muted;
+            const bool audible = !op.muted && (!anySolo || op.solo);
             smoothedGain_[obj] = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
+            const float width = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
+            smoothedSideGain_[obj] = width <= 1.0f ? width : 1.0f + (width - 1.0f) * 1.4f;
         }
         if (initialized_) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
@@ -505,25 +507,23 @@ private:
 
         bool anySolo = false;
         for (int obj = 0; obj < numObjects_; ++obj) {
-            if (objects_[obj].solo) { anySolo = true; break; }
+            if (objects_[obj].solo && !objects_[obj].muted) { anySolo = true; break; }
         }
 
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         const float targetBassPreserve = global_.preserveBass ? 1.0f : 0.0f;
-        bool needBassCrossover = false;
         for (int i = 0; i < count; ++i) {
             if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
             else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
             bassEnvBuf_[static_cast<size_t>(i)] = bassPreserveEnv_;
-            if (bassPreserveEnv_ > 1e-5f) needBassCrossover = true;
         }
 
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
-            const bool audible = anySolo ? op.solo : !op.muted;
+            const bool audible = !op.muted && (!anySolo || op.solo);
             const float targetGain = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-            const float sideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+            const float targetSideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
             const float* srcBase = objectInputsFlat +
                 (static_cast<size_t>(obj) * static_cast<size_t>(totalFramesPerObj) + static_cast<size_t>(frameOffset)) * 2u;
 
@@ -539,7 +539,7 @@ private:
                 sumDryR_[static_cast<size_t>(i)] += rawR;
 
                 float procL = rawL, procR = rawR;
-                if (needBassCrossover) {
+                { // Always advance crossover state, even when its mix is zero.
                     const float env = bassEnvBuf_[static_cast<size_t>(i)];
                     float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
                     crossL_[obj].split(rawL, bL, hiL);
@@ -550,7 +550,8 @@ private:
                     procR = rawR * (1.0f - env) + hiR * env;
                 }
                 const float mid = 0.5f * (procL + procR);
-                const float side = 0.5f * (procL - procR) * sideGain;
+                smoothedSideGain_[obj] += (targetSideGain - smoothedSideGain_[obj]) * smoothStep;
+                const float side = 0.5f * (procL - procR) * smoothedSideGain_[obj];
                 const float sL = mid + side;
                 const float sR = mid - side;
                 ringsL_[obj].pushSample(sL);
@@ -580,7 +581,10 @@ private:
         const bool useSofa = sofaBank_.isLoaded();
         const bool needOpenAlWet = !useSofa || (efxAvailable_ &&
             ((global_.roomPreset > 0 && global_.roomWet > 0.001f) || (global_.auxEffect > 0 && global_.auxEffectMix > 0.001f)));
-        if (needOpenAlWet) {
+        // The callback rings are fed every block. Advance OpenAL even with SOFA wet disabled
+        // so re-enabling EFX cannot replay buffered samples from an earlier time.
+        // Its output is still mixed only when needOpenAlWet is true.
+        {
             for (int s = 0; s < numObjects_ * 2; ++s) {
                 ALint state = AL_INITIAL;
                 alGetSourcei(sources_[s], AL_SOURCE_STATE, &state);
@@ -741,6 +745,7 @@ private:
     float wetMixEnvelope_ = 1.0f;
     float bassPreserveEnv_ = 1.0f;
     float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float smoothedSideGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     MultiGlobalParams global_{};
     ObjectPoseParams objects_[kMaxObjects]{};

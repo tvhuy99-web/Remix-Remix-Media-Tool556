@@ -90,8 +90,9 @@ public:
         // Maintain O(1) sliding window maximum peak across the lookahead window.
         const float peak = std::max(std::fabs(inL), std::fabs(inR));
         const int64_t idx = sampleCounter_++;
+        // Keep the peak at the index currently leaving the delay line in the window.
         const int64_t expireBefore = idx - static_cast<int64_t>(lookahead_);
-        while (dqHead_ != dqTail_ && dequeIdx_[dqHead_] <= expireBefore) {
+        while (dqHead_ != dqTail_ && dequeIdx_[dqHead_] < expireBefore) {
             dqHead_ = (dqHead_ + 1u) % dequeCap_;
         }
         while (dqHead_ != dqTail_) {

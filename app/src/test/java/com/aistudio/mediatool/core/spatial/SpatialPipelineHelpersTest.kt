@@ -124,6 +124,27 @@ class SpatialPipelineHelpersTest {
     }
 
     @Test
+    fun brirRejectsTruncatedDataInvalidFloatAndExtremeSampleRate() {
+        val truncated = createTempWav(4, 48000, 16, 1, 64).apply {
+            java.io.RandomAccessFile(this, "rw").use { it.setLength(it.length() - 2) }
+        }
+        val invalidFloat = createTempWav(4, 48000, 16, 3, 64)
+        val extremeRate = createTempWav(4, 384000, 16, 1, 64)
+        try {
+            for (file in listOf(truncated, invalidFloat, extremeRate)) {
+                try {
+                    BrirRoomStore.validateWavFile(file)
+                    fail("Expected malformed BRIR to be rejected")
+                } catch (_: IllegalArgumentException) {
+                    // Expected.
+                }
+            }
+        } finally {
+            listOf(truncated, invalidFloat, extremeRate).forEach { it.delete() }
+        }
+    }
+
+    @Test
     fun presetSerializationPreservesLayerLoopFlag() {
         val cfg = SoundstageConfig(
             mode = SoundstageMode.MULTI_LAYER,

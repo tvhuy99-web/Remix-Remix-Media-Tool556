@@ -41,7 +41,7 @@ public:
     RealFft(const RealFft&) = delete;
     RealFft& operator=(const RealFft&) = delete;
 
-    void configure(int n) {
+    bool configure(int n) {
         release();
         n_ = n;
         half_ = n / 2;
@@ -50,6 +50,8 @@ public:
         inBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
         outBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
         workBuf_ = static_cast<float*>(pffft_aligned_malloc(static_cast<size_t>(n_) * sizeof(float)));
+        if (!setup_ || !inBuf_ || !outBuf_ || !workBuf_) { release(); return false; }
+        return true;
     }
 
     void release() {
@@ -208,6 +210,10 @@ public:
 
         std::ifstream file(path, std::ios::binary);
         if (!file) return false;
+        file.seekg(0, std::ios::end);
+        const std::streampos fileEnd = file.tellg();
+        if (fileEnd < std::streampos(12)) return false;
+        file.seekg(0, std::ios::beg);
 
         char riff[12];
         file.read(riff, 12);
@@ -220,6 +226,7 @@ public:
         uint32_t sampleRate = 0;
         uint16_t bitsPerSample = 0;
         std::vector<uint8_t> pcmData;
+        bool irTruncated = false;
 
         while (file.good()) {
             char chunkId[4];
@@ -227,20 +234,41 @@ public:
             file.read(chunkId, 4);
             file.read(reinterpret_cast<char*>(&chunkSize), 4);
             if (!file) break;
+            const std::streampos chunkStart = file.tellg();
+            if (chunkStart < std::streampos(0) || chunkStart > fileEnd ||
+                static_cast<uint64_t>(fileEnd - chunkStart) < chunkSize) return false;
 
             if (std::memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16) {
-                std::vector<uint8_t> fmt(chunkSize);
-                file.read(reinterpret_cast<char*>(fmt.data()), static_cast<std::streamsize>(chunkSize));
+                // Only the standard/extensible fields are needed; never allocate from an untrusted chunk size.
+                const uint32_t fmtBytes = std::min<uint32_t>(chunkSize, 40u);
+                std::vector<uint8_t> fmt(fmtBytes);
+                file.read(reinterpret_cast<char*>(fmt.data()), static_cast<std::streamsize>(fmtBytes));
                 if (!file) return false;
                 std::memcpy(&audioFormat, fmt.data() + 0, 2);
                 std::memcpy(&numChannels, fmt.data() + 2, 2);
                 std::memcpy(&sampleRate, fmt.data() + 4, 4);
                 std::memcpy(&bitsPerSample, fmt.data() + 14, 2);
-                if (audioFormat == 0xFFFE && chunkSize >= 26) {
+                if (audioFormat == 0xFFFE) {
+                    if (fmtBytes < 40) return false;
                     std::memcpy(&audioFormat, fmt.data() + 24, 2);
                 }
+                file.seekg(chunkStart + static_cast<std::streamoff>(chunkSize));
             } else if (std::memcmp(chunkId, "data", 4) == 0) {
-                const uint32_t safeBytes = std::min<uint32_t>(chunkSize, 16u * 1024u * 1024u);
+                const bool supportedFormat = (audioFormat == 1 &&
+                    (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32)) ||
+                    (audioFormat == 3 && bitsPerSample == 32);
+                if (!supportedFormat || sampleRate < 8000 || sampleRate > 192000 ||
+                    targetSampleRate < 8000 || targetSampleRate > 192000 ||
+                    (numChannels != 2 && numChannels != 4 && numChannels != 14 && numChannels != 16)) return false;
+                const uint32_t stride = numChannels * (bitsPerSample / 8u);
+                if (chunkSize == 0 || chunkSize % stride != 0) return false;
+                // Bound decode and resample work before allocating channel vectors.
+                const uint64_t neededBytes = (static_cast<uint64_t>(sampleRate) * 4u + 16u) * stride;
+                const uint64_t boundedBytes = std::min<uint64_t>(chunkSize,
+                    std::min<uint64_t>(neededBytes, 16u * 1024u * 1024u));
+                const uint32_t safeBytes = static_cast<uint32_t>(boundedBytes - boundedBytes % stride);
+                if (safeBytes == 0) return false;
+                irTruncated = safeBytes < chunkSize;
                 pcmData.resize(safeBytes);
                 file.read(reinterpret_cast<char*>(pcmData.data()), static_cast<std::streamsize>(safeBytes));
                 if (!file) return false;
@@ -282,9 +310,10 @@ public:
                 return static_cast<float>(s) / 32768.0f;
             }
             if (audioFormat == 1 && bytesPerSample == 3) {
-                int32_t s = (static_cast<int32_t>(p[0])) |
+                int32_t s = static_cast<int32_t>(p[0]) |
                             (static_cast<int32_t>(p[1]) << 8) |
-                            (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                            (static_cast<int32_t>(p[2]) << 16);
+                if (s & 0x800000) s -= 0x1000000;
                 return static_cast<float>(s) / 8388608.0f;
             }
             if (audioFormat == 1 && bytesPerSample == 4) {
@@ -327,6 +356,8 @@ public:
             }
         }
 
+        std::vector<uint8_t>().swap(pcmData); // Release raw bytes before allocating resampled channels.
+
         // Blackman-windowed 16-tap sinc resampler with anti-aliasing cutoff (preserves HF pinna cues).
         if (static_cast<int>(sampleRate) != targetSampleRate) {
             const double ratio = static_cast<double>(targetSampleRate) / static_cast<double>(sampleRate);
@@ -366,6 +397,19 @@ public:
 
         const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 4u;
         const size_t irFrames = std::min(ch[0].size(), maxFrames);
+        if (irFrames == 0) return false;
+        // Fade only an artificially shortened IR, preserving measured tails otherwise.
+        if (irTruncated || ch[0].size() > maxFrames) {
+            const size_t fade = std::min(irFrames / 4u, static_cast<size_t>(targetSampleRate / 50));
+            if (fade > 1u) {
+                for (int c = 0; c < numIr; ++c) {
+                    for (size_t i = 0; i < fade; ++i) {
+                        const float gain = 0.5f + 0.5f * std::cos(kPi * static_cast<float>(i) / static_cast<float>(fade - 1u));
+                        ch[c][irFrames - fade + i] *= gain;
+                    }
+                }
+            }
+        }
 
         // Energy normalization across front AND surround speakers for 7.1 BRIR headroom safety.
         double frontEnergyL = 0.0;
@@ -415,7 +459,7 @@ public:
         fftSize_ = 1;
         while (fftSize_ < blockSize_ * 2) fftSize_ <<= 1;
         halfBins_ = (fftSize_ / 2) + 1;
-        realFft_.configure(fftSize_);
+        if (!realFft_.configure(fftSize_)) { clear(); return false; }
         irFrames_ = irFrames;
         numSpeakers_ = numSpk;
 
@@ -446,7 +490,7 @@ public:
         if (irFrames > shortLimitSamples) {
             const size_t tailSamples = irFrames - shortLimitSamples;
             numLongPartitions_ = static_cast<int>((tailSamples + static_cast<size_t>(longBlockSize_) - 1u) / static_cast<size_t>(longBlockSize_));
-            longFft_.configure(longFftSize_);
+            if (!longFft_.configure(longFftSize_)) { clear(); return false; }
             longTimeTmp_.assign(static_cast<size_t>(longFftSize_), 0.0f);
             const size_t longStride = static_cast<size_t>(longHalfBins_);
             for (int c = 0; c < numIr; ++c) {
@@ -1062,6 +1106,7 @@ public:
         brirOutR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         for (int s = 0; s < 7; ++s) {
             multiSpk_[s].assign(static_cast<size_t>(frameSize_), 0.0f);
+            multiCross_[s].configure(static_cast<float>(sampleRate_), kBassCrossoverHz);
         }
         multiLfe_.assign(static_cast<size_t>(frameSize_), 0.0f);
         multiDryL_.assign(static_cast<size_t>(frameSize_), 0.0f);
@@ -1186,6 +1231,7 @@ public:
         limiter_.reset();
         crossoverL_.reset();
         crossoverR_.reset();
+        for (auto& cross : multiCross_) cross.reset();
         bassDelayL_.reset();
         bassDelayR_.reset();
         dryDelayL_.reset();
@@ -1252,13 +1298,22 @@ public:
                     const float rl = (inChannels == 8) ? bl : 0.0f;
                     const float rr = (inChannels == 8) ? br : 0.0f;
 
-                    multiSpk_[0][static_cast<size_t>(i)] = fl;
-                    multiSpk_[1][static_cast<size_t>(i)] = frCh;
-                    multiSpk_[2][static_cast<size_t>(i)] = fc;
-                    multiSpk_[3][static_cast<size_t>(i)] = sl;
-                    multiSpk_[4][static_cast<size_t>(i)] = sr;
-                    multiSpk_[5][static_cast<size_t>(i)] = rl;
-                    multiSpk_[6][static_cast<size_t>(i)] = rr;
+                    // Keep the same smoothly switchable bass preservation as the stereo BRIR path.
+                    const float targetBass = params_.preserveBass ? 1.0f : 0.0f;
+                    if (bassPreserveEnv_ < targetBass) bassPreserveEnv_ = std::min(targetBass, bassPreserveEnv_ + smoothStep);
+                    else if (bassPreserveEnv_ > targetBass) bassPreserveEnv_ = std::max(targetBass, bassPreserveEnv_ - smoothStep);
+                    const float raw[7] = {fl, frCh, fc, sl, sr, rl, rr};
+                    float lows[7]{};
+                    for (int s = 0; s < 7; ++s) {
+                        float hi = 0.0f;
+                        multiCross_[s].split(raw[s], lows[s], hi);
+                        multiSpk_[s][static_cast<size_t>(i)] =
+                            raw[s] * (1.0f - bassPreserveEnv_) + hi * bassPreserveEnv_;
+                    }
+                    const float lowL = (lows[0] + 0.7071f * lows[2] + 0.7071f * lows[3] + 0.5f * lows[5]) * 0.72f;
+                    const float lowR = (lows[1] + 0.7071f * lows[2] + 0.7071f * lows[4] + 0.5f * lows[6]) * 0.72f;
+                    bassL_[static_cast<size_t>(i)] = bassDelayL_.process(lowL) * bassPreserveEnv_;
+                    bassR_[static_cast<size_t>(i)] = bassDelayR_.process(lowR) * bassPreserveEnv_;
                     const float lfeFilt = lfeLowpass_.process(lfe * 0.50f);
                     multiLfe_[static_cast<size_t>(i)] = lfeDelay_.process(lfeFilt);
                     multiDryL_[static_cast<size_t>(i)] = dryDelayL_.process((fl + 0.7071f * fc + 0.5f * lfe + 0.7071f * sl + 0.5f * rl) * 0.72f);
@@ -1272,8 +1327,8 @@ public:
                 for (int i = 0; i < count; ++i) {
                     if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
                     else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
-                    float spL = brirOutL_[static_cast<size_t>(i)] + multiLfe_[static_cast<size_t>(i)];
-                    float spR = brirOutR_[static_cast<size_t>(i)] + multiLfe_[static_cast<size_t>(i)];
+                    float spL = brirOutL_[static_cast<size_t>(i)] + multiLfe_[static_cast<size_t>(i)] + bassL_[static_cast<size_t>(i)];
+                    float spR = brirOutR_[static_cast<size_t>(i)] + multiLfe_[static_cast<size_t>(i)] + bassR_[static_cast<size_t>(i)];
                     float outL = multiDryL_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
                     float outR = multiDryR_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
                     headphoneEq_.processStereo(outL, outR);
@@ -1712,6 +1767,7 @@ private:
     std::vector<float> brirOutL_;
     std::vector<float> brirOutR_;
     std::vector<float> multiSpk_[7];
+    mediatool_openal::LR4Crossover multiCross_[7]{};
     std::vector<float> multiLfe_;
     std::vector<float> multiDryL_;
     std::vector<float> multiDryR_;

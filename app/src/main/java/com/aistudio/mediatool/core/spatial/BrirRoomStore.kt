@@ -244,12 +244,13 @@ object BrirRoomStore {
             var numChannels = 0
             var sampleRate = 0
             var bitsPerSample = 0
-            var hasData = false
+            var dataBytes = 0L
             val header = ByteArray(8)
             while (raf.filePointer + 8L <= raf.length()) {
                 raf.readFully(header)
                 val chunkId = String(header, 0, 4, Charsets.US_ASCII)
                 val chunkSize = ByteBuffer.wrap(header, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                require(chunkSize <= raf.length() - raf.filePointer) { "Tệp BRIR bị cắt hoặc kích thước chunk không hợp lệ" }
                 if (chunkId == "fmt " && chunkSize >= 16L) {
                     val fmtLen = minOf(chunkSize, 40L).toInt()
                     val fmt = ByteArray(fmtLen)
@@ -259,13 +260,14 @@ object BrirRoomStore {
                     numChannels = bb.getShort(2).toInt() and 0xFFFF
                     sampleRate = bb.getInt(4)
                     bitsPerSample = bb.getShort(14).toInt() and 0xFFFF
-                    if (audioFormat == 0xFFFE && fmtLen >= 26) {
+                    if (audioFormat == 0xFFFE) {
+                        require(fmtLen >= 40) { "Header WAV extensible không đầy đủ" }
                         audioFormat = bb.getShort(24).toInt() and 0xFFFF
                     }
                     val remaining = chunkSize - fmtLen
                     if (remaining > 0L) raf.seek(raf.filePointer + remaining)
                 } else if (chunkId == "data") {
-                    hasData = chunkSize > 0L
+                    dataBytes = chunkSize
                     break
                 } else {
                     val nextPos = raf.filePointer + chunkSize
@@ -276,14 +278,17 @@ object BrirRoomStore {
                     raf.seek(raf.filePointer + 1L)
                 }
             }
-            require(hasData) { "Tệp BRIR không có dữ liệu âm thanh" }
-            require(sampleRate >= 8000) { "Tần số lấy mẫu BRIR không hợp lệ ($sampleRate Hz)" }
+            require(dataBytes > 0L) { "Tệp BRIR không có dữ liệu âm thanh" }
+            require(sampleRate in 8000..192000) { "Tần số lấy mẫu BRIR không hợp lệ ($sampleRate Hz)" }
             require(numChannels == 2 || numChannels == 4 || numChannels == 14 || numChannels == 16) {
                 "Số kênh BRIR không được hỗ trợ ($numChannels kênh; cần 2, 4, 14 hoặc 16 kênh)"
             }
-            require((audioFormat == 1 || audioFormat == 3) && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32)) {
+            require((audioFormat == 1 && bitsPerSample in setOf(16, 24, 32)) ||
+                (audioFormat == 3 && bitsPerSample == 32)) {
                 "Mã hóa WAV BRIR không được hỗ trợ (cần PCM 16/24/32-bit hoặc Float 32-bit)"
             }
+            val frameBytes = numChannels * (bitsPerSample / 8)
+            require(dataBytes % frameBytes.toLong() == 0L) { "Dữ liệu BRIR không đủ frame PCM" }
         }
     }
 

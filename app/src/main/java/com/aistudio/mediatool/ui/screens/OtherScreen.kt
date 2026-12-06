@@ -271,6 +271,7 @@ fun OtherScreen(navController: NavController) {
                     ?: error("Không thể đọc tệp đã chọn")
                 var sourceBitrate = 0
                 var sourceDisplayHeight = 0
+                var sourceHasAudio = true
                 val sourceDurationMs = runCatching {
                     android.media.MediaMetadataRetriever().let { retriever ->
                         try {
@@ -280,6 +281,7 @@ fun OtherScreen(navController: NavController) {
                             val rawHeight = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                             val rotation = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                             sourceDisplayHeight = VideoCompressionPolicy.displayHeight(rawWidth, rawHeight, rotation)
+                            sourceHasAudio = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true)
                             retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                         } finally {
                             retriever.release()
@@ -539,6 +541,17 @@ fun OtherScreen(navController: NavController) {
                     return@launch
                 }
 
+                val compressionPlan = if (isVideoMode && modeIndex == 4) {
+                    VideoCompressionPolicy.plan(
+                        FileExportManager.contentLength(context, sourceUri), sourceDurationMs, sourceBitrate,
+                        sourceDisplayHeight, VideoCompressionPolicy.effectiveHeight(sourceDisplayHeight, resIndex),
+                        compressQuality.roundToInt(), sourceHasAudio,
+                    ).requireFeasible().also { plan ->
+                        val needed = if (isPreview) plan.targetTotalBitrate.toLong() * 10 / 8 else plan.targetBytes
+                        require(android.os.StatFs(context.cacheDir.absolutePath).availableBytes >=
+                            needed + 128L * 1024L * 1024L) { "Không đủ dung lượng tạm để nén video" }
+                    }
+                } else null
                 val command = buildString {
                     append("-y -i \"$inputSaf\" ")
                     if (isPreview) append("-t 10 ")
@@ -570,15 +583,12 @@ fun OtherScreen(navController: NavController) {
                         isVideoMode && modeIndex == 2 -> append("-an -c:v copy -movflags +faststart ")
                         isVideoMode && modeIndex == 4 -> {
                             val targetHeight = VideoCompressionPolicy.effectiveHeight(sourceDisplayHeight, resIndex)
-                            val targetBitrate = VideoCompressionPolicy.targetVideoBitrate(
-                                sourceBitrate = sourceBitrate,
-                                sourceHeight = sourceDisplayHeight,
-                                outputHeight = targetHeight,
-                                qualityPercent = compressQuality.roundToInt(),
-                            )
+                            val targetBitrate = checkNotNull(compressionPlan).videoBitrate
                             val resize = targetHeight?.let { "scale=-2:$it" } ?: "scale=trunc(iw/2)*2:trunc(ih/2)*2"
                             append("-vf \"$resize\" -c:v mpeg4 -b:v $targetBitrate -pix_fmt yuv420p ")
-                            append("-c:a aac -b:a ${VideoCompressionPolicy.TARGET_AUDIO_BITRATE / 1000}k -movflags +faststart ")
+                            if (sourceHasAudio) append("-c:a aac -b:a ${VideoCompressionPolicy.TARGET_AUDIO_BITRATE / 1000}k ")
+                            else append("-an ")
+                            append("-movflags +faststart ")
                         }
                         else -> {
                             append("-vn ")
@@ -616,7 +626,9 @@ fun OtherScreen(navController: NavController) {
                             withContext(Dispatchers.Main) {
                                 resultPath = output.absolutePath
                                 pendingOutput = null
-                                statusText = if (isPreview) "Đã tạo mẫu 10 giây" else "Xử lý thành công"
+                                statusText = if (isPreview) "Đã tạo mẫu 10 giây"
+                                else compressionPlan?.let { VideoCompressionPolicy.resultMessage(it.sourceBytes, output.length(), it.targetBytes) }
+                                    ?: "Xử lý thành công"
                                 progress = 100f
                                 isProcessing = false
                                 if (isPreview) playAudio(Uri.fromFile(output), true)
@@ -765,11 +777,13 @@ fun OtherScreen(navController: NavController) {
                     }
                 }
                 AccessibleSliderColumn(
-                    label = "Chất lượng nén: ${compressQuality.roundToInt()}%",
+                    label = "Dung lượng mục tiêu: ${compressQuality.roundToInt()}% bản gốc",
                     value = compressQuality,
                     onValueChange = { compressQuality = it },
                     valueRange = 10f..100f
                 )
+                Text("Nếu mục tiêu quá thấp để giữ chất lượng, hãy tăng tỷ lệ hoặc chọn độ phân giải thấp hơn. Kích thước thực tế phụ thuộc encoder.",
+                    style = MaterialTheme.typography.bodySmall)
             }
 
             // Effects section

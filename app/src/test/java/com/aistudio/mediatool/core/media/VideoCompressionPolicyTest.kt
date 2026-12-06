@@ -6,6 +6,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoCompressionPolicyTest {
+    @Test fun sizePlanUsesActualBytesAndMuxReserve() {
+        val plan = VideoCompressionPolicy.plan(60_000_000, 60_000, 1, 1080, null, 50, true)
+        assertEquals(30_000_000L, plan.targetBytes)
+        assertEquals(3_920_000, plan.targetTotalBitrate)
+        assertEquals(3_792_000, plan.videoBitrate)
+        assertTrue(plan.feasible)
+    }
+
+    @Test fun smallSourceCannotBeInflatedByQualityFloor() {
+        val plan = VideoCompressionPolicy.plan(3_000_000, 60_000, 400_000, 720, null, 50, true)
+        assertTrue(!plan.feasible)
+        assertTrue(runCatching { plan.requireFeasible() }.isFailure)
+        assertTrue(plan.videoBitrate + plan.audioBitrate < 400_000)
+    }
+
+    @Test fun silentVideoHasNoPhantomAudioBudget() {
+        val plan = VideoCompressionPolicy.plan(60_000_000, 60_000, 0, 720, null, 50, false)
+        assertEquals(0, plan.audioBitrate)
+        assertEquals(plan.targetTotalBitrate, plan.videoBitrate)
+    }
+
+    @Test fun actualSizeWarningsAreHonest() {
+        assertTrue(VideoCompressionPolicy.resultMessage(1000, 1200, 500).contains("không tiết kiệm"))
+        assertTrue(VideoCompressionPolicy.resultMessage(1000, 600, 500).contains("vượt mục tiêu"))
+    }
+
     @Test
     fun `720p request downscales 1080p source`() {
         assertEquals(720, VideoCompressionPolicy.effectiveHeight(1080, 1))

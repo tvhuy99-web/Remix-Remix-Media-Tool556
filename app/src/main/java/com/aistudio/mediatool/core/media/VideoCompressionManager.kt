@@ -68,12 +68,15 @@ object VideoCompressionManager {
                     sourceHeight = metadata.height,
                     resolutionIndex = resolutionIndex,
                 )
-                val targetBitrate = VideoCompressionPolicy.targetVideoBitrate(
-                    sourceBitrate = metadata.bitrate,
-                    sourceHeight = metadata.height,
-                    outputHeight = targetHeight,
-                    qualityPercent = qualityPercent,
-                )
+                val plan = VideoCompressionPolicy.plan(
+                    FileExportManager.contentLength(appContext, inputUri), metadata.durationMs,
+                    metadata.bitrate, metadata.height, targetHeight, qualityPercent, metadata.hasAudio,
+                ).requireFeasible()
+                val targetBitrate = plan.videoBitrate
+                require(android.os.StatFs(appContext.cacheDir.absolutePath).availableBytes >=
+                    plan.targetBytes + 128L * 1024L * 1024L) {
+                    "Không đủ dung lượng tạm để nén video"
+                }
 
                 DiagnosticLogger.info(
                     component = TAG,
@@ -151,7 +154,8 @@ object VideoCompressionManager {
                     type = TASK_TYPE,
                     status = PersistentTaskStatus.SUCCESS,
                     progress = 1f,
-                    message = "Nén video hoàn tất",
+                    message = VideoCompressionPolicy.resultMessage(
+                        plan.sourceBytes, outputFile.length(), plan.targetBytes),
                     outputPaths = listOf(outputFile.absolutePath),
                 )
                 publish(appContext, success)
@@ -319,6 +323,7 @@ object VideoCompressionManager {
                     .extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
                     ?.toIntOrNull() ?: 0,
                 height = VideoCompressionPolicy.displayHeight(rawWidth, rawHeight, rotation),
+                hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true),
             )
         } finally {
             retriever.release()
@@ -329,6 +334,7 @@ object VideoCompressionManager {
         val durationMs: Long,
         val bitrate: Int,
         val height: Int,
+        val hasAudio: Boolean,
     )
 
     const val TASK_TYPE = "video_compression"

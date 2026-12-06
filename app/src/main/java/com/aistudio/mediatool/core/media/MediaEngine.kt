@@ -376,12 +376,16 @@ class MediaEngine(private val context: Context) {
                 val qualityPercent = (((31 - qValue).coerceIn(0, 30) * 100.0) / 30.0)
                     .roundToInt()
                     .coerceIn(10, 100)
-                val targetBitrate = VideoCompressionPolicy.targetVideoBitrate(
-                    sourceBitrate = metadata.bitrate,
-                    sourceHeight = metadata.height,
-                    outputHeight = targetHeight,
-                    qualityPercent = qualityPercent,
-                )
+                // The UI already computed the size budget. The old route ignored -b:v
+                // and fell back to q=10 (roughly 70%) for all slider positions.
+                val explicitBitrate = VIDEO_BITRATE_REGEX.find(originalCommand)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val targetBitrate = explicitBitrate?.takeIf { it > 0 }
+                    ?: VideoCompressionPolicy.plan(
+                        com.aistudio.mediatool.core.FileExportManager.contentLength(context, inputUri),
+                        metadata.durationMs, metadata.bitrate, metadata.height,
+                        targetHeight, qualityPercent, metadata.hasAudio,
+                    ).requireFeasible().videoBitrate
 
                 DiagnosticLogger.info(
                     component = TAG,
@@ -553,14 +557,18 @@ class MediaEngine(private val context: Context) {
             val durationMs = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            val height = retriever
+            val rawHeight = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull() ?: 0
+            val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val height = VideoCompressionPolicy.displayHeight(rawWidth, rawHeight, rotation)
             val bitrate = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
                 ?.toIntOrNull() ?: 0
             require(durationMs > 0L) { "Không đọc được thời lượng video nguồn" }
-            return VideoCompressionMetadata(durationMs, height, bitrate)
+            return VideoCompressionMetadata(durationMs, height, bitrate,
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true))
         } finally {
             retriever.release()
         }
@@ -603,6 +611,7 @@ class MediaEngine(private val context: Context) {
         val durationMs: Long,
         val height: Int,
         val bitrate: Int,
+        val hasAudio: Boolean,
     )
 
     companion object {
@@ -613,6 +622,7 @@ class MediaEngine(private val context: Context) {
         private val INPUT_PATH_REGEX = Regex("-i\\s+\\\"([^\\\"]+)\\\"")
         private val OUTPUT_PATH_REGEX = Regex("\\\"([^\\\"]+)\\\"\\s*$")
         private val TARGET_HEIGHT_REGEX = Regex("scale=-2:(720|480)")
+        private val VIDEO_BITRATE_REGEX = Regex("-b:v\\s+(\\d+)(?:\\s|$)")
         private val Q_VALUE_REGEX = Regex("-q:v\\s+(\\d+)")
         private val PREVIEW_DURATION_REGEX = Regex("(?:^|\\s)-t\\s+10(?:\\.0+)?(?:\\s|$)")
     }

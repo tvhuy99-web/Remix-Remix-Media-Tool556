@@ -273,7 +273,7 @@ class MultiLayerAudioPlayer(
             MediaCachePins.pin(workDir)
 
             val decoded = mutableListOf<LoadedStemTrack>()
-            var minFrames = Long.MAX_VALUE
+            var maxFrames = 0L
             for ((index, pair) in stems.withIndex()) {
                 val (layer, source) = pair
                 if (!source.isFile || source.length() <= 0L) return@loadExclusive false
@@ -286,11 +286,11 @@ class MultiLayerAudioPlayer(
                     return@loadExclusive false
                 }
                 val frames = pcm.length() / BYTES_PER_FRAME
-                if (frames < minFrames) minFrames = frames
+                if (frames > maxFrames) maxFrames = frames
                 decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames)
             }
 
-            if (minFrames <= 0L || minFrames == Long.MAX_VALUE) {
+            if (maxFrames <= 0L) {
                 cleanupCache()
                 return@loadExclusive false
             }
@@ -298,10 +298,11 @@ class MultiLayerAudioPlayer(
             currentCoroutineContext().ensureActive()
             check(!released.get()) { "Trình phát đã đóng" }
             loadedTracks = decoded.toList()
-            totalFrames = minFrames
+            // Match native multi-file export: shorter non-looping stems are zero-padded.
+            totalFrames = maxFrames
             seekTargetFrame.set(-1L)
             _positionMs.value = 0L
-            _durationMs.value = minFrames * 1_000L / SAMPLE_RATE
+            _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
             committedLoad = true
             true
         } catch (error: CancellationException) {

@@ -142,21 +142,66 @@ internal class SpatialPcmTrimProcessor(
 internal class OncePerStreamAudioProcessor(
     private val delegate: AudioProcessor,
 ) : AudioProcessor by delegate {
+    private var eosRequested = false
     private var eosSent = false
+    private var outstandingOutput: ByteBuffer? = null
+    private var awaitingOutput = false
 
-    override fun queueEndOfStream() {
-        if (eosSent) return
+    private fun dispatchEosIfReady() {
+        // BaseAudioProcessor can reuse the exact memory backing its previous
+        // output when onQueueEndOfStream generates a tail. Never generate a
+        // tail before that buffer has been consumed by the next stage.
+        if (!eosRequested || eosSent || awaitingOutput ||
+            outstandingOutput?.hasRemaining() == true) return
         eosSent = true
         delegate.queueEndOfStream()
     }
 
-    override fun flush() {
+    override fun queueEndOfStream() {
+        eosRequested = true
+        dispatchEosIfReady()
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        dispatchEosIfReady()
+        if (eosRequested) {
+            check(!inputBuffer.hasRemaining()) { "PCM supplied after EOS" }
+            return
+        }
+        check(outstandingOutput?.hasRemaining() != true) { "PCM supplied before prior output was consumed" }
+        delegate.queueInput(inputBuffer)
+        awaitingOutput = true
+    }
+
+    override fun getOutput(): ByteBuffer {
+        outstandingOutput?.let { if (it.hasRemaining()) return it }
+        dispatchEosIfReady()
+        val result = delegate.output
+        awaitingOutput = false
+        outstandingOutput = result
+        return result
+    }
+
+    override fun isEnded(): Boolean {
+        if (awaitingOutput || outstandingOutput?.hasRemaining() == true) return false
+        dispatchEosIfReady()
+        return eosSent && delegate.isEnded
+    }
+
+    private fun resetBoundary() {
+        eosRequested = false
         eosSent = false
+        awaitingOutput = false
+        outstandingOutput = null
+    }
+
+    override fun flush() {
+        resetBoundary()
         delegate.flush()
     }
 
     override fun reset() {
-        eosSent = false
+        resetBoundary()
         delegate.reset()
     }
 }

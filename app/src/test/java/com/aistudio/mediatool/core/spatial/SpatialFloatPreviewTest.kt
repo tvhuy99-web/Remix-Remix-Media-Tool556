@@ -191,6 +191,26 @@ class SpatialFloatPreviewTest {
         assertEquals(listOf(.125f, -.125f), floats(wrapped.output))
     }
 
+    @Test fun eosWaitsUntilPreviousOutputIsConsumedBeforeReusingBuffer() {
+        val dsp = TestSpatial()
+        val wrapped = OncePerStreamAudioProcessor(dsp)
+        wrapped.configure(AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT))
+        wrapped.flush()
+        wrapped.queueInput(pcm(.8f, -.8f, .6f, -.6f))
+        val old = wrapped.output
+        // A preceding Media3 stage can signal EOS before its successor's old
+        // output has been consumed. The delegate must not reuse that storage yet.
+        wrapped.queueEndOfStream()
+        wrapped.queueEndOfStream()
+        assertEquals(0, dsp.eosCalls)
+        assertFalse(wrapped.isEnded)
+        assertEquals(listOf(.4f,-.4f,.3f,-.3f), floats(old))
+        assertFalse(wrapped.isEnded)
+        assertEquals(1, dsp.eosCalls)
+        assertEquals(listOf(.125f,-.125f), floats(wrapped.output))
+        assertTrue(wrapped.isEnded)
+    }
+
     private fun submit(sink: AudioSink, input: ByteBuffer, pts: Long) {
         var accepted = false
         repeat(64) { if (!accepted) accepted = sink.handleBuffer(input, pts, 1) }

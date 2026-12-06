@@ -3,6 +3,7 @@ package com.aistudio.mediatool.core.spatial.environment
 import android.content.Context
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
+import com.aistudio.mediatool.core.spatial.SpatialExportFilters
 import com.aistudio.mediatool.core.SettingsManager
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -215,13 +216,10 @@ object EnvironmentAudioExporter {
 
                 currentCoroutineContext().ensureActive()
                 // Float32 intermediate for every codec. Preserve 24-bit resolution for lossless.
-                val codec = when (ext.lowercase()) {
-                    "wav" -> "-c:a pcm_s24le"
-                    "flac" -> "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24"
-                    else -> SettingsManager.getAudioCodecArg(context)
-                }
+                val codec = SpatialExportFilters.codecArgs(ext, SettingsManager.getAudioCodecArg(context))
+                val finalFilter = SpatialExportFilters.finalChain(null, ext)
                 val bitrate = SettingsManager.getAudioBitrateArg(context)
-                val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" $codec $bitrate \"${encodedFile.absolutePath}\""
+                val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" -af \"$finalFilter\" $codec $bitrate \"${encodedFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
                 check(ReturnCode.isSuccess(session.returnCode) && encodedFile.isFile && encodedFile.length() > 0L) {
                     "Không mã hóa được tệp âm thanh xuất ra."

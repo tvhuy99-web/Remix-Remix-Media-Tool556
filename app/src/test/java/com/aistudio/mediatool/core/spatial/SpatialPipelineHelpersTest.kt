@@ -145,6 +145,18 @@ class SpatialPipelineHelpersTest {
     }
 
     @Test
+    fun finalExportChainProtectsPeaksAfterTempoAndDithersLossless() {
+        val speed = SoundstageExporter.buildSpeedPitchAudioFilter(SoundstageConfig(playbackSpeed = 0.8f))
+        val wav = SpatialExportFilters.finalChain(speed, "wav")
+        assertTrue(wav.startsWith(speed!! + ","))
+        assertTrue(wav.contains("aresample=192000,alimiter="))
+        assertTrue(wav.contains("level=0:latency=1"))
+        assertTrue(wav.endsWith(SpatialExportFilters.DITHER_24))
+        assertTrue(!SpatialExportFilters.finalChain(null, "mp3").contains("dither_method"))
+        assertEquals("-c:a pcm_s24le", SpatialExportFilters.codecArgs("wav", "-c:a pcm_s16le"))
+    }
+
+    @Test
     fun presetSerializationPreservesLayerLoopFlag() {
         val cfg = SoundstageConfig(
             mode = SoundstageMode.MULTI_LAYER,

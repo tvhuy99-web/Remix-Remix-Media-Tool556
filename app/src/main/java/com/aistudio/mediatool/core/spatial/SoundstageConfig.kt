@@ -65,9 +65,9 @@ enum class SoundstageExportFormat(
     val ffmpegArgs: String?,
 ) {
     DEFAULT("Theo cài đặt chung", null, null),
-    WAV("WAV không nén", "wav", "-c:a pcm_s16le"),
+    WAV("WAV không nén 24-bit", "wav", "-c:a pcm_s24le"),
     MP3_320("MP3 320 kbps", "mp3", "-c:a libmp3lame -b:a 320k"),
-    FLAC("FLAC lossless", "flac", "-c:a flac"),
+    FLAC("FLAC lossless 24-bit", "flac", "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24"),
     ;
 
     companion object {
@@ -482,6 +482,7 @@ object BrirAssetStore {
     // Bump when bundled BRIR assets change so upgraded apps refresh materialized WAVs.
     private const val BUNDLED_BRIR_REVISION = 2
 
+    @Synchronized
     internal fun materializeBundledBrir(context: Context, assetFileName: String): File? = runCatching {
         val dir = File(context.filesDir, "brir_bundled_v$BUNDLED_BRIR_REVISION").apply { mkdirs() }
         val target = File(dir, assetFileName)

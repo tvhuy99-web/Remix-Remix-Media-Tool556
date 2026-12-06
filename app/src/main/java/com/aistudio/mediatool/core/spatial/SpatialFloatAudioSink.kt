@@ -108,12 +108,14 @@ internal class SpatialFloatAudioSink(
             OncePerStreamAudioProcessor(mapping), OncePerStreamAudioProcessor(trim),
             OncePerStreamAudioProcessor(converter), OncePerStreamAudioProcessor(spatial),
         ))
+        // Publish ownership before configuring/flushing so failed activation is
+        // cleaned up as well as an ordinarily active pipeline.
+        pipeline = next
         val output = next.configure(AudioProcessor.AudioFormat(input))
         check(spatial.isActive && output.encoding == C.ENCODING_PCM_FLOAT && output.channelCount == 2 &&
             output.sampleRate == input.sampleRate) { "Spatial processor cannot be bypassed or change Float32 contract" }
         next.flush()
         check(next.isOperational)
-        pipeline = next
         if (configureOutput) downstream.configure(outputFormat(input), 0, null)
         active = config
         timeline = SpatialFloatTimeline(input.sampleRate)
@@ -123,6 +125,8 @@ internal class SpatialFloatAudioSink(
         try {
             activate(config, trimStart, configureOutput)
         } catch (failure: Exception) {
+            // Retire partially configured processors, without hiding the first error.
+            runCatching { clearPipeline() }.exceptionOrNull()?.let(failure::addSuppressed)
             throw AudioSink.InitializationException("Cannot configure spatial Float32", 0, config.format, false, failure)
         }
     }

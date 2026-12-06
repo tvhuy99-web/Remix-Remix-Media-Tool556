@@ -75,11 +75,13 @@ class SpatialFloatPreviewTest {
     private class TestSpatial : BaseAudioProcessor() {
         var eosCalls = 0
             private set
+        var ready = true
         override fun onConfigure(input: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
             check(input.encoding == C.ENCODING_PCM_FLOAT && input.channelCount == 2)
             return input
         }
         override fun queueInput(input: ByteBuffer) {
+            if (!ready || !input.hasRemaining()) return
             val output = replaceOutputBuffer(input.remaining())
             while (input.hasRemaining()) output.putFloat(input.float * 0.5f)
             output.flip()
@@ -97,6 +99,7 @@ class SpatialFloatPreviewTest {
         val samples = mutableListOf<Float>()
         val timestamps = mutableListOf<Long>()
         var configured: Format? = null
+        val configurationHistory = mutableListOf<Format>()
         var ending = false
         var pendingBuffer: ByteBuffer? = null
         var pendingPts = 0L
@@ -106,7 +109,12 @@ class SpatialFloatPreviewTest {
             when (method.name) {
                 "getFormatSupport" -> AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
                 "supportsFormat" -> true
-                "configure" -> { configured = args!![0] as Format; null }
+                "configure" -> {
+                    configured = args!![0] as Format
+                    configurationHistory += checkNotNull(configured)
+                    ending = false
+                    null
+                }
                 "handleBuffer" -> {
                     val b = args!![0] as ByteBuffer
                     val pts = args[1] as Long
@@ -181,6 +189,70 @@ class SpatialFloatPreviewTest {
         wrapped.queueEndOfStream()
         assertEquals(1, dsp.eosCalls)
         assertEquals(listOf(.125f, -.125f), floats(wrapped.output))
+    }
+
+    private fun submit(sink: AudioSink, input: ByteBuffer, pts: Long) {
+        var accepted = false
+        repeat(64) { if (!accepted) accepted = sink.handleBuffer(input, pts, 1) }
+        assertTrue("PCM did not drain within bounded retries", accepted)
+        assertFalse(input.hasRemaining())
+    }
+
+    private fun finish(sink: AudioSink) {
+        repeat(64) { if (!sink.isEnded) sink.playToEndOfStream() }
+        assertTrue("EOS did not finish within bounded retries", sink.isEnded)
+    }
+
+    @Test fun delayedSpatialEngineRetainsInputAndDrainsAtEof() {
+        val output = FakeOutput()
+        val dsp = TestSpatial().apply { ready = false }
+        val sink = SpatialFloatAudioSink(output.sink, dsp)
+        // A converter can accept the renderer buffer before the native engine is ready.
+        // EOS must not discard the intermediate Float32 frames while it is waiting.
+        sink.configure(raw(C.ENCODING_PCM_16BIT), 0, null)
+        submit(sink, bytes(0,64,0,192,0,32,0,224), 100_000L)
+        assertTrue(sink.hasPendingData())
+        assertTrue(output.samples.isEmpty())
+        sink.playToEndOfStream()
+        assertFalse(sink.isEnded)
+        dsp.ready = true
+        finish(sink)
+        assertEquals(listOf(.25f, -.25f, .125f, -.125f, .125f, -.125f), output.samples)
+        assertEquals(1, dsp.eosCalls)
+    }
+
+    @Test fun seekDropsOldPartialOutputAndDoesNotReplayHeldPadding() {
+        val output = FakeOutput()
+        val sink = SpatialFloatAudioSink(output.sink, TestSpatial())
+        sink.configure(raw(C.ENCODING_PCM_FLOAT).buildUpon().setEncoderPadding(1).build(), 0, null)
+        val first = pcm(.8f,.8f,.6f,.6f,.4f,.4f)
+        // The fake delegate writes one stereo frame at a time; leave an in-flight write.
+        assertFalse(sink.handleBuffer(first, 0L, 1))
+        assertNotNull(output.pendingBuffer)
+        assertEquals(listOf(.4f, .4f), output.samples)
+        sink.flush()
+        assertFalse(sink.hasPendingData())
+        output.samples.clear()
+        output.timestamps.clear()
+        submit(sink, pcm(.2f,-.2f,.9f,.9f), 5_000_000L)
+        finish(sink)
+        assertEquals(listOf(.1f,-.1f,.125f,-.125f), output.samples)
+        assertEquals(listOf(5_000_000L, 5_000_020L), output.timestamps)
+    }
+
+    @Test fun reconfigurationDrainsOldFormatBeforeNewFormatAndUsesNewClock() {
+        val output = FakeOutput()
+        val drainPolicies = mutableListOf<Boolean>()
+        val sink = SpatialFloatAudioSink(output.sink, TestSpatial()) { drainPolicies += it }
+        sink.configure(raw(C.ENCODING_PCM_16BIT), 0, null)
+        submit(sink, bytes(0,64,0,192), 0L)
+        sink.configure(raw(C.ENCODING_PCM_FLOAT).buildUpon().setSampleRate(44_100).build(), 0, null)
+        submit(sink, pcm(.2f,-.2f), 1_000_000L)
+        finish(sink)
+        assertEquals(listOf(48_000, 44_100), output.configurationHistory.map { it.sampleRate })
+        assertEquals(listOf(.25f,-.25f,.125f,-.125f,.1f,-.1f,.125f,-.125f), output.samples)
+        assertEquals(listOf(0L,20L,1_000_000L,1_000_022L), output.timestamps)
+        assertEquals(listOf(false, true), drainPolicies)
     }
 
     @Test fun bothSinksRejectEncodedPassthrough() {

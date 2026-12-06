@@ -12,6 +12,11 @@ on:
       - 'scripts/*spatial_quality*'
       - 'scripts/test_environment_pcm_ring.sh'
   workflow_dispatch:
+    inputs:
+      spatial_float_preview:
+        description: 'Build the experimental Float32 Media3 preview (test APK only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,18 +45,23 @@ jobs:
       - name: Restore stable CI signing identity
         run: base64 --decode .ci/mediatool-ci-debug.keystore.b64 > .ci/mediatool-ci-debug.keystore
       - name: Compile ARM64 app and native instrumentation tests
+        env:
+          FLOAT_PREVIEW: ${{ inputs.spatial_float_preview && 'true' || 'false' }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace --build-cache assembleDebug assembleDebugAndroidTest
+          ./gradlew --no-daemon --stacktrace --build-cache --no-configuration-cache -PspatialFloatPreview="$FLOAT_PREVIEW" testDebugUnitTest assembleDebug assembleDebugAndroidTest
       - name: Package device test runner and build identity
+        env:
+          FLOAT_PREVIEW: ${{ inputs.spatial_float_preview && 'true' || 'false' }}
         run: |
           printf '%s\n' "$GITHUB_SHA" > spatial-quality-commit.txt
+          printf 'spatialFloatPreview=%s\n' "$FLOAT_PREVIEW" > spatial-quality-build-mode.txt
           test -s app/build/outputs/apk/debug/app-debug.apk
           test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
       - name: Upload matching APKs (not a native test result)
         uses: actions/upload-artifact@v4
         with:
-          name: Spatial-Quality-ARM64-Test-Kit
+          name: ${{ inputs.spatial_float_preview && 'Spatial-Quality-ARM64-Float32-Experimental' || 'Spatial-Quality-ARM64-Test-Kit' }}
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -61,7 +71,9 @@ jobs:
             docs/ENVIRONMENT_ULTRA_CONVOLUTION.md
             docs/ENVIRONMENT_PROPAGATION.md
             docs/ENVIRONMENT_HOA.md
+            docs/SPATIAL_AUDIO_ENGINE.md
             spatial-quality-commit.txt
+            spatial-quality-build-mode.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

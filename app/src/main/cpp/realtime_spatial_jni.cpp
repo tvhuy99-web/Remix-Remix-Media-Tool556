@@ -205,7 +205,7 @@ public:
     static constexpr int kShortPartitionsMax = 4;
     static constexpr int kLongBlockFactor = 4;
 
-    bool loadWav(const std::string& path, int targetSampleRate, int blockSize) {
+    bool loadWav(const std::string& path, int targetSampleRate, int blockSize, bool cancellable) {
         clear();
         if (path.empty() || blockSize <= 0) return false;
 
@@ -331,6 +331,7 @@ public:
         };
 
         for (size_t f = 0; f < rawFrames; ++f) {
+            if (cancellable && (f & 4095u) == 0 && mediatool_openal::isRenderCancelled()) return false;
             const uint8_t* base = pcmData.data() + f * frameStride;
             if (numChannels == 4) {
                 ch[0][f] = decodeSample(base + 0 * bytesPerSample);
@@ -376,6 +377,7 @@ public:
                 const float* src = ch[c].data();
                 const int64_t srcLen = static_cast<int64_t>(rawFrames);
                 for (size_t i = 0; i < newFrames; ++i) {
+                    if (cancellable && (i & 1023u) == 0 && mediatool_openal::isRenderCancelled()) return false;
                     const double srcPos = static_cast<double>(i) / ratio;
                     const int64_t center = static_cast<int64_t>(std::floor(srcPos));
                     double acc = 0.0;
@@ -491,6 +493,7 @@ public:
                 longIrRe_[c].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
                 longIrIm_[c].assign(static_cast<size_t>(numLongPartitions_) * longStride, 0.0f);
                 for (int p = 0; p < numLongPartitions_; ++p) {
+                    if (cancellable && mediatool_openal::isRenderCancelled()) return false;
                     std::fill(longTimeTmp_.begin(), longTimeTmp_.end(), 0.0f);
                     const size_t start = shortLimitSamples + static_cast<size_t>(p) * static_cast<size_t>(longBlockSize_);
                     const size_t copyLen = std::min<size_t>(static_cast<size_t>(longBlockSize_), irFrames - start);
@@ -1129,7 +1132,7 @@ public:
         bool brirLoaded = false;
         if (!brirPath_.empty()) {
             bool loaded = false;
-            try { loaded = brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_); }
+            try { loaded = brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_, exportMode_); }
             catch (const std::bad_alloc&) { errorOut = "Insufficient memory for full BRIR"; return false; }
             if (loaded) {
                 bassDelayL_.configure(brirConvolver_.directDelaySamples());
@@ -2013,6 +2016,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jboolean flushTail
 ) {
     mediatool_openal::ScopedRenderCancelReset cancelGuard;
+    if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
     const std::string inputPath = fromJString(env, inputPathJ);
     const std::string outputPath = fromJString(env, outputPathJ);
     const std::string brirPath = fromJString(env, brirPathJ);

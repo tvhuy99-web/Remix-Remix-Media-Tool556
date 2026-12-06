@@ -68,6 +68,11 @@ object RealtimeSpatialBridge {
         return session
     }
 
+    internal fun prepareRenderCancellation() {
+        loadResult.getOrThrow()
+        nativeSetRenderCancelled(false)
+    }
+
     fun cancelActiveRender() {
         if (loadResult.isSuccess) {
             nativeSetRenderCancelled(true)
@@ -84,9 +89,10 @@ object RealtimeSpatialBridge {
         frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
         isStreamingPipe: Boolean = false,
+        resetCancellation: Boolean = true,
     ) {
         loadResult.getOrThrow()
-        nativeSetRenderCancelled(false)
+        if (resetCancellation) nativeSetRenderCancelled(false)
         require(inputPcm.exists() && (isStreamingPipe || (inputPcm.isFile && inputPcm.length() >= 8L))) {
             "PCM đầu vào không hợp lệ"
         }
@@ -144,6 +150,7 @@ object RealtimeSpatialBridge {
         sampleRate: Int = 48_000,
         frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
+        resetCancellation: Boolean = true,
     ) {
         val v = config.normalized()
         renderCustomObjects(
@@ -154,6 +161,7 @@ object RealtimeSpatialBridge {
             sampleRate = sampleRate,
             frameSize = frameSize,
             flushTail = flushTail,
+            resetCancellation = resetCancellation,
         )
     }
 
@@ -165,9 +173,10 @@ object RealtimeSpatialBridge {
         sampleRate: Int = 48_000,
         frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
+        resetCancellation: Boolean = true,
     ) {
         loadResult.getOrThrow()
-        nativeSetRenderCancelled(false)
+        if (resetCancellation) nativeSetRenderCancelled(false)
         require(inputPcmFiles.isNotEmpty() && inputPcmFiles.size == poses.size) {
             "Danh sách tệp loa/lớp đầu vào không hợp lệ"
         }

@@ -15,7 +15,7 @@ import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialPerformanceMonitor
-import com.arthenica.ffmpegkit.FFmpegKit
+import com.aistudio.mediatool.core.media.OwnedFfmpeg
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.RandomAccessFile
@@ -25,6 +25,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +47,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 
 /**
  * Real-time multi-device + spatial 3D SFX environment audio engine backed by [SteamAudioEnvironmentBridge].
@@ -159,6 +162,20 @@ class EnvironmentAudioPlayer(
     private val globalPlaying = AtomicBoolean(false)
     private val deviceLock = Any()
     private val importMutex = Mutex()
+    private val activeImport = AtomicReference<Job?>(null)
+
+    private suspend fun <T> withImport(action: suspend () -> Result<T>): Result<T> = coroutineScope {
+        importMutex.withLock {
+            if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
+            val owner = checkNotNull(currentCoroutineContext()[Job])
+            activeImport.set(owner)
+            try {
+                if (released.get()) owner.cancel()
+                owner.ensureActive()
+                action()
+            } finally { activeImport.compareAndSet(owner, null) }
+        }
+    }
     private val retiringSlots = mutableSetOf<Int>()
     private val retirementReadySlots = mutableSetOf<Int>() // reader closed; wait for audio thread to drain
     private val slotOwners = arrayOfNulls<String>(MAX_DEVICES)
@@ -364,7 +381,7 @@ class EnvironmentAudioPlayer(
     private fun roomDims(): RoomDimensions =
         RoomDimensions(roomPreset.widthX, roomPreset.lengthY, roomPreset.heightZ)
 
-    private fun preloadSpatialSfxAssets() {
+    private suspend fun preloadSpatialSfxAssets() {
         pcmWallBump = loadWavAssetMonoFloat("env_sfx/wall_bump.wav")
         pcmDevicePickup = loadWavAssetMonoFloat("env_sfx/device_pickup.wav")
         pcmDevicePlace = loadWavAssetMonoFloat("env_sfx/device_place.wav")
@@ -395,7 +412,7 @@ class EnvironmentAudioPlayer(
         return out
     }
 
-    private fun loadWavAssetMonoFloat(assetPath: String): FloatArray? = runCatching {
+    private suspend fun loadWavAssetMonoFloat(assetPath: String): FloatArray? = runCatching {
         val bytes = appContext.assets.open(assetPath).use { it.readBytes() }
         if (bytes.size < 44) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -433,9 +450,9 @@ class EnvironmentAudioPlayer(
             out[i] = sum / channels
         }
         if (wavSampleRate != SAMPLE_RATE) resampleLinear(out, wavSampleRate, SAMPLE_RATE) else out
-    }.getOrNull()
+    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
-    private fun decodeAssetViaFfmpegToMonoFloat(assetPath: String): FloatArray? = runCatching {
+    private suspend fun decodeAssetViaFfmpegToMonoFloat(assetPath: String): FloatArray? = runCatching {
         val tmpIn = File(cacheDir, "sfx_in_${assetPath.substringAfterLast('/')}")
         val tmpOut = File(cacheDir, "sfx_out_${assetPath.substringAfterLast('/')}.f32")
         appContext.assets.open(assetPath).use { input ->
@@ -443,7 +460,7 @@ class EnvironmentAudioPlayer(
         }
         try {
             val cmd = "-y -i \"${tmpIn.absolutePath}\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${tmpOut.absolutePath}\""
-            val session = FFmpegKit.execute(cmd)
+            val session = OwnedFfmpeg.execute(cmd)
             if (!ReturnCode.isSuccess(session.returnCode) || !tmpOut.isFile || tmpOut.length() < 4L) {
                 return null
             }
@@ -457,7 +474,7 @@ class EnvironmentAudioPlayer(
             runCatching { tmpIn.delete() }
             runCatching { tmpOut.delete() }
         }
-    }.getOrNull()
+    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
     private fun deactivateSfxSlot(slotIndex: Int) {
         bridge?.updateSource(
@@ -723,8 +740,7 @@ class EnvironmentAudioPlayer(
         y: Float,
         z: Float,
         autoPlay: Boolean = false,
-    ): Result<PlacedAudioDevice> = importMutex.withLock {
-        if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
+    ): Result<PlacedAudioDevice> = withImport {
         addDeviceInternal(
         sourcePath = file.absolutePath,
         deleteSourceAfterDecode = false,
@@ -745,8 +761,7 @@ class EnvironmentAudioPlayer(
         autoPlay: Boolean = false,
         yawDeg: Float = 180.0f,
     ): Result<PlacedAudioDevice> = withContext(Dispatchers.IO) {
-        importMutex.withLock {
-            if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
+        withImport {
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_src_$tempId.tmp")
         val copied = runCatching {
@@ -759,7 +774,7 @@ class EnvironmentAudioPlayer(
             runCatching { srcCopy.delete() }
             val error = copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp")
             if (error is CancellationException) throw error
-            return@withLock Result.failure(error)
+            return@withImport Result.failure(error)
         }
         try {
         addDeviceInternal(
@@ -799,7 +814,7 @@ class EnvironmentAudioPlayer(
                 check(bridge?.prepareSourceReflection(slotIndex) == true) { "Không đủ tài nguyên để chuẩn bị phản xạ đầy đủ cho loa" }
                 SpatialStorageBudget.requireDecode(File(sourcePath), cacheDir, 1)
                 val cmd = "-y -i \"$sourcePath\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${pcmFile.absolutePath}\""
-                val session = FFmpegKit.execute(cmd)
+                val session = OwnedFfmpeg.execute(cmd)
                 if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.isFile || pcmFile.length() < 4L || pcmFile.length() % 4L != 0L) {
                     error("Không giải mã được tệp âm thanh")
                 }
@@ -840,9 +855,11 @@ class EnvironmentAudioPlayer(
                 yawDeg = ((yawDeg % 360f) + 540f) % 360f - 180f,
             )
 
+            val stagedReader = try { BufferedPcmReader(RandomAccessFile(pcmFile, "r")) }
+            catch (error: Throwable) { pcmFile.delete(); throw error }
             synchronized(slotIoLocks[slotIndex]) {
                 runCatching { deviceReaders[slotIndex]?.close() }
-                deviceReaders[slotIndex] = BufferedPcmReader(RandomAccessFile(pcmFile, "r"))
+                deviceReaders[slotIndex] = stagedReader
                 slotOwners[slotIndex] = id
                 deviceCursorFrames[slotIndex].set(0L)
                 pendingSeekFrames[slotIndex].set(-1L)
@@ -857,7 +874,7 @@ class EnvironmentAudioPlayer(
                 resumeMusicPlayback()
             }
             device
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     suspend fun addStereoPairAt(
@@ -866,8 +883,7 @@ class EnvironmentAudioPlayer(
         listenerPose: ListenerPose,
         autoPlay: Boolean = false,
     ): Result<Pair<PlacedAudioDevice, PlacedAudioDevice>> = withContext(Dispatchers.IO) {
-        importMutex.withLock {
-            if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
+        withImport {
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_stereo_src_$tempId.tmp")
         val copied = runCatching {
@@ -880,7 +896,7 @@ class EnvironmentAudioPlayer(
             runCatching { srcCopy.delete() }
             val error = copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp")
             if (error is CancellationException) throw error
-            return@withLock Result.failure(error)
+            return@withImport Result.failure(error)
         }
 
         try {
@@ -905,7 +921,7 @@ class EnvironmentAudioPlayer(
                 SpatialStorageBudget.requireDecode(srcCopy, cacheDir, 2)
                 val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
                 val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -filter_complex \"$filter\" -map \"[L]\" -f f32le \"${pcmFileL.absolutePath}\" -map \"[R]\" -f f32le \"${pcmFileR.absolutePath}\""
-                val session = FFmpegKit.execute(cmd)
+                val session = OwnedFfmpeg.execute(cmd)
                 if (!ReturnCode.isSuccess(session.returnCode) || !pcmFileL.isFile || !pcmFileR.isFile ||
                     pcmFileL.length() < 4L || pcmFileL.length() % 4L != 0L || pcmFileL.length() != pcmFileR.length()) {
                     runCatching { pcmFileL.delete() }
@@ -983,16 +999,27 @@ class EnvironmentAudioPlayer(
                 stereoGroupId = groupId,
             )
 
+            // Open both files before publishing either channel.
+            var stagedL: BufferedPcmReader? = null
+            val stagedR: BufferedPcmReader
+            try {
+                stagedL = BufferedPcmReader(RandomAccessFile(pcmFileL, "r"))
+                stagedR = BufferedPcmReader(RandomAccessFile(pcmFileR, "r"))
+            } catch (error: Throwable) {
+                runCatching { stagedL?.close() }
+                pcmFileL.delete(); pcmFileR.delete()
+                throw error
+            }
             synchronized(slotIoLocks[slotL]) {
                 runCatching { deviceReaders[slotL]?.close() }
-                deviceReaders[slotL] = BufferedPcmReader(RandomAccessFile(pcmFileL, "r"))
+                deviceReaders[slotL] = checkNotNull(stagedL)
                 slotOwners[slotL] = idL
                 deviceCursorFrames[slotL].set(0L)
                 pendingSeekFrames[slotL].set(-1L)
             }
             synchronized(slotIoLocks[slotR]) {
                 runCatching { deviceReaders[slotR]?.close() }
-                deviceReaders[slotR] = BufferedPcmReader(RandomAccessFile(pcmFileR, "r"))
+                deviceReaders[slotR] = stagedR
                 slotOwners[slotR] = idR
                 deviceCursorFrames[slotR].set(0L)
                 pendingSeekFrames[slotR].set(-1L)
@@ -1008,7 +1035,7 @@ class EnvironmentAudioPlayer(
                 resumeMusicPlayback()
             }
             devL to devR
-        }
+        }.onFailure { if (it is CancellationException) throw it }
         } finally { srcCopy.delete() }
         }
     }
@@ -1544,8 +1571,9 @@ class EnvironmentAudioPlayer(
         }
     }
 
-    suspend fun release() {
-        if (!released.compareAndSet(false, true)) return
+    suspend fun release() = withContext(NonCancellable) {
+        if (!released.compareAndSet(false, true)) return@withContext
+        activeImport.get()?.cancel()
         globalPlaying.set(false)
         _isPlaying.value = false
         abandonPlaybackAudioFocus()
@@ -1553,7 +1581,8 @@ class EnvironmentAudioPlayer(
             noisyReceiverRegistered = false
             runCatching { appContext.unregisterReceiver(becomingNoisyReceiver) }
         }
-        playbackJob?.cancelAndJoin()
+        // Await all owned jobs before closing native state or deleting cached PCM.
+        scope.coroutineContext[Job]?.cancelAndJoin()
         renderDispatcher.close()
         importMutex.withLock {
         for (i in 0 until MAX_DEVICES) {
@@ -1568,7 +1597,6 @@ class EnvironmentAudioPlayer(
             _placedDevices.value = emptyList()
         }
         bridge?.close()
-        scope.cancel()
         runCatching { MediaCachePins.deleteWhenUnused(cacheDir, recursively = true) }
         MediaCachePins.unpin(cacheDir)
         }

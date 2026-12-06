@@ -1046,6 +1046,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jboolean flushTail
 ) {
     mediatool_openal::ScopedRenderCancelReset cancelGuard;
+    if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
     if (!inputPathsJ) return JNI_FALSE;
     const int numObjects = std::min<int>(kMaxObjects, env->GetArrayLength(inputPathsJ));
     if (numObjects <= 0) return JNI_FALSE;

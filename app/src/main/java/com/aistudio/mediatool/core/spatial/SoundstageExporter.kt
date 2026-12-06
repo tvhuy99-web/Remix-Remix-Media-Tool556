@@ -21,6 +21,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -50,21 +55,38 @@ class SoundstageExporter(
         if (nativeRenderActive) RealtimeSpatialBridge.cancelActiveRender()
     }
 
-    private fun <T> renderOwned(block: () -> T): T {
+    private suspend fun <T> renderOwned(block: () -> T): T = coroutineScope {
+        val owner = checkNotNull(coroutineContext[Job])
         synchronized(nativeRenderLock) {
+            owner.ensureActive()
             if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
+            check(!nativeRenderActive) { "Đang render một tác vụ khác" }
+            // Reset before publication, not in the subsequent native bridge call.
+            RealtimeSpatialBridge.prepareRenderCancellation()
             nativeRenderActive = true
         }
-        try { return block() } finally {
+        val watcher = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally {
+                if (!owner.isActive) cancelOwnedNativeRender()
+            }
+        }
+        try {
+            owner.ensureActive()
+            block().also {
+                owner.ensureActive()
+                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
+            }
+        } finally {
             synchronized(nativeRenderLock) { nativeRenderActive = false }
+            watcher.cancel()
         }
     }
 
     fun cancel() {
         cancelled.set(true)
         cancelOwnedNativeRender()
-        val id = activeSessionId.getAndSet(-1L)
-        if (id >= 0L) FFmpegKit.cancel(id)
+        val id = activeSessionId.get()
+        if (id >= 0L) runCatching { FFmpegKit.cancel(id) }
     }
 
     fun export(
@@ -153,6 +175,7 @@ class SoundstageExporter(
                         sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo || fullBrir != null,
+                        resetCancellation = false,
                     )
                 }
             } catch (err: IllegalStateException) {
@@ -191,6 +214,8 @@ class SoundstageExporter(
                 "Không thể mã hóa tệp đầu ra"
             }
 
+            coroutineContext.ensureActive()
+            if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
             committed = true
             emit(ExportState.Progress(1f))
             emit(ExportState.Success(outputFile))
@@ -259,6 +284,7 @@ class SoundstageExporter(
                         sampleRate = 48_000,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo,
+                        resetCancellation = false,
                     )
                 }
             } catch (err: IllegalStateException) {
@@ -291,6 +317,8 @@ class SoundstageExporter(
                 "Không thể mã hóa tệp đầu ra đa lớp"
             }
 
+            coroutineContext.ensureActive()
+            if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
             committed = true
             emit(ExportState.Progress(1f))
             emit(ExportState.Success(outputFile))
@@ -347,6 +375,7 @@ class SoundstageExporter(
                         sampleRate = 48_000,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = true,
+                        resetCancellation = false,
                     )
                 }
             } catch (err: IllegalStateException) {
@@ -366,6 +395,8 @@ class SoundstageExporter(
                 "Không thể mã hóa tệp đầu ra nhiều loa"
             }
 
+            coroutineContext.ensureActive()
+            if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
             committed = true
             emit(ExportState.Progress(1f))
             emit(ExportState.Success(outputFile))
@@ -379,8 +410,14 @@ class SoundstageExporter(
         }
     }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
-    private suspend fun runFfmpeg(command: String): ReturnCode =
-        com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeSessionId).returnCode
+    private suspend fun runFfmpeg(command: String): ReturnCode {
+        coroutineContext.ensureActive()
+        if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
+        val result = com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeSessionId).returnCode
+        coroutineContext.ensureActive()
+        if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
+        return result
+    }
 
     private fun probeSpatialInput(file: File): SpatialInputFormat {
         val extractor = MediaExtractor()

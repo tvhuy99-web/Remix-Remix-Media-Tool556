@@ -496,12 +496,14 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun loadSelectedAudioFile(uri: Uri, displayName: String, asStereoPair: Boolean) {
+        if (isLoadingDevice) return
         val pos = effectiveListenerPose()
         menuState = EnvironmentMenuState.ROOM
         isLoadingDevice = true
         vibrate(35L, 160)
         speak(if (asStereoPair) "Đang nạp cặp loa Stereo $displayName." else "Đang nạp $displayName.")
         scope.launch {
+            try {
             if (asStereoPair) {
                 val result = player.addStereoPairAt(
                     uri = uri,
@@ -509,7 +511,6 @@ fun InteractiveEnvironmentOverlay(
                     listenerPose = pos,
                     autoPlay = false,
                 )
-                isLoadingDevice = false
                 result.onSuccess { (devL, devR) ->
                     vibrate(45L, 200)
                     player.play3dDeviceCue(devL.x, devL.y, devL.z, isPickup = false)
@@ -532,7 +533,6 @@ fun InteractiveEnvironmentOverlay(
                     autoPlay = false,
                     yawDeg = speakerYaw,
                 )
-                isLoadingDevice = false
                 result.onSuccess { dev ->
                     vibrate(45L, 200)
                     player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
@@ -543,6 +543,7 @@ fun InteractiveEnvironmentOverlay(
                     speak(err.message ?: "Không nạp được tệp âm thanh.")
                 }
             }
+            } finally { isLoadingDevice = false }
         }
     }
 

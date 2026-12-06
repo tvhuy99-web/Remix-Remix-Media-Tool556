@@ -22,6 +22,7 @@ fun AppNavigation() {
                 onNavigateToStem = { navController.navigate(Route.Stem.path) },
                 onNavigateToVoiceCleanup = { navController.navigate(Route.VoiceCleanup.path) },
                 onNavigateToSpatialSoundstage = { navController.navigate(Route.SpatialSoundstage.path) },
+                onNavigateToAudioAnalyzer = { navController.navigate(Route.AudioAnalyzer.path) },
                 onNavigateToOther = { navController.navigate(Route.Other.path) },
                 onNavigateToSettings = { navController.navigate(Route.Settings.path) },
             )
@@ -39,6 +40,7 @@ fun AppNavigation() {
         composable(Route.SpatialSoundstage.path) {
             SpatialSoundstageScreen(onNavigateBack = { navController.popBackStack() })
         }
+        composable(Route.AudioAnalyzer.path) { AudioAnalyzerScreen(onNavigateBack = { navController.popBackStack() }) }
         composable(Route.Other.path) { OtherScreen(navController = navController) }
         composable(Route.Settings.path) { SettingsScreen(navController = navController) }
     }

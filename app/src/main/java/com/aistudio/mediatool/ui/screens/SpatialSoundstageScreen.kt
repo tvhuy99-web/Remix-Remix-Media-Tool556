@@ -159,6 +159,7 @@ fun SpatialSoundstageScreen(
     val latestStemServiceState by StemService.separationState.collectAsStateWithLifecycle()
 
     val loadedLayers by vm.loadedLayers.collectAsStateWithLifecycle()
+    val stemQuality by multiPlayer.stemQuality.collectAsStateWithLifecycle()
     val loadedStemSource by vm.loadedStemSource.collectAsStateWithLifecycle()
     val selectedLayer by vm.selectedLayer.collectAsStateWithLifecycle()
     val speakerSlots by vm.speakerSlots.collectAsStateWithLifecycle()
@@ -309,7 +310,7 @@ fun SpatialSoundstageScreen(
         }
     }
 
-    suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource) {
+    suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource, referenceUri: Uri? = null) {
         val pairs = buildList {
             add(SoundstageLayer.VOCALS to success.vocalsFile)
             val hasFour = success.drumsFile != null && success.bassFile != null && success.otherFile != null
@@ -325,7 +326,7 @@ fun SpatialSoundstageScreen(
         vm.separationProgress.value = 0.9f
         val previous = multiPlayer.currentTracks()
         try {
-            val ok = multiPlayer.loadStems(pairs)
+            val ok = multiPlayer.loadStems(pairs, referenceUri)
             if (!ok) Toast.makeText(context, "Không thể nạp lớp mới; giữ nguyên dữ liệu đang dùng.", Toast.LENGTH_LONG).show()
         } finally {
             // A cancellation at withContext's return boundary can occur after the
@@ -417,7 +418,7 @@ fun SpatialSoundstageScreen(
                         }
                         is SeparationState.Success -> withContext(Dispatchers.Main) {
                             vm.activeSeparator = null
-                            loadStemSuccess(state, stemSource)
+                            loadStemSuccess(state, stemSource, uri)
                         }
                     }
                 }
@@ -1307,6 +1308,29 @@ fun SpatialSoundstageScreen(
                         }
                     } else {
                         Text("Bộ lớp đang dùng: ${loadedStemSource?.name ?: "Bộ lớp đã nạp"}")
+                        stemQuality?.let { quality ->
+                            val spread = quality.durationSpreadFrames / 48.0
+                            fun number(value: Double) = String.format(Locale.US, "%.2f", value)
+                            Text("Kiểm tra bộ lớp", style = MaterialTheme.typography.titleSmall)
+                            Text("Chênh độ dài: ${number(spread)} ms. Đỉnh khi cộng các lớp: ${number(quality.mixPeak)} (1,0 là toàn thang).", style = MaterialTheme.typography.bodySmall)
+                            if (quality.silentTracks > 0) Text("Có ${quality.silentTracks} lớp gần như im lặng.", style = MaterialTheme.typography.bodySmall)
+                            quality.tracks.forEachIndexed { index, track ->
+                                val label = loadedLayers.getOrNull(index)?.label ?: "Lớp ${index + 1}"
+                                Text("$label: ${number(track.frames / 48000.0)} giây, mức RMS ${number(track.rms)}, tương quan trái/phải ${track.stereoCorrelation?.let(::number) ?: "không đo được"}",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            quality.pairs.filter { (it.correlation ?: 0.0) < -0.5 }.forEach { pair ->
+                                val first = loadedLayers.getOrNull(pair.first)?.label ?: "Lớp ${pair.first + 1}"
+                                val second = loadedLayers.getOrNull(pair.second)?.label ?: "Lớp ${pair.second + 1}"
+                                Text("$first / $second: tương quan âm mạnh (${number(pair.correlation!!)}); cần nghe kiểm chứng.", style = MaterialTheme.typography.bodySmall)
+                            }
+                            val reconstruction = quality.reconstruction
+                            if (reconstruction != null) {
+                                Text("So với tệp gốc: sai số RMS tương đối ${reconstruction.relativeRmsError?.let { number(it * 100) + "%" } ?: "không đo được"}; tương quan ${reconstruction.correlation?.let(::number) ?: "không đo được"}; chênh mức ${reconstruction.gainDeltaDb?.let { number(it) + " dB" } ?: "không đo được"}.", style = MaterialTheme.typography.bodySmall)
+                                Text("Độ trễ tổng các lớp: ${quality.stableLagFrames?.let { number(it / 48.0) + " ms (dương = trễ)" } ?: "chưa đủ bằng chứng xác định"}. Tệp gốc: ${number(reconstruction.frames / 48000.0)} giây.", style = MaterialTheme.typography.bodySmall)
+                            } else Text(quality.referenceUnavailable ?: "Chưa đối chiếu được tệp gốc.", style = MaterialTheme.typography.bodySmall)
+                            Text("Chỉ đo và cảnh báo; không tự đổi pha, âm lượng hay thời điểm của các lớp.", style = MaterialTheme.typography.bodySmall)
+                        }
                         if (sourceUri != null) OutlinedButton(onClick = ::startAutoSeparate, modifier = Modifier.fillMaxWidth()) {
                             Text("Tách bộ lớp mới từ tệp đang chọn")
                         }

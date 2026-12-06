@@ -18,6 +18,7 @@ import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.aistudio.mediatool.core.media.OwnedFfmpeg
 import com.arthenica.ffmpegkit.ReturnCode
+import com.arthenica.ffmpegkit.FFmpegKitConfig
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -235,6 +236,9 @@ class MultiLayerAudioPlayer(
     private var playbackJob: Job? = null
     private var cacheDir: File? = null
 
+    private val _stemQuality = MutableStateFlow<StemQualityInspector.Report?>(null)
+    internal val stemQuality = _stemQuality.asStateFlow()
+
     fun currentTracks(): List<LoadedStemTrack> = loadedTracks
 
     fun updateConfig(config: SoundstageConfig) {
@@ -269,7 +273,7 @@ class MultiLayerAudioPlayer(
         }
     }
 
-    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = loadExclusive {
+    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>, referenceUri: Uri? = null): Boolean = loadExclusive {
         if (stems.isEmpty() || stems.size > MAX_SPEAKERS ||
             stems.map { it.first }.distinct().size != stems.size ||
             stems.any { !it.second.isFile || it.second.length() <= 0L }) return@loadExclusive false
@@ -304,6 +308,23 @@ class MultiLayerAudioPlayer(
                 }
             }
             if (maxFrames <= 0L) return@loadExclusive false
+            MediaProcessingForegroundController.update(context, decodeTaskId, "Đang kiểm tra độ dài, pha và chất lượng các lớp")
+            val reference = File(workDir, "quality_reference.f32")
+            var referenceReason: String? = if (referenceUri == null) "Chưa xác minh được tệp gốc của bộ lớp." else null
+            val quality = try {
+                val usable = if (referenceUri == null) false else try {
+                    SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.framesBytes(maxFrames), "đối chiếu tệp gốc")
+                    val input = if (referenceUri.scheme == "file") referenceUri.path else
+                        FFmpegKitConfig.getSafParameterForRead(context, referenceUri)
+                    check(!input.isNullOrBlank())
+                    val command = "-y -i \"$input\" -map 0:a:0 -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${reference.absolutePath}\""
+                    val result = OwnedFfmpeg.execute(command)
+                    check(ReturnCode.isSuccess(result.returnCode) && reference.length() >= 8L && reference.length() % 8L == 0L)
+                    true
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { referenceReason = "Không đọc được tệp gốc hoặc không đủ dung lượng đối chiếu."; false }
+                StemQualityInspector.inspect(decoded.map { it.pcmFile }, reference.takeIf { usable }, referenceReason)
+            } finally { reference.delete() }
             currentCoroutineContext().ensureActive()
             // No suspension between admission and publication. Old PCM is still owned
             // until the new snapshot is complete. Existing export readers retain it.
@@ -312,6 +333,7 @@ class MultiLayerAudioPlayer(
                 cacheDir = workDir
                 loadedTracks = decoded.toList()
                 customSpeakerPoses.set(null)
+                _stemQuality.value = quality
                 totalFrames = maxFrames
                 seekTargetFrame.set(-1L)
                 _positionMs.value = 0L
@@ -427,6 +449,7 @@ class MultiLayerAudioPlayer(
                 totalFrames = maxFrames
                 seekTargetFrame.set(-1L)
                 customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
+                _stemQuality.value = null
                 _positionMs.value = 0L
                 _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
                 committedLoad = true
@@ -525,6 +548,7 @@ class MultiLayerAudioPlayer(
 
     private fun cleanupCache() {
         loadedTracks = emptyList()
+        _stemQuality.value = null
         totalFrames = 0L
         seekTargetFrame.set(-1L)
         _positionMs.value = 0L

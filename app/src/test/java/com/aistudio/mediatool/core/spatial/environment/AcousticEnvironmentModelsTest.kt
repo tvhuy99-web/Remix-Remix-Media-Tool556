@@ -199,4 +199,53 @@ class AcousticEnvironmentModelsTest {
         assertTrue(shifted.x in -room.widthX * 0.5f..room.widthX * 0.5f)
         assertTrue(shifted.y in -room.lengthY * 0.5f..room.lengthY * 0.5f)
     }
+
+    @Test
+    fun safeStandPoseNearSourceAvoidsZeroDistanceOverlapAndFacesSpeaker() {
+        val room = RoomDimensions(widthX = 6.0f, lengthY = 8.0f, heightZ = 3.2f)
+        val fromPose = ListenerPose(x = 0f, y = -2.0f, z = 1.65f, yawDeg = 0f)
+        val stand = findSafeStandPoseNearSource(
+            room = room,
+            walls = emptyList(),
+            sourceX = 0f,
+            sourceY = 1.5f,
+            sourceZ = 1.4f,
+            fromPose = fromPose,
+            standDistanceM = 0.55f,
+        )
+        // Should stand 0.55m south of speaker (Y = 0.95m), facing North (yaw = 0 deg)
+        assertEquals(0f, stand.x, 1e-3f)
+        assertEquals(0.95f, stand.y, 1e-3f)
+        assertEquals(0f, stand.yawDeg, 1e-2f)
+
+        // When a wall blocks the south side of the speaker, stand pose must pick a clear side
+        val blockingWall = WallObstacle(
+            id = "w_south",
+            centerX = 0f,
+            centerY = 1.0f,
+            centerZ = 1.5f,
+            width = 3.0f,
+            height = 3.0f,
+            thickness = 0.2f,
+            yawDeg = 0f,
+        )
+        val clearStand = findSafeStandPoseNearSource(
+            room = room,
+            walls = listOf(blockingWall),
+            sourceX = 0f,
+            sourceY = 1.5f,
+            sourceZ = 1.4f,
+            fromPose = fromPose,
+            standDistanceM = 0.55f,
+        )
+        assertNull(
+            findCollidingWallObstacleSegment(
+                walls = listOf(blockingWall),
+                fromX = clearStand.x, fromY = clearStand.y, fromZ = clearStand.z,
+                toX = clearStand.x, toY = clearStand.y, toZ = clearStand.z,
+            ),
+        )
+        val distToSpeaker = kotlin.math.hypot((clearStand.x - 0f).toDouble(), (clearStand.y - 1.5f).toDouble())
+        assertTrue(distToSpeaker >= 0.50)
+    }
 }

@@ -94,6 +94,7 @@ import com.aistudio.mediatool.core.spatial.environment.RoomDimensions
 import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
 import com.aistudio.mediatool.core.spatial.environment.findCollidingWallObstacleSegment
 import com.aistudio.mediatool.core.spatial.environment.findSafeListenerSpawnPose
+import com.aistudio.mediatool.core.spatial.environment.findSafeStandPoseNearSource
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -438,7 +439,7 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun loadSelectedAudioFile(uri: Uri, displayName: String, asStereoPair: Boolean) {
-        val pos = listenerPose
+        val pos = effectiveListenerPose()
         menuState = EnvironmentMenuState.ROOM
         isLoadingDevice = true
         vibrate(35L, 160)
@@ -548,7 +549,7 @@ fun InteractiveEnvironmentOverlay(
                 val result = EnvironmentAudioExporter.exportFromListenerPose(
                     context = context,
                     preset = safePreset,
-                    listenerPose = listenerPose,
+                    listenerPose = effectiveListenerPose(),
                     devices = placedDevices,
                     customFileName = customName,
                     simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
@@ -857,8 +858,9 @@ fun InteractiveEnvironmentOverlay(
         }
         val next = candidate
         listenerPose = next
-        player.updateListenerPose(effectiveListenerPose(next))
-        syncHeldSpeakerWithPose(next)
+        val effNext = effectiveListenerPose(next)
+        player.updateListenerPose(effNext)
+        syncHeldSpeakerWithPose(effNext)
 
         if (hitWall) {
             val isSolidBoundary = when {
@@ -1003,7 +1005,8 @@ fun InteractiveEnvironmentOverlay(
             }
 
             SpeakerControlItem.MOVE_SPEAKER_HERE -> {
-                val moved = player.moveDevice(dev.id, listenerPose.x, listenerPose.y, listenerPose.z)
+                val (px, py, pz) = positionInFrontOf(effectiveListenerPose(), 0.45f)
+                val moved = player.moveDevice(dev.id, px, py, pz)
                 menuState = EnvironmentMenuState.ROOM
                 deleteConfirmArmedForId = null
                 if (moved != null) {
@@ -1014,13 +1017,22 @@ fun InteractiveEnvironmentOverlay(
             }
 
             SpeakerControlItem.TELEPORT_TO_SPEAKER -> {
-                val targetPose = listenerPose.copy(x = dev.x, y = dev.y, z = dev.z).clampedTo(roomDims)
+                val targetPose = findSafeStandPoseNearSource(
+                    room = roomDims,
+                    walls = safePreset.walls,
+                    sourceX = dev.x,
+                    sourceY = dev.y,
+                    sourceZ = dev.z,
+                    fromPose = listenerPose,
+                )
                 listenerPose = targetPose
-                player.updateListenerPose(effectiveListenerPose(targetPose))
+                val effTarget = effectiveListenerPose(targetPose)
+                player.updateListenerPose(effTarget)
+                syncHeldSpeakerWithPose(effTarget)
                 menuState = EnvironmentMenuState.ROOM
                 deleteConfirmArmedForId = null
                 vibrate(40L, 180)
-                speak("Tới loa ${dev.slotIndex + 1}.")
+                speak("Đứng trước loa ${dev.slotIndex + 1}, hướng ${formatFacingVi(targetPose.yawDeg)}.")
             }
 
             SpeakerControlItem.DELETE_SPEAKER -> {
@@ -1424,14 +1436,15 @@ fun InteractiveEnvironmentOverlay(
                         speak("Không có loa nào ở tọa độ này.")
                     } else {
                         heldDeviceId = target.id
-                        val (hx, hy, hz) = positionInFrontOf(listenerPose, 0.4f)
+                        val (hx, hy, hz) = positionInFrontOf(effectiveListenerPose(), 0.4f)
                         player.moveDevice(target.id, hx, hy, hz)
                         vibrate(40L, 180)
                         player.play3dDeviceCue(hx, hy, hz, isPickup = true)
                         speak("Nhấc loa ${target.slotIndex + 1}: ${target.displayName}.")
                     }
                 } else {
-                    val moved = player.moveDevice(currentlyHeldId, listenerPose.x, listenerPose.y, listenerPose.z)
+                    val (px, py, pz) = positionInFrontOf(effectiveListenerPose(), 0.45f)
+                    val moved = player.moveDevice(currentlyHeldId, px, py, pz)
                     heldDeviceId = null
                     if (moved != null) {
                         vibrate(50L, 210)
@@ -1464,8 +1477,9 @@ fun InteractiveEnvironmentOverlay(
                 val nextYaw = ((listenerPose.yawDeg - 45f) + 540f) % 360f - 180f
                 val nextPose = listenerPose.copy(yawDeg = nextYaw)
                 listenerPose = nextPose
-                player.updateListenerPose(effectiveListenerPose(nextPose))
-                syncHeldSpeakerWithPose(nextPose)
+                val effNext = effectiveListenerPose(nextPose)
+                player.updateListenerPose(effNext)
+                syncHeldSpeakerWithPose(effNext)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
@@ -1475,8 +1489,9 @@ fun InteractiveEnvironmentOverlay(
                 val nextYaw = ((listenerPose.yawDeg + 45f) + 540f) % 360f - 180f
                 val nextPose = listenerPose.copy(yawDeg = nextYaw)
                 listenerPose = nextPose
-                player.updateListenerPose(effectiveListenerPose(nextPose))
-                syncHeldSpeakerWithPose(nextPose)
+                val effNext = effectiveListenerPose(nextPose)
+                player.updateListenerPose(effNext)
+                syncHeldSpeakerWithPose(effNext)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")

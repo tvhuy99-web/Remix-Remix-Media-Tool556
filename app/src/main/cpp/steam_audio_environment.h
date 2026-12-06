@@ -467,11 +467,17 @@ public:
     }
 
     void setListenerPose(const ListenerPose& pose) {
+        bool shouldNotify = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             const float nx = clampF(pose.x, -room_.widthX * 0.49f, room_.widthX * 0.49f, 0.0f);
             const float ny = clampF(pose.y, -room_.lengthY * 0.49f, room_.lengthY * 0.49f, 0.0f);
             const float nz = clampF(pose.z, 0.2f, room_.heightZ - 0.15f, 1.65f);
+            const float pdx = nx - listener_.x;
+            const float pdy = ny - listener_.y;
+            const float pdz = nz - listener_.z;
+            const float posDeltaSq = pdx * pdx + pdy * pdy + pdz * pdz;
+
             const float dx = nx - lastReflListener_.x;
             const float dy = ny - lastReflListener_.y;
             const float dz = nz - lastReflListener_.z;
@@ -484,13 +490,21 @@ public:
             listener_.pitchDeg = clampF(pose.pitchDeg, -85.0f, 85.0f, 0.0f);
             listener_.rollDeg = clampF(pose.rollDeg, -60.0f, 60.0f, 0.0f);
 
-            directDirty_ = true;
-            // Reflections only depend on listener position (Ambisonics decode handles head rotation live!).
+            // Both direct simulation (distance, occlusion, air absorption, source directivity)
+            // and ray-traced reflections depend only on listener position (x, y, z).
+            // Live head rotation (yaw/pitch/roll) is applied per-frame in binaural & Ambisonics decode.
+            if (posDeltaSq >= 1e-6f) { // >= 1 mm position change
+                directDirty_ = true;
+                shouldNotify = true;
+            }
             if (movedSq >= 0.0025f) { // >= 5 cm movement
                 reflectionsDirty_ = true;
+                shouldNotify = true;
             }
         }
-        workerCv_.notify_one();
+        if (shouldNotify) {
+            workerCv_.notify_one();
+        }
     }
 
     void setSourceSpec(int index, const SourceSpec& spec) {

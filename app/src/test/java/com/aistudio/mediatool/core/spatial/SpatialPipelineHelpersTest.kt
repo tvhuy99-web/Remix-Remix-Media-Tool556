@@ -44,6 +44,49 @@ class SpatialPipelineHelpersTest {
     }
 
     @Test
+    fun headTrackingQuaternionWorksFlatAndUprightWithoutGimbalLock() {
+        fun axisAngleQuat(ax: Double, ay: Double, az: Double, deg: Double): FloatArray {
+            val rad = Math.toRadians(deg) * 0.5
+            val s = kotlin.math.sin(rad)
+            val c = kotlin.math.cos(rad)
+            return floatArrayOf(c.toFloat(), (ax * s).toFloat(), (ay * s).toFloat(), (az * s).toFloat())
+        }
+
+        fun mulQuat(a: FloatArray, b: FloatArray): FloatArray = floatArrayOf(
+            a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+            a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+            a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+            a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+        )
+
+        // 1. Upright portrait phone (90 deg around X): previously gimbal-locked with getOrientation()
+        val refUpright = axisAngleQuat(1.0, 0.0, 0.0, 90.0)
+        val refFwd = FloatArray(3)
+        val refRight = FloatArray(3)
+        HeadTrackingController.computeHorizontalReferenceBasis(refUpright, refFwd, refRight)
+
+        // Turn right 90 deg (clockwise around world +Z = -90 deg right-hand rule)
+        val currTurnRight = mulQuat(axisAngleQuat(0.0, 0.0, 1.0, -90.0), refUpright)
+        val (yawR, pitchR) = HeadTrackingController.computeRelativeYawPitchDeg(refUpright, refFwd, refRight, currTurnRight)
+        assertEquals(90f, yawR, 0.5f)
+        assertEquals(0f, pitchR, 0.5f)
+
+        // Tilt up 30 deg around world +X
+        val currPitchUp = mulQuat(axisAngleQuat(1.0, 0.0, 0.0, 30.0), refUpright)
+        val (yawU, pitchU) = HeadTrackingController.computeRelativeYawPitchDeg(refUpright, refFwd, refRight, currPitchUp)
+        assertEquals(0f, yawU, 0.5f)
+        assertEquals(30f, pitchU, 0.5f)
+
+        // 2. Phone flat on table (identity): turn left 60 deg (+60 deg around world +Z)
+        val refFlat = floatArrayOf(1f, 0f, 0f, 0f)
+        HeadTrackingController.computeHorizontalReferenceBasis(refFlat, refFwd, refRight)
+        val currFlatLeft = axisAngleQuat(0.0, 0.0, 1.0, 60.0)
+        val (yawL, pitchL) = HeadTrackingController.computeRelativeYawPitchDeg(refFlat, refFwd, refRight, currFlatLeft)
+        assertEquals(-60f, yawL, 0.5f)
+        assertEquals(0f, pitchL, 0.5f)
+    }
+
+    @Test
     fun brirWavValidationAcceptsSupportedFormatsAndRejectsCorruptFiles() {
         val valid4ch = createTempWav(channels = 4, sampleRate = 48_000, bitsPerSample = 16, audioFormat = 1, frames = 64)
         val valid14ch = createTempWav(channels = 14, sampleRate = 48_000, bitsPerSample = 16, audioFormat = 1, frames = 32)

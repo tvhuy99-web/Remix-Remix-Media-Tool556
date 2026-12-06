@@ -1,7 +1,10 @@
 package com.aistudio.mediatool.core.spatial.environment
 
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
@@ -521,4 +524,77 @@ fun findSafeListenerSpawnPose(
         }
     }
     return bestPose ?: ListenerPose(x = 0f, y = 0f, z = z, yawDeg = 0f).clampedTo(r)
+}
+
+/**
+ * Computes a comfortable listening pose at [standDistanceM] from a sound source at
+ * `(sourceX, sourceY, sourceZ)`, facing directly toward the source so teleporting to a speaker
+ * never collapses the listener onto `0 m` (undefined HRTF direction) or inside a wall obstacle.
+ */
+fun findSafeStandPoseNearSource(
+    room: RoomDimensions,
+    walls: List<WallObstacle>,
+    sourceX: Float,
+    sourceY: Float,
+    sourceZ: Float,
+    fromPose: ListenerPose,
+    standDistanceM: Float = 0.55f,
+    listenerRadiusM: Float = 0.22f,
+): ListenerPose {
+    val r = room.sanitized()
+    val halfX = r.widthX * 0.48f
+    val halfY = r.lengthY * 0.48f
+    val z = sourceZ.coerceIn(0.25f, (r.heightZ - 0.15f).coerceAtLeast(0.25f))
+    val dist = standDistanceM.coerceIn(0.35f, 1.5f)
+
+    val dirs = ArrayList<Pair<Float, Float>>(9)
+    val toFromX = fromPose.x - sourceX
+    val toFromY = fromPose.y - sourceY
+    val toFromLen = hypot(toFromX.toDouble(), toFromY.toDouble()).toFloat()
+    if (toFromLen > 0.05f) {
+        dirs.add((toFromX / toFromLen) to (toFromY / toFromLen))
+    }
+    // Cardinal and diagonal fallback offsets around the speaker
+    val diag = 0.70710677f
+    dirs.add(0f to -1f)
+    dirs.add(0f to 1f)
+    dirs.add(-1f to 0f)
+    dirs.add(1f to 0f)
+    dirs.add(-diag to -diag)
+    dirs.add(diag to -diag)
+    dirs.add(-diag to diag)
+    dirs.add(diag to diag)
+
+    for ((dx, dy) in dirs) {
+        val cx = sourceX + dx * dist
+        val cy = sourceY + dy * dist
+        if (cx < -halfX || cx > halfX || cy < -halfY || cy > halfY) continue
+        val blockedPoint = findCollidingWallObstacleSegment(
+            walls = walls,
+            fromX = cx,
+            fromY = cy,
+            fromZ = z,
+            toX = cx,
+            toY = cy,
+            toZ = z,
+            listenerRadiusM = listenerRadiusM,
+        )
+        if (blockedPoint != null) continue
+        val blockedSight = findCollidingWallObstacleSegment(
+            walls = walls,
+            fromX = sourceX,
+            fromY = sourceY,
+            fromZ = z,
+            toX = cx,
+            toY = cy,
+            toZ = z,
+            listenerRadiusM = 0.08f,
+        )
+        if (blockedSight != null) continue
+
+        val yawToSource = (atan2((sourceX - cx).toDouble(), (sourceY - cy).toDouble()) * 180.0 / PI).toFloat()
+        return ListenerPose(x = cx, y = cy, z = z, yawDeg = yawToSource).clampedTo(r)
+    }
+
+    return fromPose.copy(x = sourceX, y = sourceY, z = z).clampedTo(r)
 }

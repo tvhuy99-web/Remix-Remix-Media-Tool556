@@ -219,7 +219,6 @@ fun TrimScreen(navController: NavController) {
         progressMsg = "Đang đọc thông tin tệp..."
 
         processingJob = coroutineScope.launch(Dispatchers.IO) {
-            var workDir: File? = null
             var pendingOutput: File? = null
             var pendingDirectUri: Uri? = null
             try {
@@ -385,116 +384,33 @@ fun TrimScreen(navController: NavController) {
                     } else {
                         val safPath = mediaEngine.getSafParameter(inputUri)
                             ?: error("Không thể mở tệp đã chọn")
-                        val audioEncodingArgs = SettingsManager.getAudioEncodingArgs(context)
-                        workDir = File(context.cacheDir, "trim_work_${System.currentTimeMillis()}").apply { mkdirs() }
-                        val parts = mutableListOf<File>()
-
-                        for ((index, segment) in parsedSegments.withIndex()) {
-                            val startSec = segment.startMs / 1000.0
-                            val endSec = segment.endMs?.div(1000.0)
-                            val durationArgument = endSec
-                                ?.minus(startSec)
-                                ?.takeIf { it > 0.0 }
-                                ?.let { "-t $it" }
-                                .orEmpty()
-                            val part = File(
-                                workDir,
-                                "part_${index.toString().padStart(3, '0')}.$outputExtension",
-                            )
-                            val command = "-y -ss $startSec -i \"$safPath\" $durationArgument -vn $audioEncodingArgs \"${part.absolutePath}\""
-                            var succeeded = false
-                            mediaEngine.executeFFmpegCommand(
-                                command,
-                                diagnosticPhase = "trim_audio_segment",
-                            ).collect { state ->
-                                when (state) {
-                                    is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Đang cắt đoạn ${index + 1}/${parsedSegments.size}..."
-                                    }
-                                    is MediaEngine.ExecutionState.Success -> succeeded = true
-                                    is MediaEngine.ExecutionState.Error -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Không thể xử lý đoạn ${index + 1} (mã ${state.returnCode})"
-                                    }
-                                    else -> Unit
-                                }
-                            }
-                            require(succeeded && part.isFile && part.length() > 0L) {
-                                "Không tạo được đoạn ${index + 1}"
-                            }
-                            parts += part
-                        }
-
-                        val combinedFile = if (parts.size == 1) {
-                            parts.first()
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                progressMsg = "Đang nối ${parts.size} đoạn..."
-                            }
-                            val listFile = File(workDir, "concat.txt").apply {
-                                writeText(
-                                    parts.joinToString("\n") {
-                                        "file '${it.absolutePath.replace("'", "'\\''")}'"
-                                    },
-                                )
-                            }
-                            val joinedFile = File(workDir, "joined.$outputExtension")
-                            var joined = false
-                            mediaEngine.executeFFmpegCommand(
-                                "-y -f concat -safe 0 -i \"${listFile.absolutePath}\" -c copy \"${joinedFile.absolutePath}\"",
-                                diagnosticPhase = "concat_trim_audio_segments",
-                            ).collect { state ->
-                                when (state) {
-                                    is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Đang nối các đoạn..."
-                                    }
-                                    is MediaEngine.ExecutionState.Success -> joined = true
-                                    is MediaEngine.ExecutionState.Error -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Không thể nối các đoạn (mã ${state.returnCode})"
-                                    }
-                                    else -> Unit
-                                }
-                            }
-                            require(joined && joinedFile.isFile && joinedFile.length() > 0L) {
-                                "Không tạo được tệp sau khi nối"
-                            }
-                            joinedFile
-                        }
-
-                        val fadeSec = AudioMath.clampedFadeDuration(
-                            SettingsManager.getFadeDurationSec(context).toDouble(),
-                            totalDurationSec,
+                        // Same single-encode pipeline for both cache and direct SAF output.
+                        val built = TrimAudioCommandBuilder.build(
+                            inputPath = safPath,
+                            outputPath = localOutput.absolutePath,
+                            segments = parsedSegments,
+                            sourceDurationSec = sourceDurationSec,
+                            audioEncodingArgs = SettingsManager.getAudioEncodingArgs(context),
+                            requestedFadeSec = SettingsManager.getFadeDurationSec(context).toDouble(),
+                            outputFormat = ffmpegAudioMuxer(outputExtension),
                         )
-                        if (fadeSec > 0.0) {
-                            withContext(Dispatchers.Main) {
-                                progressMsg = "Đang áp dụng fade..."
-                            }
-                            val fadeOutStart = (totalDurationSec - fadeSec).coerceAtLeast(0.0)
-                            val fadeFilter = "afade=t=in:st=0:d=$fadeSec,afade=t=out:st=$fadeOutStart:d=$fadeSec"
-                            var faded = false
-                            mediaEngine.executeFFmpegCommand(
-                                "-y -i \"${combinedFile.absolutePath}\" -af \"$fadeFilter\" -vn $audioEncodingArgs \"${localOutput.absolutePath}\"",
-                                diagnosticPhase = "apply_trim_audio_fade",
-                            ).collect { state ->
-                                when (state) {
-                                    is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Đang hoàn thiện tệp..."
-                                    }
-                                    is MediaEngine.ExecutionState.Success -> faded = true
-                                    is MediaEngine.ExecutionState.Error -> withContext(Dispatchers.Main) {
-                                        progressMsg = "Không thể áp dụng fade (mã ${state.returnCode})"
-                                    }
-                                    else -> Unit
+                        var succeeded = false
+                        mediaEngine.executeFFmpegCommand(
+                            built.command,
+                            diagnosticPhase = "trim_audio_local",
+                        ).collect { state ->
+                            when (state) {
+                                is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
+                                    progressMsg = "Đang cắt âm thanh..."
                                 }
+                                is MediaEngine.ExecutionState.Success -> succeeded = true
+                                else -> Unit
                             }
-                            require(faded) {
-                                "Không thể áp dụng hiệu ứng fade"
-                            }
-                        } else if (!combinedFile.renameTo(localOutput)) {
-                            combinedFile.copyTo(localOutput, overwrite = true)
                         }
-                        require(localOutput.isFile && localOutput.length() > 0L) {
-                            "Không tạo được tệp kết quả"
+                        require(succeeded && localOutput.isFile && localOutput.length() > 0L) {
+                            "Không tạo được tệp âm thanh kết quả"
                         }
+                        validateAudioOutputUri(context, Uri.fromFile(localOutput), built.expectedDurationSec)
                     }
 
                     withContext(Dispatchers.Main) {
@@ -530,8 +446,6 @@ fun TrimScreen(navController: NavController) {
                     processingJob = null
                     Toast.makeText(context, progressMsg, Toast.LENGTH_LONG).show()
                 }
-            } finally {
-                workDir?.deleteRecursively()
             }
         }
     }

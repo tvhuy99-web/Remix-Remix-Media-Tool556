@@ -308,7 +308,8 @@ fun MixScreen(navController: NavController) {
             singleAudioPlayer = null
             playingAudioIndex = -1
 
-            val (baseSegs, baseErr) = parseSegmentsStrict(baseStarts, baseEnds)
+            val baseTimeline = TimelineSegments.parse(baseStarts, baseEnds)
+            val baseErr = baseTimeline.error
             if (baseErr != null) { Toast.makeText(context, "Lỗi Video gốc: $baseErr", Toast.LENGTH_LONG).show(); return }
 
             for ((index, bg) in bgAudios.withIndex()) {
@@ -328,7 +329,7 @@ fun MixScreen(navController: NavController) {
                 basePlayer?.volume = baseVolume
             }
             
-            val bStartMs = baseSegs?.firstOrNull()?.first?.toLong() ?: 0L
+            val bStartMs = baseTimeline.segments?.firstOrNull()?.startMs ?: 0L
             basePlayer?.seekTo(bStartMs)
             basePlayer?.play()
             isBasePlaying = true

@@ -17,7 +17,6 @@ object MediaCommandSanitizer {
         val filters = splitFilterChain(match.groupValues[1]).toMutableList()
         val adjustments = linkedSetOf<String>()
 
-        disableUnsupportedTimelines(filters, adjustments)
         convertDenoiseParameter(filters, adjustments)
         bypassZeroWetReverb(filters, adjustments)
         disableVideoSilenceRemoval(command, filters, adjustments)
@@ -26,6 +25,10 @@ object MediaCommandSanitizer {
 
         val replacement = if (filters.isEmpty()) {
             ""
+        } else if (filters.any(::requiresTimelineGraph)) {
+            require(!command.contains("-filter_complex")) { "Không thể kết hợp hai filter graph âm thanh" }
+            adjustments += "unsupported_timeline_preserved"
+            "-filter_complex \"${buildTimelineGraph(filters)}\""
         } else {
             "-af \"${filters.joinToString(",")}\""
         }
@@ -33,24 +36,38 @@ object MediaCommandSanitizer {
         return Result(sanitized, adjustments)
     }
 
-    private fun disableUnsupportedTimelines(
-        filters: MutableList<String>,
-        adjustments: MutableSet<String>,
-    ) {
-        filters.indices.forEach { index ->
-            val filter = filters[index]
-            if (
-                filter.startsWith("pan=") ||
-                filter.startsWith("apulsator=") ||
-                filter.startsWith("acompressor=")
-            ) {
-                val cleaned = filter.replace(timelineOption, "")
-                if (cleaned != filter) {
-                    filters[index] = cleaned
-                    adjustments += "unsupported_timeline_disabled"
-                }
+    private fun requiresTimelineGraph(filter: String): Boolean =
+        (filter.startsWith("pan=") || filter.startsWith("apulsator=") ||
+            filter.startsWith("acompressor=")) && timelineOption.containsMatchIn(filter)
+
+    // Keep the filter state warm and select dry/wet branches by timeline.
+    // Never broaden an unsupported timeline to the whole input.
+    internal fun buildTimelineGraph(filters: List<String>): String {
+        val graph = mutableListOf<String>()
+        var input = "[0:a:0]"
+        filters.forEachIndexed { index, filter ->
+            val output = "[p0_fx_$index]"
+            if (requiresTimelineGraph(filter)) {
+                val timeline = checkNotNull(timelineOption.find(filter))
+                val expression = timeline.value.removePrefix(":enable='").removeSuffix("'")
+                val effect = filter.replaceRange(timeline.range, "")
+                val dry = "[p0_dry_$index]"
+                val wet = "[p0_wet_$index]"
+                val dryOut = "[p0_dry_out_$index]"
+                val wetOut = "[p0_wet_out_$index]"
+                val format = if (effect.startsWith("pan=stereo")) "aformat=channel_layouts=stereo," else ""
+                graph += "${input}${format}asplit=2$dry$wet"
+                graph += "${dry}volume=0:enable='$expression'$dryOut"
+                graph += "${wet}$effect,volume=0:enable='not($expression)'$wetOut"
+                graph += "$dryOut${wetOut}amix=inputs=2:duration=first:dropout_transition=0:normalize=0$output"
+            } else {
+                graph += "$input$filter$output"
             }
+            input = output
         }
+        // Unlabelled audio output retains FFmpeg's automatic video selection.
+        graph += "${input}anull"
+        return graph.joinToString(";")
     }
 
     private fun convertDenoiseParameter(
@@ -117,21 +134,27 @@ object MediaCommandSanitizer {
                 continue
             }
 
-            if (index == 0 || filters[index - 1] != "aresample=44100") {
-                filters.add(index, "aresample=44100")
+            // The rate following asetrate is the original rate chosen by the builder.
+            val baseRate = filters.getOrNull(index + 1)
+                ?.takeIf { it.startsWith("aresample=") }
+                ?.substringAfter("=")?.toIntOrNull()?.takeIf { it in 8_000..192_000 }
+                ?: 44_100
+            val sourceResample = "aresample=$baseRate"
+            if (index == 0 || filters[index - 1] != sourceResample) {
+                filters.add(index, sourceResample)
                 adjustments += "source_sample_rate_normalized"
                 index++
             }
 
-            val shiftedRate = rateMatch.groupValues[1].toDoubleOrNull() ?: 44_100.0
+            val shiftedRate = rateMatch.groupValues[1].toDoubleOrNull() ?: baseRate.toDouble()
             var cursor = index + 1
-            if (cursor < filters.size && filters[cursor] == "aresample=44100") cursor++
+            if (cursor < filters.size && filters[cursor] == sourceResample) cursor++
             val tempoStart = cursor
             while (cursor < filters.size && atempo.matches(filters[cursor])) cursor++
 
             if (command.contains("-c:v copy")) {
                 repeat(cursor - tempoStart) { filters.removeAt(tempoStart) }
-                val pitch = (shiftedRate / 44_100.0).coerceIn(0.5, 2.0)
+                val pitch = (shiftedRate / baseRate.toDouble()).coerceIn(0.5, 2.0)
                 val replacement = MediaEffectRules.atempoFilters((1.0 / pitch).toFloat())
                 filters.addAll(tempoStart, replacement)
                 adjustments += "hidden_video_speed_neutralized"

@@ -40,7 +40,7 @@ internal interface EnvironmentRealtimeOutput : Closeable {
 
 internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtimeOutput {
     private var handle = 0L
-    private val stats = LongArray(12)
+    private val stats = LongArray(16)
     private var sampledAt = 0L
     private var previousUnderruns = 0L
     private var previousXruns = -1L
@@ -84,6 +84,14 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     override fun drained(): Boolean {
         val status = nativeDrain(handle)
         check(status >= 0) { "Đường phát AAudio bị gián đoạn khi xả âm thanh." }
+        if (status == 1) {
+            readStats(stats)
+            DiagnosticLogger.info("SpatialPerformance", "oboe_drain_complete", fields = mapOf(
+                "accepted_frames" to stats[12], "callback_consumed_frames" to stats[13],
+                "last_content_end" to stats[14], "drain_method" to stats[15],
+                "callback_underruns" to stats[0], "missing_frames" to stats[1], "aaudio_xruns" to stats[2],
+            ))
+        }
         return status == 1
     }
 
@@ -104,11 +112,12 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
             "hardware_buffer_frames" to stats[6], "hardware_capacity_frames" to stats[7],
             "performance_mode" to stats[8], "sharing_mode" to stats[9],
             "estimated_output_pending_frames" to stats[11],
+            "accepted_frames" to stats[12], "callback_consumed_frames" to stats[13],
         ))
     }
 
     internal fun readStats(destination: LongArray) {
-        require(destination.size >= 12)
+        require(destination.size >= 16)
         check(handle != 0L && nativePoll(handle, destination)) { "Đường phát AAudio đã ngắt kết nối." }
     }
 
@@ -138,8 +147,10 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         .build()
     private val bufferController: SpatialAudioBufferController
     private var started = false
-    private var queued = 0L
+    private var submitted = 0L
+    private var contentEnd = 0L
     private var played = 0L
+    private val silentGuard = FloatArray(512 * 2)
     private var lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
     private val closed = AtomicBoolean(false)
     private val routeChanged = AtomicBoolean(false)
@@ -160,6 +171,10 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
             check(track.state == AudioTrack.STATE_INITIALIZED && track.sampleRate == 48_000 &&
                 track.channelCount == 2 && track.audioFormat == AudioFormat.ENCODING_PCM_FLOAT)
             bufferController = SpatialAudioBufferController(track, 512, minBytes / 8, "steam_audio_environment")
+            if (Build.VERSION.SDK_INT >= 31) {
+                // Ensure a very short one-shot is not trapped by the startup threshold.
+                track.setStartThresholdInFrames(1)
+            }
             track.addOnRoutingChangedListener(routingListener, Handler(Looper.getMainLooper()))
         } catch (error: Throwable) {
             track.release()
@@ -181,7 +196,8 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         checkRoute()
         val written = track.write(pcm, sampleOffset, frames * 2, AudioTrack.WRITE_NON_BLOCKING)
         check(written >= 0 && written % 2 == 0) { "Đường phát AudioTrack bị gián đoạn." }
-        queued += written / 2
+        submitted += written / 2
+        if (written > 0) contentEnd = submitted
         if (!started && written > 0) {
             track.play(); started = true
             track.routedDevice?.id?.let { firstRoute.compareAndSet(0, it) }
@@ -193,7 +209,17 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         checkRoute()
         if (!started) return true
         updateHead()
-        return played >= queued
+        if (played >= contentEnd) return true
+        // Older routes can wait for a filled start buffer even if the clip is
+        // shorter than that buffer. Pad only the unstarted tail with silence.
+        // Count guard frames in the transport timeline, never as content.
+        if (played == 0L && submitted < track.bufferSizeInFrames.toLong()) {
+            val frames = minOf(512L, track.bufferSizeInFrames.toLong() - submitted).toInt()
+            val written = track.write(silentGuard, 0, frames * 2, AudioTrack.WRITE_NON_BLOCKING)
+            check(written >= 0 && written % 2 == 0) { "Không xả được đường phát AudioTrack." }
+            submitted += written / 2
+        }
+        return false
     }
 
     override fun sample(performance: SpatialPerformanceMonitor) {

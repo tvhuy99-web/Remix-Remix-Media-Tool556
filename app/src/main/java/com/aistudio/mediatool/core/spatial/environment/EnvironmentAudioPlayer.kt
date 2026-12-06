@@ -165,6 +165,7 @@ class EnvironmentAudioPlayer(
     private val slotIoLocks = Array(MAX_DEVICES) { Any() }
     private val sfxLock = Any()
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val focusLock = Any()
     private var focusRequest: AudioFocusRequest? = null
     @Volatile private var hasAudioFocus = false
     @Volatile private var outputNeedsUserResume = false
@@ -172,6 +173,7 @@ class EnvironmentAudioPlayer(
     private var noisyReceiverRegistered = false
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+      synchronized(focusLock) {
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
@@ -190,11 +192,12 @@ class EnvironmentAudioPlayer(
                 focusDuckGain = 1.0f
             }
         }
+      }
     }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) synchronized(focusLock) {
                 outputNeedsUserResume = true
                 hardStopRequested.set(true)
                 pauseAll()
@@ -294,9 +297,10 @@ class EnvironmentAudioPlayer(
         startSimulationDiagnostics()
     }
 
-    private fun requestPlaybackAudioFocus(): Boolean {
-        val am = audioManager ?: return false
-        if (hasAudioFocus) return true
+    private fun requestPlaybackAudioFocus(): Boolean = synchronized(focusLock) {
+        if (released.get()) return@synchronized false
+        val am = audioManager ?: return@synchronized false
+        if (hasAudioFocus) return@synchronized true
         val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -324,12 +328,21 @@ class EnvironmentAudioPlayer(
         } else {
             _playbackError.value = "Không được cấp quyền phát âm thanh. Hãy thử lại."
         }
-        return granted
+        granted
     }
 
-    private fun abandonPlaybackAudioFocus() {
-        val am = audioManager ?: return
-        if (!hasAudioFocus) return
+    private fun resumeMusicPlayback() = synchronized(focusLock) {
+        if (requestPlaybackAudioFocus()) {
+            outputNeedsUserResume = false
+            _playbackError.value = null
+            globalPlaying.set(true)
+            _isPlaying.value = true
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() = synchronized(focusLock) {
+        val am = audioManager ?: return@synchronized
+        if (!hasAudioFocus) return@synchronized
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
         } else {
@@ -757,12 +770,7 @@ class EnvironmentAudioPlayer(
             }
 
             if (autoPlay) {
-                if (requestPlaybackAudioFocus()) {
-                    outputNeedsUserResume = false
-                    _playbackError.value = null
-                    globalPlaying.set(true)
-                    _isPlaying.value = true
-                }
+                resumeMusicPlayback()
             }
             device
         }
@@ -913,12 +921,7 @@ class EnvironmentAudioPlayer(
             }
 
             if (autoPlay) {
-                if (requestPlaybackAudioFocus()) {
-                    outputNeedsUserResume = false
-                    _playbackError.value = null
-                    globalPlaying.set(true)
-                    _isPlaying.value = true
-                }
+                resumeMusicPlayback()
             }
             devL to devR
         }
@@ -949,12 +952,7 @@ class EnvironmentAudioPlayer(
             item.copy(isPlaying = !target.isPlaying)
         }
         if (updated != null && updated.isPlaying && !globalPlaying.get()) {
-            if (requestPlaybackAudioFocus()) {
-                outputNeedsUserResume = false
-                _playbackError.value = null
-                globalPlaying.set(true)
-                _isPlaying.value = true
-            }
+            resumeMusicPlayback()
         }
         return updated
     }
@@ -1143,12 +1141,7 @@ class EnvironmentAudioPlayer(
                     syncAllSourcesLocked()
                 }
             }
-            if (requestPlaybackAudioFocus()) {
-                outputNeedsUserResume = false
-                _playbackError.value = null
-                globalPlaying.set(true)
-                _isPlaying.value = true
-            }
+            resumeMusicPlayback()
         } else {
             globalPlaying.set(false)
             _isPlaying.value = false
@@ -1286,6 +1279,7 @@ class EnvironmentAudioPlayer(
                 // reopen a stream from a movement event after route/focus loss.
                 if (outputNeedsUserResume) { Thread.sleep(5); continue }
                 if (!hasAudioFocus) check(requestPlaybackAudioFocus()) { "Không được cấp quyền phát âm thanh." }
+                if (hardStopRequested.get() || outputNeedsUserResume) continue
                 val activeOutput = output ?: EnvironmentRealtimeOutput.open().also {
                     output = it
                     DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf("backend" to it.backendName))
@@ -1414,12 +1408,14 @@ class EnvironmentAudioPlayer(
               } catch (t: Exception) {
                   if (!released.get()) {
                       DiagnosticLogger.error("EnvironmentAudioPlayer", "playback_loop_error", message = t.message, error = t)
-                      outputNeedsUserResume = true
-                      _playbackError.value = "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
-                      globalPlaying.set(false)
-                      _isPlaying.value = false
-                      abandonPlaybackAudioFocus()
-                      hardStopRequested.set(true)
+                      synchronized(focusLock) {
+                          outputNeedsUserResume = true
+                          _playbackError.value = "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
+                          globalPlaying.set(false)
+                          _isPlaying.value = false
+                          abandonPlaybackAudioFocus()
+                          hardStopRequested.set(true)
+                      }
                       resetOutput()
                       Thread.sleep(20)
                   }

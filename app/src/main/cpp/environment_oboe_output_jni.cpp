@@ -22,7 +22,7 @@ struct Callback final : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCal
     std::atomic<int32_t> error{0};
     std::atomic<uint64_t> underruns{0}, missingFrames{0};
     uint64_t timeline = 0; // only callback thread
-    std::atomic<uint64_t> submittedFrames{0};
+    std::atomic<uint64_t> submittedFrames{0}, consumedFrames{0};
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* buffer, int32_t frames) override {
         if (frames <= 0) return oboe::DataCallbackResult::Continue;
@@ -30,6 +30,7 @@ struct Callback final : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCal
         const bool wanted = expecting.load(std::memory_order_acquire);
         const auto n = ring.pop(pcm, static_cast<size_t>(frames), timeline);
         timeline += static_cast<uint64_t>(frames);
+        consumedFrames.fetch_add(n, std::memory_order_release);
         submittedFrames.store(timeline, std::memory_order_release);
         if (wanted && n < static_cast<size_t>(frames)) {
             underruns.fetch_add(1, std::memory_order_relaxed);
@@ -51,6 +52,8 @@ struct Output {
     int burst = 0;
     int device = 0;
     bool started = false;
+    uint64_t acceptedFrames = 0;
+    int drainMethod = 0; // 1 presentation timestamp, 2 guarded fallback, 3 no PCM
     uint64_t previousUnderruns = 0;
     int previousXruns = -1;
     uint64_t pendingUnderruns = 0;
@@ -118,8 +121,10 @@ struct Output {
     int write(const float* pcm, int frames) {
         if (!healthy()) return -1;
         fallbackDrainStart = {};
+        drainMethod = 0;
         callback->expecting.store(true, std::memory_order_release);
         const int n = static_cast<int>(callback->ring.push(pcm, static_cast<size_t>(frames), static_cast<size_t>(target)));
+        acceptedFrames += static_cast<uint64_t>(n);
         if (!startIfReady(false)) return -1;
         return n;
     }
@@ -127,14 +132,17 @@ struct Output {
     int drain() {
         callback->expecting.store(false, std::memory_order_release);
         if (!startIfReady(true)) return -1;
-        if (!started) return 1;
-        if (callback->ring.queued() != 0) return 0;
+        if (!started) { drainMethod = 3; return 1; }
+        if (callback->ring.queued() != 0 || callback->consumedFrames.load(std::memory_order_acquire) != acceptedFrames) return 0;
         const auto end = callback->ring.lastContentEnd();
         const auto timestamp = stream->getTimestamp(CLOCK_MONOTONIC);
         if (timestamp) {
             fallbackDrainStart = {};
-            return timestamp.value().position >= 0 &&
-                static_cast<uint64_t>(timestamp.value().position) >= end ? 1 : 0;
+            if (timestamp.value().position >= 0 && static_cast<uint64_t>(timestamp.value().position) >= end) {
+                drainMethod = 1;
+                return 1;
+            }
+            return 0;
         }
         const auto consumed = stream->getFramesRead();
         if (consumed < 0 || static_cast<uint64_t>(consumed) < end) return 0;
@@ -142,7 +150,9 @@ struct Output {
         if (fallbackDrainStart == Clock::time_point{}) fallbackDrainStart = now;
         // Some routes lack a presentation timestamp. Give downstream buffering
         // a conservative silent guard, not a claim of physical earbud timing.
-        return now - fallbackDrainStart >= std::chrono::milliseconds(400) ? 1 : 0;
+        if (now - fallbackDrainStart < std::chrono::milliseconds(400)) return 0;
+        drainMethod = 2;
+        return 1;
     }
     void poll(jlong* out) {
         const auto under = callback->underruns.load(std::memory_order_relaxed);
@@ -177,6 +187,10 @@ struct Output {
         out[10] = device;
         const auto stamp = stream->getTimestamp(CLOCK_MONOTONIC);
         out[11] = stamp ? std::max<int64_t>(0, static_cast<int64_t>(callback->submittedFrames.load(std::memory_order_acquire)) - stamp.value().position) : -1;
+        out[12] = static_cast<jlong>(acceptedFrames);
+        out[13] = static_cast<jlong>(callback->consumedFrames.load(std::memory_order_acquire));
+        out[14] = static_cast<jlong>(callback->ring.lastContentEnd());
+        out[15] = drainMethod;
     }
 };
 Output* from(jlong h) { return reinterpret_cast<Output*>(static_cast<intptr_t>(h)); }
@@ -209,10 +223,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OUTPUT(nativeDrain)(JNIEnv*, jobject, jlon
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_OUTPUT(nativePoll)(JNIEnv* env, jobject, jlong h, jlongArray stats) {
     auto* output = from(h);
-    if (!output || !output->healthy() || !stats || env->GetArrayLength(stats) < 12) return JNI_FALSE;
-    jlong values[12]{};
+    if (!output || !output->healthy() || !stats || env->GetArrayLength(stats) < 16) return JNI_FALSE;
+    jlong values[16]{};
     output->poll(values);
-    env->SetLongArrayRegion(stats, 0, 12, values);
+    env->SetLongArrayRegion(stats, 0, 16, values);
     return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL JNI_OUTPUT(nativeClose)(JNIEnv*, jobject, jlong h) {

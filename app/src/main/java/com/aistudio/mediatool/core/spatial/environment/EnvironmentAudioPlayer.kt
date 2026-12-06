@@ -567,7 +567,7 @@ class EnvironmentAudioPlayer(
     }
 
     private fun pushSourceToBridgeLocked(dev: PlacedAudioDevice) {
-        val anySolo = devices.any { it.solo }
+        val anySolo = devices.any { it.isPlaying && !it.muted && it.solo }
         val audible = dev.isPlaying && !dev.muted && (!anySolo || dev.solo)
         val clamped = EnvironmentSource(
             index = dev.slotIndex,
@@ -1151,7 +1151,7 @@ class EnvironmentAudioPlayer(
 
                 if (musicActive) {
                     val snapshot = synchronized(deviceLock) { devices.toList() }
-                    val anySolo = snapshot.any { it.solo }
+                    val anySolo = snapshot.any { it.isPlaying && !it.muted && it.solo }
                     for (dev in snapshot) {
                         if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
                         if (dev.totalFrames <= 0L) continue
@@ -1168,7 +1168,7 @@ class EnvironmentAudioPlayer(
                             val baseOffset = slot * BLOCK_FRAMES
                             while (written < BLOCK_FRAMES) {
                                 val cursor = deviceCursorFrames[slot].get()
-                                val remainInFile = (dev.totalFrames - cursor).toInt()
+                                val remainInFile = dev.totalFrames - cursor
                                 if (remainInFile <= 0) {
                                     if (dev.looping) {
                                         deviceCursorFrames[slot].set(0L)
@@ -1178,7 +1178,7 @@ class EnvironmentAudioPlayer(
                                         break
                                     }
                                 }
-                                val toRead = minOf(BLOCK_FRAMES - written, remainInFile)
+                                val toRead = minOf((BLOCK_FRAMES - written).toLong(), remainInFile).toInt()
                                 val readFrames = runCatching {
                                     reader.readFrames(planarIn, baseOffset + written, toRead)
                                 }.getOrDefault(0)
@@ -1238,7 +1238,12 @@ class EnvironmentAudioPlayer(
                             stereoOut[i] *= duck
                         }
                     }
-                    track.write(stereoOut, 0, stereoOut.size, AudioTrack.WRITE_BLOCKING)
+                    var offset = 0
+                    while (offset < stereoOut.size && !released.get()) {
+                        val written = track.write(stereoOut, offset, stereoOut.size - offset, AudioTrack.WRITE_BLOCKING)
+                        check(written > 0) { "AudioTrack write failed: $written" }
+                        offset += written
+                    }
                 }
             }
         } catch (t: Throwable) {

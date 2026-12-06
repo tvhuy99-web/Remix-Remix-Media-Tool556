@@ -22,14 +22,14 @@ class SpatialPipelineHelpersTest {
             SoundstageConfig(playbackSpeed = 0.80f, pitchSemitones = -2.0f),
         )
         assertNotNull(slowed)
-        assertTrue(slowed!!.contains("asetrate="))
+        assertTrue(slowed!!.startsWith("aresample=48000,asetrate="))
         assertTrue(slowed.contains("aresample=48000"))
 
         val nightcore = SoundstageExporter.buildSpeedPitchAudioFilter(
             SoundstageConfig(playbackSpeed = 1.25f, pitchSemitones = 3.0f),
         )
         assertNotNull(nightcore)
-        assertTrue(nightcore!!.contains("asetrate="))
+        assertTrue(nightcore!!.startsWith("aresample=48000,asetrate="))
         assertTrue(nightcore.contains("aresample=48000"))
     }
 

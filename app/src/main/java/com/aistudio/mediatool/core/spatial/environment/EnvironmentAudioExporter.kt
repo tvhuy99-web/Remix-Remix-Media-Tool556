@@ -12,9 +12,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Random
 import java.util.UUID
-import kotlin.math.round
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,7 +29,7 @@ object EnvironmentAudioExporter {
 
     private const val SAMPLE_RATE = EnvironmentAudioPlayer.SAMPLE_RATE
     private const val FRAME_SIZE = 512
-    private const val BLOCK_FRAMES = 2048
+    private const val BLOCK_FRAMES = FRAME_SIZE
 
     data class ExportResult(
         val savedDisplayName: String,
@@ -75,7 +73,7 @@ object EnvironmentAudioExporter {
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {
                 mkdirs()
             }
-            val rawWav = File(tempDir, "render.wav")
+            val rawPcm = File(tempDir, "render.f32")
             val ext = SettingsManager.getAudioFormatExt(context)
             val defaultBaseName = preset.name.ifBlank { "moi_truong_3d" }
             val encodedFile = File(tempDir, "encoded.$ext")
@@ -89,14 +87,14 @@ object EnvironmentAudioExporter {
                 val safeOptions = simulationOptions.copy(
                     directMix = simulationOptions.directMix.coerceIn(0.5f, 1.5f),
                     reflectionsMix = simulationOptions.reflectionsMix.coerceIn(0.0f, 1.5f),
-                    enableReflections = simulationOptions.reflectionsMix > 0.001f,
+                    enableReflections = simulationOptions.enableReflections && simulationOptions.reflectionsMix > 0.001f,
                 )
                 val baseConfig = safePreset.toEnvironmentConfig().copy(
                     listener = listenerPose.clampedTo(dims),
                     options = safeOptions,
                 )
                 headphoneEq?.let { bridge.setHeadphoneEq(it) }
-                bridge.applyConfig(baseConfig, runSync = false)
+                check(bridge.applyConfig(baseConfig, runSync = false)) { "Không áp dụng được cấu hình môi trường 3D" }
                 for (i in 0 until EnvironmentAudioPlayer.MAX_DEVICES) {
                     bridge.updateSource(
                         EnvironmentSource(
@@ -135,21 +133,33 @@ object EnvironmentAudioExporter {
                     .mapNotNull { bridge.readSourceTelemetry(it.slotIndex)?.averageRt60Seconds }
                     .filter { it.isFinite() && it > 0.05f }
                     .maxOrNull() ?: 1.2f
-                val tailSec = (maxRt60 * 1.15f).coerceIn(0.6f, 4.0f)
-                val tailFrames = (SAMPLE_RATE * tailSec).toLong()
+                val tailSec = if (safeOptions.enableReflections) (maxRt60 * 1.15f).coerceIn(0.6f, 4.0f) else 0f
+                // The native limiter has 3 ms latency; always drain direct/HRTF state.
+                val latencyFrames = (SAMPLE_RATE * 0.003f).toLong()
+                val tailFrames = (SAMPLE_RATE * tailSec).toLong() + FRAME_SIZE
                 val totalRenderFrames = maxFrames + tailFrames
-
-                val dataByteCount = totalRenderFrames * 2L * 2L
-                BufferedOutputStream(FileOutputStream(rawWav), 65536).use { out ->
-                    writeWavHeader(out, SAMPLE_RATE, channels = 2, bitsPerSample = 16, dataSize = dataByteCount)
+                var skipped = 0L
+                var writtenFrames = 0L
+                BufferedOutputStream(FileOutputStream(rawPcm), 65536).use { out ->
 
                     val planarIn = FloatArray(EnvironmentAudioPlayer.MAX_DEVICES * BLOCK_FRAMES)
                     val stereoOut = FloatArray(BLOCK_FRAMES * 2)
                     val rawReadBytes = ByteArray(BLOCK_FRAMES * 4)
                     val readBuf = ByteBuffer.wrap(rawReadBytes).order(ByteOrder.LITTLE_ENDIAN)
-                    val pcm16Bytes = ByteArray(BLOCK_FRAMES * 4)
-                    val pcm16Buf = ByteBuffer.wrap(pcm16Bytes).order(ByteOrder.LITTLE_ENDIAN)
-                    val ditherRng = Random(0x5EED16L)
+                    val floatBytes = ByteArray(BLOCK_FRAMES * 8)
+                    val floatBuf = ByteBuffer.wrap(floatBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    fun writeBlock() {
+                        val start = minOf(BLOCK_FRAMES.toLong(), latencyFrames - skipped).toInt()
+                        skipped += start
+                        val count = minOf((BLOCK_FRAMES - start).toLong(), totalRenderFrames - writtenFrames).toInt()
+                        floatBuf.clear()
+                        for (i in start * 2 until (start + count) * 2) {
+                            val s = stereoOut[i]
+                            floatBuf.putFloat(if (s.isFinite()) s else 0f)
+                        }
+                        out.write(floatBytes, 0, count * 8)
+                        writtenFrames += count
+                    }
 
                     var rendered = 0L
                     while (rendered < maxFrames) {
@@ -161,9 +171,9 @@ object EnvironmentAudioExporter {
                             val slot = dev.slotIndex
                             val reader = readers[slot] ?: continue
                             var written = 0
-                            val baseOffset = slot * chunk
+                            val baseOffset = slot * BLOCK_FRAMES
                             while (written < chunk) {
-                                val remain = (dev.totalFrames - cursors[slot]).toInt()
+                                val remain = dev.totalFrames - cursors[slot]
                                 if (remain <= 0) {
                                     if (dev.looping) {
                                         cursors[slot] = 0L
@@ -173,10 +183,9 @@ object EnvironmentAudioExporter {
                                         break
                                     }
                                 }
-                                val toRead = minOf(chunk - written, remain)
-                                val readBytes = reader.read(rawReadBytes, 0, toRead * 4)
-                                if (readBytes <= 0) break
-                                val readFrames = readBytes / 4
+                                val toRead = minOf((chunk - written).toLong(), remain).toInt()
+                                reader.readFully(rawReadBytes, 0, toRead * 4)
+                                val readFrames = toRead
                                 readBuf.position(0)
                                 for (i in 0 until readFrames) {
                                     planarIn[baseOffset + written + i] = readBuf.float
@@ -186,38 +195,38 @@ object EnvironmentAudioExporter {
                             }
                         }
 
-                        bridge.processMultiSourcePlanar(planarIn, EnvironmentAudioPlayer.MAX_DEVICES, stereoOut, chunk)
-                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, ditherRng, out)
+                        check(bridge.processMultiSourcePlanar(planarIn, EnvironmentAudioPlayer.MAX_DEVICES, stereoOut, BLOCK_FRAMES)) {
+                            "Lỗi render âm thanh môi trường 3D"
+                        }
+                        writeBlock()
                         rendered += chunk
                         onProgress((rendered.toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.85f))
                     }
 
                     // Render natural room reverb tail
-                    var tailDone = 0L
-                    while (tailDone < tailFrames) {
+                    while (writtenFrames < totalRenderFrames) {
                         currentCoroutineContext().ensureActive()
-                        val chunk = minOf(BLOCK_FRAMES.toLong(), tailFrames - tailDone).toInt()
-                        bridge.processTail(stereoOut, chunk)
-                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, ditherRng, out)
-                        tailDone += chunk
-                        onProgress(((maxFrames + tailDone).toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.90f))
+                        check(bridge.processTail(stereoOut, BLOCK_FRAMES)) { "Lỗi xả đuôi vang môi trường 3D" }
+                        writeBlock()
+                        onProgress((writtenFrames.toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.90f))
                     }
                     out.flush()
                 }
 
                 currentCoroutineContext().ensureActive()
-                val targetFile = if (ext.equals("wav", ignoreCase = true)) {
-                    rawWav
-                } else {
-                    val codec = SettingsManager.getAudioCodecArg(context)
-                    val bitrate = if (codec.contains("flac") || codec.contains("pcm")) "" else SettingsManager.getAudioBitrateArg(context)
-                    val cmd = "-y -i \"${rawWav.absolutePath}\" $codec $bitrate \"${encodedFile.absolutePath}\""
-                    val session = FFmpegKit.execute(cmd)
-                    if (!ReturnCode.isSuccess(session.returnCode) || !encodedFile.isFile || encodedFile.length() == 0L) {
-                        error("Không mã hóa được tệp âm thanh xuất ra.")
-                    }
-                    encodedFile
+                // Float32 intermediate for every codec. Preserve 24-bit resolution for lossless.
+                val codec = when (ext.lowercase()) {
+                    "wav" -> "-c:a pcm_s24le"
+                    "flac" -> "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24"
+                    else -> SettingsManager.getAudioCodecArg(context)
                 }
+                val bitrate = SettingsManager.getAudioBitrateArg(context)
+                val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" $codec $bitrate \"${encodedFile.absolutePath}\""
+                val session = FFmpegKit.execute(cmd)
+                check(ReturnCode.isSuccess(session.returnCode) && encodedFile.isFile && encodedFile.length() > 0L) {
+                    "Không mã hóa được tệp âm thanh xuất ra."
+                }
+                val targetFile = encodedFile
 
                 currentCoroutineContext().ensureActive()
                 onProgress(0.95f)
@@ -242,50 +251,4 @@ object EnvironmentAudioExporter {
         }
     }
 
-    private fun writeFloatStereoAsPcm16(
-        stereoOut: FloatArray,
-        frames: Int,
-        pcm16Buf: ByteBuffer,
-        pcm16Bytes: ByteArray,
-        ditherRng: Random,
-        out: BufferedOutputStream,
-    ) {
-        pcm16Buf.clear()
-        val totalSamples = frames * 2
-        for (i in 0 until totalSamples) {
-            val s = stereoOut[i].coerceIn(-1f, 1f)
-            val dither = ditherRng.nextFloat() - ditherRng.nextFloat()
-            val v = round(s * 32767f + dither).toInt().coerceIn(-32768, 32767).toShort()
-            pcm16Buf.putShort(v)
-        }
-        out.write(pcm16Bytes, 0, totalSamples * 2)
-    }
-
-    private fun writeWavHeader(
-        out: BufferedOutputStream,
-        sampleRate: Int,
-        channels: Int,
-        bitsPerSample: Int,
-        dataSize: Long,
-    ) {
-        val byteRate = sampleRate * channels * bitsPerSample / 8
-        val blockAlign = (channels * bitsPerSample / 8).toShort()
-        val chunkSize = (36L + dataSize).coerceAtMost(0xFFFFFFFFL).toInt()
-        val subChunk2 = dataSize.coerceAtMost(0xFFFFFFFFL).toInt()
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        header.put("RIFF".toByteArray(Charsets.US_ASCII))
-        header.putInt(chunkSize)
-        header.put("WAVE".toByteArray(Charsets.US_ASCII))
-        header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16)
-        header.putShort(1) // PCM
-        header.putShort(channels.toShort())
-        header.putInt(sampleRate)
-        header.putInt(byteRate)
-        header.putShort(blockAlign)
-        header.putShort(bitsPerSample.toShort())
-        header.put("data".toByteArray(Charsets.US_ASCII))
-        header.putInt(subChunk2)
-        out.write(header.array())
-    }
 }

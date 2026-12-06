@@ -12,7 +12,7 @@ internal class NativeAudioAnalyzer(rate: Int, channels: Int, integerBits: Int) :
     fun process(pcm: ByteBuffer, frames: Int, output: DoubleArray) {
         check(handle != 0L && nativeProcess(handle, pcm, frames, output)) { "Không đọc được tín hiệu PCM hợp lệ" }
     }
-    fun finish(): DoubleArray = DoubleArray(13 + BANDS).also {
+    fun finish(): DoubleArray = DoubleArray(FINAL_VALUES).also {
         check(handle != 0L && nativeFinish(handle, it)) { "Không hoàn tất phép đo âm thanh" }
     }
     override fun close() {
@@ -28,6 +28,8 @@ internal class NativeAudioAnalyzer(rate: Int, channels: Int, integerBits: Int) :
     companion object {
         const val BLOCK_FRAMES = 4096
         const val BANDS = 64
+        const val BLOCK_VALUES = 8 + BANDS + 2
+        const val FINAL_VALUES = 13 + BANDS + 4
         init { System.loadLibrary("mediatool_analyzer") }
     }
 }

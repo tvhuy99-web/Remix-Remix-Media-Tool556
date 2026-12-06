@@ -39,6 +39,8 @@ int main(){
         int peakBand=static_cast<int>(std::max_element(stereo.begin()+13,stereo.end())-(stereo.begin()+13));
         int expected=static_cast<int>(std::log(1000.0/20.0)/std::log(rate/40.0)*BANDS);
         assert(std::abs(peakBand-expected)<=1);
+        assert(stereo[78]>0.0049 && stereo[77]<0.000001 && stereo[79]<0.000001);
+        assert(std::abs(stereo[77]+stereo[78]+stereo[79]-0.005)<0.00001);
         std::cout<<"Tone "<<rate<<" Hz, mono LUFS="<<mono[0]<<", stereo LUFS="<<stereo[0]<<", spectrum band="<<peakBand<<"\n";
     }
     {
@@ -51,6 +53,7 @@ int main(){
         assert(a.finish(r.data()));
         assert(!std::isfinite(r[0]));
         assert(r[5]==5 && r[6]==3 && r[7]==1);
+        assert(block[72]==0 && block[73]==3 && r[80]==3);
         assert(std::abs(r[3]-1.1)<1e-12);
     }
     {

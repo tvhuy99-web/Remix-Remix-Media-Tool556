@@ -10,13 +10,15 @@
 #include <pffft.h>
 
 namespace {
-constexpr int N=4096, BANDS=64, BLOCK_VALUES=8+BANDS, FINAL_VALUES=13+BANDS;
+constexpr int N=4096, BANDS=64, BLOCK_VALUES=8+BANDS+2, FINAL_VALUES=13+BANDS+4;
 constexpr double PI=3.14159265358979323846;
 constexpr double NaN=std::numeric_limits<double>::quiet_NaN();
 
 struct Analysis {
     int rate, channels, integerBits;
-    uint64_t frames=0, fullScale=0, overScale=0;
+    uint64_t frames=0, fullScale=0, overScale=0, peakFrame=0, nextShortTerm=0;
+    double globalPeak=0, lastShortTerm=NaN;
+    std::array<double,3> broadBands{};
     std::array<double,2> sum{}, square{}, peak{};
     double cross=0;
     ebur128_state* loud=nullptr;
@@ -54,6 +56,7 @@ struct Analysis {
         double lo=std::numeric_limits<double>::infinity(),hi=-lo,sq=0,p=0;
         double localLeft=0,localRight=0,localCross=0;
         uint64_t hits=0,overs=0;
+        int firstHit=-1,lastHit=-1;
         const double positiveLimit=integerBits>0?1.0-std::ldexp(1.0,1-integerBits):1.0;
         for(int i=0;i<count;i++){
             for(int c=0;c<channels;c++){
@@ -61,7 +64,12 @@ struct Analysis {
                 if(!std::isfinite(x)||!std::isfinite(x*x)) return false;
                 sum[c]+=x; square[c]+=x*x; peak[c]=std::max(peak[c],a);
                 lo=std::min(lo,x); hi=std::max(hi,x); sq+=x*x; p=std::max(p,a);
-                if(x>=positiveLimit||x<=-1.0) hits++;
+                if(a>globalPeak){globalPeak=a;peakFrame=frames+i;}
+                if(x>=positiveLimit||x<=-1.0){
+                    hits++;
+                    if(firstHit<0) firstHit=i;
+                    lastHit=i;
+                }
                 if(a>1.0) overs++;
             }
             if(channels==2){
@@ -74,14 +82,20 @@ struct Analysis {
         result[0]=lo;result[1]=hi;result[2]=sq/(count*channels);result[3]=p;
         result[4]=static_cast<double>(hits);result[5]=static_cast<double>(overs);
         result[6]=channels==2&&localLeft>0&&localRight>0?std::clamp(localCross/std::sqrt(localLeft*localRight),-1.0,1.0):NaN;
-        result[7]=NaN;
-        if(frames>=static_cast<uint64_t>(rate)*3){
+        // A library short-term query scans a three-second window. Query at
+        // approximately one-second intervals, not once per FFT block.
+        if(frames>=static_cast<uint64_t>(rate)*3 && frames>=nextShortTerm){
             double st=NaN;
-            if(ebur128_loudness_shortterm(loud,&st)==EBUR128_SUCCESS&&std::isfinite(st))result[7]=st;
+            lastShortTerm=ebur128_loudness_shortterm(loud,&st)==EBUR128_SUCCESS&&std::isfinite(st)?st:NaN;
+            nextShortTerm=frames+rate;
         }
+        result[7]=lastShortTerm;
+        result[8+BANDS]=firstHit;
+        result[9+BANDS]=lastHit;
         // The FFT itself is performed by PFFFT. All exact waveform statistics
         // above consume every sample independently of graph resolution.
         std::array<double,BANDS> powers{};
+        std::array<double,3> broad{};
         if(count>=32){
             double windowPower=0;
             for(int i=0;i<count;i++){
@@ -102,9 +116,12 @@ struct Analysis {
                     const double e=(re*re+im*im)*(k==N/2?1.0:2.0)/(N*windowPower*channels);
                     if(!std::isfinite(e))return false;
                     powers[bandIndex[k]]+=e;
+                    const double hz=k*static_cast<double>(rate)/N;
+                    broad[hz<250?0:hz<2000?1:2]+=e;
                 }
             }
             for(int j=0;j<BANDS;j++)spectrum[j]+=powers[j]*count;
+            for(int j=0;j<3;j++) broadBands[j]+=broad[j]*count;
             spectrumWeight+=count;
         }
         for(int j=0;j<BANDS;j++)result[8+j]=powers[j];
@@ -135,6 +152,8 @@ struct Analysis {
         result[10]=sum[0]/frames;result[11]=channels==2?sum[1]/frames:NaN;
         result[12]=channels==2&&square[0]>0&&square[1]>0?std::clamp(cross/std::sqrt(square[0]*square[1]),-1.0,1.0):NaN;
         for(int j=0;j<BANDS;j++)result[13+j]=spectrumWeight>0?spectrum[j]/spectrumWeight:0;
+        for(int j=0;j<3;j++) result[13+BANDS+j]=spectrumWeight>0?broadBands[j]/spectrumWeight:0;
+        result[16+BANDS]=static_cast<double>(peakFrame);
         return true;
     }
 };

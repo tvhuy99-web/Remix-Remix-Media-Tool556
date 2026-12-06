@@ -12,6 +12,7 @@ import com.aistudio.mediatool.core.ml.AiWorkerGate
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFprobeKit
+import com.arthenica.ffmpegkit.MediaInformation
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -46,9 +47,7 @@ internal object AudioAnalysisEngine {
         }
     }
 
-    private fun probe(context: Context, uri: Uri): AudioAnalysisSource {
-        val path = readParameter(context,uri)
-        val media = FFprobeKit.getMediaInformation(path).mediaInformation ?: error("Không đọc được thông tin tệp")
+    private fun probe(context: Context, uri: Uri, media: MediaInformation): AudioAnalysisSource {
         val streams = media.streams.filter { it.type == "audio" }
         val stream = streams.firstOrNull() ?: error("Tệp không có âm thanh")
         val prop = stream.allProperties
@@ -71,13 +70,14 @@ internal object AudioAnalysisEngine {
         // not decoded MP3/AAC or floating-point sources.
         val integerBits = if (codec in setOf("flac","alac") || codec.matches(Regex("pcm_[su](8|16|24|32)(le|be)?")))
             bits?.takeIf { it in 8..32 } ?: 0 else 0
-        val duration = (prop.optString("duration").toDoubleOrNull() ?: media.duration?.toDoubleOrNull())
+        val streamDuration = prop.optString("duration").toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+        val duration = (streamDuration ?: media.duration?.toDoubleOrNull())
             ?.takeIf { it.isFinite() && it > 0 && it < Long.MAX_VALUE/1000.0 }?.times(1000)?.roundToLong()
         require(!codec.matches(Regex("pcm_[su]64(le|be)?"))) {
             "PCM số nguyên 64-bit chưa được hỗ trợ chính xác"
         }
         return AudioAnalysisSource(DocumentUtils.displayName(context,uri),codec,rate,channels,layout,fmt,
-            bits,integerBits,duration,streams.size)
+            bits,integerBits,duration,streams.size,media.streams.any { it.type == "video" })
     }
 
     suspend fun analyze(context: Context, uri: Uri, onProgress: (AudioAnalysisProgress) -> Unit): AudioAnalysisReport =
@@ -87,13 +87,29 @@ internal object AudioAnalysisEngine {
                 ?: error("Đang có tác vụ AI hoặc phân tích khác. Hãy dừng hoặc hoàn tất tác vụ đó.")
             val completed = CompletableDeferred<Boolean>()
             val cleanupDone = AtomicBoolean(false)
+            var activeDone: CompletableDeferred<*>? = null
             var id = -1L
             var pipe: String? = null
             var fd: FileDescriptor? = null
             try {
                 onProgress(AudioAnalysisProgress("Đang đọc thông tin tệp..."))
-                val source = probe(context,uri)
+                // Limit protocol use and metadata fields. In particular, don't
+                // follow network playlists or load arbitrarily large cover tags.
+                val probeDone = CompletableDeferred<MediaInformation?>()
+                val probePath = readParameter(context,uri)
+                val probeCommand = "-v error -protocol_whitelist file,saf,pipe -show_entries " +
+                    "stream=codec_type,codec_name,sample_rate,channels,channel_layout,sample_fmt,bits_per_raw_sample,bits_per_sample,duration:format=duration " +
+                    "-of json ${MixRenderPlan.quoted(probePath)}"
+                activeDone = probeDone
+                val probeSession = FFprobeKit.getMediaInformationFromCommandAsync(probeCommand, { result ->
+                    probeDone.complete(if (ReturnCode.isSuccess(result.returnCode)) result.mediaInformation else null)
+                    if (cleanupDone.get()) gate.release(lease)
+                }, null, 5000)
+                id = probeSession.sessionId
+                val media = withTimeoutOrNull(60_000L) { probeDone.await() }
+                    ?: error("Không đọc được thông tin tệp hoặc đã quá thời gian cho phép")
                 currentCoroutineContext().ensureActive()
+                val source = probe(context,uri,media)
                 val input = readParameter(context,uri)
                 val pipePath = checkNotNull(FFmpegKitConfig.registerNewFFmpegPipe(context.applicationContext)) {
                     "Không tạo được luồng phân tích"
@@ -102,11 +118,11 @@ internal object AudioAnalysisEngine {
                 val reader = Os.open(pipePath,OsConstants.O_RDONLY or OsConstants.O_NONBLOCK,0)
                 fd = reader
                 NativeAudioAnalyzer(source.sampleRate,source.channels,source.integerBits).use { native ->
-                    // Float64 preserves the precision of 32-bit integer PCM. No volume,
-                    // resampling or downmix filters. The source is never opened for write.
-                    val command = "-y -nostdin -hide_banner -loglevel error -i ${MixRenderPlan.quoted(input)} " +
-                        "-map 0:a:0 -vn -sn -dn -c:a pcm_f64le -ar ${source.sampleRate} -ac ${source.channels} " +
-                        "-f f64le ${MixRenderPlan.quoted(pipePath)}"
+                    // Explicit sample-format conversion is the only permitted
+                    // conversion. Reject a changed rate/layout instead of silently
+                    // resampling/downmixing; fail rather than publish partial audio.
+                    val command = AudioAnalysisDecodeCommand.build(input,pipePath,source)
+                    activeDone = completed
                     val session = FFmpegKit.executeAsync(command) { result ->
                         completed.complete(ReturnCode.isSuccess(result.returnCode))
                         if (cleanupDone.get()) gate.release(lease)
@@ -115,8 +131,9 @@ internal object AudioAnalysisEngine {
                     val frameBytes = source.channels*8
                     val bytes = ByteArray(NativeAudioAnalyzer.BLOCK_FRAMES*frameBytes)
                     val direct = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.LITTLE_ENDIAN)
-                    val block = DoubleArray(8+NativeAudioAnalyzer.BANDS)
+                    val block = DoubleArray(NativeAudioAnalyzer.BLOCK_VALUES)
                     val timeline = AnalysisTimeline()
+                    val findings = AnalysisFindings(source.sampleRate)
                     var pending = 0
                     var completionObserved = false
                     var lastRead = SystemClock.elapsedRealtime()
@@ -128,6 +145,7 @@ internal object AudioAnalysisEngine {
                         direct.put(bytes,0,count)
                         direct.flip()
                         native.process(direct,count/frameBytes,block)
+                        findings.add(timeline.frames,count/frameBytes,block)
                         timeline.add(count/frameBytes,block)
                     }
                     while (true) {
@@ -151,6 +169,7 @@ internal object AudioAnalysisEngine {
                             delay(5)
                             continue
                         }
+                        completionObserved = false
                         lastRead = now
                         pending += n
                         if (pending == bytes.size) {
@@ -169,17 +188,18 @@ internal object AudioAnalysisEngine {
                     currentCoroutineContext().ensureActive()
                     require(timeline.frames > 0L) { "Không có mẫu âm thanh để phân tích" }
                     onProgress(AudioAnalysisProgress("Đang tổng hợp kết quả...",0.99f))
-                    AudioAnalysisReport.fromNative(source,native.finish(),timeline.points())
+                    AudioAnalysisReport.fromNative(source,native.finish(),timeline.points(),findings.finish())
                 }
             } finally {
-                if (id >= 0L && !completed.isCompleted) runCatching { FFmpegKit.cancel(id) }
+                val done = activeDone
+                if (id >= 0L && done?.isCompleted == false) runCatching { FFmpegKit.cancel(id) }
                 fd?.let { runCatching { Os.close(it) } }
-                if (id >= 0L && !completed.isCompleted) withContext(NonCancellable) {
-                    withTimeoutOrNull(5_000L) { completed.await() }
+                if (id >= 0L && done?.isCompleted == false) withContext(NonCancellable) {
+                    withTimeoutOrNull(5_000L) { done.await() }
                 }
                 pipe?.let { runCatching { FFmpegKitConfig.closeFFmpegPipe(it) } }
                 cleanupDone.set(true)
-                if (id < 0L || completed.isCompleted) gate.release(lease)
+                if (id < 0L || done?.isCompleted != false) gate.release(lease)
                 // A late completion releases its own gate lease only.
             }
         }

@@ -7,7 +7,7 @@ import kotlin.math.sqrt
 internal data class AudioAnalysisSource(
     val name: String, val codec: String, val sampleRate: Int, val channels: Int,
     val layout: String, val sampleFormat: String, val bits: Int?,
-    val integerBits: Int, val durationMs: Long?, val audioStreams: Int,
+    val integerBits: Int, val durationMs: Long?, val audioStreams: Int, val hasVideo: Boolean = false,
 ) {
     val losslessCodec: Boolean get() = codec in setOf("flac","alac") ||
         codec.matches(Regex("pcm_([su](8|16|24|32|64)|(f32|f64))(le|be)?"))
@@ -40,6 +40,9 @@ internal data class AudioAnalysisReport(
     val correlation: Double?,
     val spectrum: List<Double>,
     val timeline: List<AnalysisPoint>,
+    val broadBands: List<Double> = emptyList(),
+    val peakFrame: Long? = null,
+    val findings: AnalysisFindingsResult = AnalysisFindingsResult(),
 ) {
     val durationMs get() = frames*1000L/source.sampleRate
     val balanceDb: Double? get() = if (channelRmsDbfs.size == 2)
@@ -47,16 +50,17 @@ internal data class AudioAnalysisReport(
     val crestDb: Double? get() = samplePeakDbfs?.let { peak -> rmsDbfs?.let { peak-it } }
     val silent: Boolean get() = samplePeakDbfs == null
     val frequencyLimitHz: Int get() = source.sampleRate/2
+    val truePeakOversampling: Int get() = when {
+        source.sampleRate < 96000 -> 4
+        source.sampleRate < 192000 -> 2
+        else -> 1
+    }
 
     /** The display groups log-spaced FFT power bands, not subjective quality scores. */
     fun frequencyShares(): List<Double>? {
-        val totals = DoubleArray(3)
-        spectrum.forEachIndexed { i, value ->
-            val hz = 20.0*(frequencyLimitHz/20.0).pow((i+0.5)/spectrum.size)
-            totals[if (hz < 250) 0 else if (hz < 2000) 1 else 2] += value
-        }
-        val sum = totals.sum()
-        return if (sum > 0 && sum.isFinite()) totals.map { it/sum } else null
+        if (broadBands.size != 3) return null
+        val sum = broadBands.sum()
+        return if (sum > 0 && sum.isFinite()) broadBands.map { it/sum } else null
     }
 
     fun warnings(ceiling: Double): List<String> = buildList {
@@ -76,18 +80,22 @@ internal data class AudioAnalysisReport(
     }
 
     companion object {
-        fun fromNative(source: AudioAnalysisSource, values: DoubleArray, points: List<AnalysisPoint>): AudioAnalysisReport {
-            require(values.size == 77 && values[5].isFinite() && values[5] > 0)
+        fun fromNative(source: AudioAnalysisSource, values: DoubleArray, points: List<AnalysisPoint>,
+                       findings: AnalysisFindingsResult = AnalysisFindingsResult()): AudioAnalysisReport {
+            require(values.size == 81 && values[5].isFinite() && values[5] > 0)
             require(values.sliceArray(2..4).all { it.isFinite() && it >= 0.0 })
             val frames = values[5].toLong()
             require(points.sumOf { it.frames } == frames)
             fun finite(i: Int) = values[i].takeIf(Double::isFinite)
-            val spectrum = values.drop(13)
-            require(spectrum.all { it.isFinite() && it >= 0.0 })
+            val spectrum = values.slice(13..76)
+            val broad = values.slice(77..79)
+            require((spectrum+broad).all { it.isFinite() && it >= 0.0 })
+            require(values[80].isFinite() && values[80] >= 0 && values[80] < frames)
             return AudioAnalysisReport(source,frames,finite(0),finite(1),amplitudeDb(values[2]),
                 amplitudeDb(values[3]),powerDb(values[4]),values[6].toLong(),values[7].toLong(),
                 (0 until source.channels).map { powerDb(values[8+it]) },
-                (0 until source.channels).map { values[10+it] },finite(12),spectrum,points)
+                (0 until source.channels).map { values[10+it] },finite(12),spectrum,points,broad,
+                values[80].toLong().takeIf { values[3] > 0 },findings)
         }
     }
 }
@@ -131,7 +139,7 @@ internal class AnalysisTimeline(private val blockFrames: Int = 4096, private val
     var frames: Long = 0L
         private set
     fun add(count: Int, block: DoubleArray) {
-        require(count in 1..blockFrames && block.size == 72)
+        require(count in 1..blockFrames && block.size >= 72)
         if (buckets.lastOrNull()?.frames?.let { it+count > target } != false) {
             if (buckets.size >= maxPoints) {
                 val merged = ArrayList<Bucket>(maxPoints/2)

@@ -9,7 +9,6 @@ import androidx.media3.common.util.UnstableApi
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import java.nio.ByteBuffer
 import java.util.Arrays
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -31,81 +30,94 @@ class SpatialAudioProcessor(
     @Volatile private var desiredPitchDeg = 0f
     private var appliedYawDeg = 0f
     private var appliedPitchDeg = 0f
-    private data class ResolvedAssets(
-        val configKey: String,
-        val brirPath: String?,
-        val eqProfile: HeadphoneEqProfile,
+    private data class PreparedSession(
+        val handle: RealtimeSpatialSessionHandle,
+        val config: SoundstageConfig,
+        val eqKey: String,
     )
-
-    private val resolveExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "spatial-asset-resolver").apply { isDaemon = true }
-    }
-    private val resolvedAssets = AtomicReference<ResolvedAssets?>(null)
-
-    private var appliedConfig: SoundstageConfig = initialConfig.normalized()
-    private var appliedAssetKey: String? = null
-    private var activeSampleRate: Int = 0
-    private var activeBrirPath: String? = null
-    private var activeSofaPath: String? = null
-    private var failedSessionKey: String? = null
+    private val preparation = SpatialPreparation<PreparedSession>("spatial-session-loader") { it.handle.close() }
+    private val eqPreparation = SpatialPreparation<HeadphoneEqProfile>("spatial-eq-loader")
     private var session: RealtimeSpatialSessionHandle? = null
+    private var previousSession: RealtimeSpatialSessionHandle? = null
+    private var transition: SpatialTransition? = null
+    private var activeKey: String? = null
+    private var failedKey: String? = null
+    private var appliedConfig = initialConfig.normalized()
+    private var appliedEqKey: String? = null
+    private var failedEqKey: String? = null
+    private var activeSampleRate = 0
 
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
     private var pendingInput = FloatArray(blockFrames * 2)
     private var bufferedChannels = 2
     private val blockOutput = FloatArray(blockFrames * 2)
+    private val previousOutput = FloatArray(blockFrames * 2)
     private var pendingFrames = 0
+    private var hasInput = false
     private var isPcmFloat = false
 
-    init {
-        scheduleResolveAssets(initialConfig.normalized())
-    }
-
     fun updateConfig(config: SoundstageConfig) {
-        val norm = config.normalized()
-        desiredConfig.set(norm)
-        scheduleResolveAssets(norm)
+        desiredConfig.set(config.normalized())
     }
 
-    private fun assetKeyFor(cfg: SoundstageConfig): String =
-        "${cfg.mode.name}|${cfg.selectedBrirRoomId}|${cfg.brirPreset.name}|${cfg.customBrirPath}|${cfg.customSofaPath}|" +
-            "${cfg.headphoneEqPreset.name}|${cfg.customEqPath}|${cfg.bassBoostDb}|${cfg.trebleBoostDb}"
-
-    private fun scheduleResolveAssets(cfg: SoundstageConfig) {
-        val key = assetKeyFor(cfg)
-        if (resolvedAssets.get()?.configKey == key) return
-        resolveExecutor.execute {
-            runCatching {
-                val brir = BrirAssetStore.resolveBrirPath(appContext, cfg)
-                val eq = HeadphoneEqParser.resolveWithTone(
-                    cfg.headphoneEqPreset,
-                    cfg.customEqPath,
-                    cfg.bassBoostDb,
-                    cfg.trebleBoostDb,
-                )
-                resolvedAssets.set(ResolvedAssets(key, brir, eq))
-            }
+    private fun sessionKey(cfg: SoundstageConfig, rate: Int): String =
+        if (cfg.mode == SoundstageMode.BRIR_ROOM) {
+            "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}|${cfg.customSofaPath}"
+        } else {
+            "$rate|SOFA|${cfg.customSofaPath}"
         }
-    }
 
-    private fun getOrResolveAssets(cfg: SoundstageConfig): ResolvedAssets {
-        val key = assetKeyFor(cfg)
-        val cached = resolvedAssets.get()
-        if (cached != null && cached.configKey == key) return cached
-        // If background resolver is still working on a brand-new key, keep previous resolved assets
-        // when available to avoid blocking the ExoPlayer audio thread; resolve synchronously only on cold start.
-        if (cached != null) {
-            scheduleResolveAssets(cfg)
-            return cached
-        }
+    private fun eqKey(cfg: SoundstageConfig): String =
+        "${cfg.headphoneEqPreset}|${cfg.customEqPath}|${cfg.bassBoostDb}|${cfg.trebleBoostDb}"
+
+    private fun resolveEq(cfg: SoundstageConfig): HeadphoneEqProfile =
+        HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb)
+
+    private fun prepareSession(cfg: SoundstageConfig, rate: Int): PreparedSession {
         val brir = BrirAssetStore.resolveBrirPath(appContext, cfg)
-        val eq = HeadphoneEqParser.resolveWithTone(
-            cfg.headphoneEqPreset,
-            cfg.customEqPath,
-            cfg.bassBoostDb,
-            cfg.trebleBoostDb,
-        )
-        return ResolvedAssets(key, brir, eq).also { resolvedAssets.set(it) }
+        val sofa = if (brir == null) cfg.customSofaPath else null
+        if (cfg.mode == SoundstageMode.BRIR_ROOM) check(brir != null) { "Không tìm thấy dữ liệu phòng BRIR" }
+        val eq = resolveEq(cfg)
+        val created = RealtimeSpatialBridge.createSession(rate, blockFrames, brir, sofa)
+        try {
+            check(brir == null || created.isBrirLoaded()) { "Không thể nạp tệp phòng BRIR" }
+            check(sofa == null || created.isSofaLoaded()) { "Không thể nạp tệp HRTF (.sofa)" }
+            created.updateParams(cfg)
+            created.setHeadphoneEq(eq)
+            created.reset()
+            return PreparedSession(created, cfg, eqKey(cfg))
+        } catch (error: Throwable) {
+            created.close()
+            throw error
+        }
+    }
+
+    private fun retire(handle: RealtimeSpatialSessionHandle?) {
+        if (handle != null) preparation.retire(PreparedSession(handle, appliedConfig, appliedEqKey.orEmpty()))
+    }
+
+    private fun finishTransition() {
+        retire(previousSession)
+        previousSession = null
+        transition = null
+    }
+
+    private fun renderBlock() {
+        val active = session
+        if (active != null) {
+            active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
+        } else {
+            spatialFallbackStereo(pendingInput, blockOutput, blockFrames, bufferedChannels)
+        }
+        val fade = transition ?: return
+        val old = previousSession
+        if (old != null) {
+            old.processInterleaved(pendingInput, previousOutput, blockFrames, bufferedChannels)
+        } else {
+            spatialFallbackStereo(pendingInput, previousOutput, blockFrames, bufferedChannels)
+        }
+        fade.mix(previousOutput, blockOutput, blockFrames)
+        if (fade.finished) finishTransition()
     }
 
     fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {
@@ -134,37 +146,51 @@ class SpatialAudioProcessor(
 
     override fun onFlush() {
         pendingFrames = 0
-        ensureSession()
+        hasInput = false
+        finishTransition()
+        preparation.invalidate()
+        eqPreparation.invalidate()
+        failedKey = null
+        failedEqKey = null
+        if (activeSampleRate != inputAudioFormat.sampleRate) releaseSession()
         session?.reset()
+        ensureSession()
+        syncParamsIfNeeded()
     }
 
     override fun onReset() {
         pendingFrames = 0
+        hasInput = false
         releaseSession()
     }
 
+    /** Called after the owning ExoPlayer is released, not on ordinary seek/flush. */
+    fun release() {
+        releaseSession()
+        preparation.close()
+        eqPreparation.close()
+    }
+
     override fun onQueueEndOfStream() {
-        if (pendingFrames <= 0) return
-        ensureSession()
-        syncParamsIfNeeded()
-        val remainingFrames = pendingFrames
-        Arrays.fill(pendingInput, remainingFrames * bufferedChannels, blockFrames * bufferedChannels, 0f)
-        val active = session
-        if (active != null) {
-            active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
-        } else if (bufferedChannels == 2) {
-            pendingInput.copyInto(blockOutput, 0, 0, remainingFrames * 2)
-        } else {
-            for (i in 0 until remainingFrames) {
-                blockOutput[i * 2] = pendingInput[i * bufferedChannels]
-                blockOutput[i * 2 + 1] = pendingInput[i * bufferedChannels + 1]
-            }
-        }
+        if (!hasInput) return
+        val remaining = pendingFrames
+        val drain = maxOf(session?.drainFrames() ?: 0, previousSession?.drainFrames() ?: 0)
+        val total = remaining + drain
         pendingFrames = 0
+        hasInput = false
+        if (total <= 0) return
         val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
-        val outBuffer = replaceOutputBuffer(remainingFrames * 2 * bytesPerSample)
-        writeFramesToBuffer(blockOutput, remainingFrames, outBuffer)
-        outBuffer.flip()
+        val out = replaceOutputBuffer(total * 2 * bytesPerSample)
+        Arrays.fill(pendingInput, remaining * bufferedChannels, pendingInput.size, 0f)
+        var written = 0
+        while (written < total) {
+            renderBlock()
+            val count = min(blockFrames, total - written)
+            writeFramesToBuffer(blockOutput, count, out)
+            written += count
+            Arrays.fill(pendingInput, 0f)
+        }
+        out.flip()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -175,6 +201,7 @@ class SpatialAudioProcessor(
         val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
         val incomingFrames = remaining / (inChannels * bytesPerSample)
         if (incomingFrames <= 0) return
+        hasInput = true
 
         ensureSession()
         syncParamsIfNeeded()
@@ -223,17 +250,7 @@ class SpatialAudioProcessor(
             framesLeft -= take
 
             if (pendingFrames == blockFrames) {
-                val active = session
-                if (active != null) {
-                    active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
-                } else if (bufferedChannels == 2) {
-                    pendingInput.copyInto(blockOutput, 0, 0, blockFrames * 2)
-                } else {
-                    for (i in 0 until blockFrames) {
-                        blockOutput[i * 2] = pendingInput[i * bufferedChannels]
-                        blockOutput[i * 2 + 1] = pendingInput[i * bufferedChannels + 1]
-                    }
-                }
+                renderBlock()
                 if (outBuffer != null) {
                     writeFramesToBuffer(blockOutput, blockFrames, outBuffer)
                 }
@@ -248,63 +265,52 @@ class SpatialAudioProcessor(
         val sampleCount = frameCount * 2
         if (isPcmFloat) {
             for (i in 0 until sampleCount) {
-                outBuffer.putFloat(samples[i])
+                outBuffer.putFloat(samples[i].takeIf { it.isFinite() } ?: 0f)
             }
         } else {
             for (i in 0 until sampleCount) {
-                val sample = (samples[i].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
+                val sample = ((samples[i].takeIf { it.isFinite() } ?: 0f).coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
                 outBuffer.putShort(sample)
             }
         }
     }
 
     private fun ensureSession() {
-        val sampleRate = inputAudioFormat.sampleRate
-        if (sampleRate <= 0) return
+        val rate = inputAudioFormat.sampleRate
+        if (rate <= 0) return
         val target = desiredConfig.get()
-        val assets = getOrResolveAssets(target)
-        val resolvedBrir = assets.brirPath
-        val resolvedSofa = if (resolvedBrir == null) target.customSofaPath else null
-        if (session != null &&
-            activeSampleRate == sampleRate &&
-            activeBrirPath == resolvedBrir &&
-            activeSofaPath == resolvedSofa
-        ) {
-            return
-        }
-        val attemptKey = "$sampleRate|$resolvedBrir|$resolvedSofa"
-        if (session == null && failedSessionKey == attemptKey) {
-            return
-        }
-        releaseSession()
-        runCatching {
-            val created = RealtimeSpatialBridge.createSession(
-                sampleRate = sampleRate,
-                frameSize = blockFrames,
-                brirPath = resolvedBrir,
-                sofaPath = resolvedSofa,
-            )
-            created.updateParams(target)
-            created.setHeadphoneEq(assets.eqProfile)
-            if (resolvedBrir != null && !created.isBrirLoaded()) {
-                onInitError?.invoke("Không thể nạp tệp phòng BRIR (định dạng hoặc số kênh không hỗ trợ), tạm dùng mô phỏng 3D.")
-            } else if (resolvedSofa != null && !created.isSofaLoaded()) {
-                onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
+        val key = sessionKey(target, rate)
+        if (transition != null) return
+        preparation.take()?.let { ready ->
+            val prepared = ready.result.getOrNull()
+            if (ready.key != key || key == activeKey) {
+                prepared?.let(preparation::retire)
+            } else if (prepared == null) {
+                failedKey = key
+                val error = ready.result.exceptionOrNull()
+                val msg = error?.message ?: "Không thể khởi tạo Không gian 3D"
+                DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "prepare_session_failed", message = msg, fields = mapOf("sampleRate" to rate), error = error)
+                onInitError?.invoke(msg)
+            } else {
+                val old = session
+                val next = prepared.handle
+                next.updateParams(target)
+                next.updateListenerOrientation(desiredYawDeg, desiredPitchDeg)
+                next.reset()
+                previousSession = old
+                session = next
+                transition = SpatialTransition(old?.latencyFrames() ?: 0, next.latencyFrames(), rate, blockFrames)
+                activeKey = key
+                activeSampleRate = rate
+                failedKey = null
+                appliedConfig = target
+                appliedEqKey = prepared.eqKey
+                appliedYawDeg = desiredYawDeg
+                appliedPitchDeg = desiredPitchDeg
             }
-            session = created
-            appliedConfig = target
-            appliedAssetKey = assets.configKey
-            appliedYawDeg = 0f
-            appliedPitchDeg = 0f
-            activeSampleRate = sampleRate
-            activeBrirPath = resolvedBrir
-            activeSofaPath = resolvedSofa
-            failedSessionKey = null
-        }.onFailure { err ->
-            failedSessionKey = attemptKey
-            val msg = err.message ?: "Lỗi khởi tạo OpenAL Soft 3D"
-            DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "ensure_session_failed", message = msg, fields = mapOf("sampleRate" to sampleRate), error = err)
-            onInitError?.invoke(msg)
+        }
+        if (transition == null && activeKey != key && failedKey != key) {
+            preparation.request(key) { prepareSession(target, rate) }
         }
     }
 
@@ -313,39 +319,42 @@ class SpatialAudioProcessor(
         val pitch = desiredPitchDeg
         if (kotlin.math.abs(yaw - appliedYawDeg) > 0.25f || kotlin.math.abs(pitch - appliedPitchDeg) > 0.25f) {
             session?.updateListenerOrientation(yaw, pitch)
+            previousSession?.updateListenerOrientation(yaw, pitch)
             appliedYawDeg = yaw
             appliedPitchDeg = pitch
         }
         val target = desiredConfig.get()
-        val assets = getOrResolveAssets(target)
-        val resolvedBrir = assets.brirPath
-        val resolvedSofa = if (resolvedBrir == null) target.customSofaPath else null
-        val sampleRate = inputAudioFormat.sampleRate
-        if (sampleRate > 0 && (sampleRate != activeSampleRate || resolvedBrir != activeBrirPath || resolvedSofa != activeSofaPath)) {
-            ensureSession()
-            return
-        }
-        val assetsChanged = assets.configKey != appliedAssetKey
-        if (target == appliedConfig && !assetsChanged) {
-            return
-        }
-        if (target != appliedConfig) {
+        if (activeKey == sessionKey(target, inputAudioFormat.sampleRate) && target != appliedConfig) {
             session?.updateParams(target)
             appliedConfig = target
         }
-        if (assetsChanged) {
-            session?.setHeadphoneEq(assets.eqProfile)
-            appliedAssetKey = assets.configKey
+        val key = eqKey(target)
+        eqPreparation.take()?.let { ready ->
+            if (ready.key == key) {
+                val eq = ready.result.getOrNull()
+                if (eq != null && session != null) {
+                    session?.setHeadphoneEq(eq)
+                    appliedEqKey = key
+                } else if (eq == null) {
+                    failedEqKey = key
+                }
+            }
+        }
+        if (session != null && key != appliedEqKey && key != failedEqKey) {
+            eqPreparation.request(key) { resolveEq(target) }
         }
     }
 
     private fun releaseSession() {
-        session?.close()
+        preparation.invalidate()
+        eqPreparation.invalidate()
+        finishTransition()
+        retire(session)
         session = null
+        activeKey = null
         activeSampleRate = 0
-        activeBrirPath = null
-        activeSofaPath = null
-        appliedAssetKey = null
-        failedSessionKey = null
+        appliedEqKey = null
+        failedKey = null
+        failedEqKey = null
     }
 }

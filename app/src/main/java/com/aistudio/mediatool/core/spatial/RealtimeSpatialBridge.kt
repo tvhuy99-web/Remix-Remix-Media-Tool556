@@ -360,10 +360,7 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
             if (inputChannels <= 2) {
                 input.copyInto(output, 0, 0, numFrames * 2)
             } else {
-                for (i in 0 until numFrames) {
-                    output[i * 2] = input[i * inputChannels]
-                    output[i * 2 + 1] = input[i * inputChannels + 1]
-                }
+                spatialFallbackStereo(input, output, numFrames, inputChannels)
             }
         }
     }

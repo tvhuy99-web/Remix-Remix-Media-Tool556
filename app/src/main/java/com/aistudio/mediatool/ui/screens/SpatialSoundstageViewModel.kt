@@ -82,7 +82,7 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableFloatOutput(false) // Keep the custom spatial AudioProcessor in the Media3 chain.
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(spatialProcessor))
                 .build()
@@ -185,5 +185,6 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
         exporter.cancel()
         multiPlayer.release()
         player.release()
+        spatialProcessor.release()
     }
 }

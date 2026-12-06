@@ -60,6 +60,7 @@ jobs:
             docs/ENVIRONMENT_REALTIME_OUTPUT.md
             docs/ENVIRONMENT_ULTRA_CONVOLUTION.md
             docs/ENVIRONMENT_PROPAGATION.md
+            docs/ENVIRONMENT_HOA.md
             spatial-quality-commit.txt
           if-no-files-found: error
           compression-level: 0

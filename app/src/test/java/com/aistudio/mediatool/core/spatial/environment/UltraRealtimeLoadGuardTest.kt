@@ -25,7 +25,12 @@ class UltraRealtimeLoadGuardTest {
         assertEquals(listOf(false, false, true), tiers.map { it.fullConvolution })
         assertEquals(listOf(1024, 2048, 4096), tiers.map { it.numRays })
         assertEquals(listOf(5, 8, 12), tiers.map { it.numBounces })
-        assertEquals(listOf(1, 2, 2), tiers.map { it.ambisonicsOrder })
+        assertEquals(listOf(1, 2, 3), tiers.map { it.ambisonicsOrder })
+        assertEquals(listOf(4, 9, 16), tiers.map { it.ambisonicsChannels })
+        assertEquals(listOf(2, 2, 3), tiers.map { it.reflectionCapacityOrder })
+        assertEquals(listOf(9, 9, 16), tiers.map { it.reflectionCapacityChannels })
+        assertEquals(listOf(16, 32, 64), tiers.map { it.occlusionSamples })
+        assertEquals(listOf(2, 3, 4), tiers.map { it.numTransmissionRays })
         assertEquals(listOf(1.5f, 2f, 2.5f), tiers.map { it.durationSec })
     }
 }

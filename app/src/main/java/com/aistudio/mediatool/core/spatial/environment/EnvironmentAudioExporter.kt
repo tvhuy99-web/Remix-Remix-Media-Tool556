@@ -126,6 +126,18 @@ object EnvironmentAudioExporter {
                     bridge.updateSource(EnvironmentMixPolicy.source(dev, slot, true, dims))
                 }
                 bridge.runSimulationSync()
+                val tier = safeOptions.qualityTier
+                check(bridge.isFullConvolution() == tier.fullConvolution) { "Sai thuật toán phản xạ đã chọn." }
+                for (slot in audible.indices) {
+                    val field = checkNotNull(bridge.readAmbisonicsDiagnostics(slot))
+                    check(field.activeOrder == tier.ambisonicsOrder && field.capacityChannels == tier.reflectionCapacityChannels) {
+                        "Không tạo được độ phân giải không gian đã chọn."
+                    }
+                    if (safeOptions.enableReflections) check(field.simulatedChannels == tier.ambisonicsChannels &&
+                        field.irFrames >= kotlin.math.ceil(tier.durationSec * SAMPLE_RATE).toInt()) {
+                        "Mô phỏng phản xạ chưa đủ kênh hoặc độ dài; không xuất tệp chất lượng thấp hơn."
+                    }
+                }
                 currentCoroutineContext().ensureActive()
 
                 // Query actual native latency, and drain the SDK's real effect state.

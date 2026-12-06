@@ -25,7 +25,7 @@ CLASSES = {
     "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,
     "EnvironmentRealtimeOutputTest": 2,
-    "EnvironmentDryParityTest": 1,
+    "EnvironmentDryParityTest": 2,
     "SpatialExportEncodingTest": 1,
     "AudioAnalyzerIntegrationTest": 1,
 }

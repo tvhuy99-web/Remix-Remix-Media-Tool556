@@ -16,7 +16,8 @@ import org.junit.runner.RunWith
 /** Compare static direct-only native Float32, not hardware output or stochastic IRs. */
 @RunWith(AndroidJUnit4::class)
 class EnvironmentDryParityTest {
-    private fun render(slots: Int, index: Int, lazy: Int, signal: FloatArray): FloatArray {
+    private fun render(slots: Int, index: Int, lazy: Int, signal: FloatArray,
+                       tier: EnvironmentQualityTier = EnvironmentQualityTier.HIGH_FIDELITY): FloatArray {
         val frames = 512
         val device = EnvironmentAudioPlayer.PlacedAudioDevice("fixture",index,"Speaker",
             1.2f,1.8f,1.4f,File("unused"),signal.size.toLong(),gain=.6f,radiusM=.3f)
@@ -25,11 +26,11 @@ class EnvironmentDryParityTest {
         val sources = (0 until slots).map {
             if(it == index) src else src.copy(index=it,active=false,gain=0f)
         }
-        val options = EnvironmentSimulationOptions(qualityTier=EnvironmentQualityTier.HIGH_FIDELITY,
+        val options = EnvironmentSimulationOptions(qualityTier=tier,
             enableReflections=false,enableOcclusion=false,enableTransmission=false,enableAirAbsorption=false)
         val bridge = checkNotNull(SteamAudioEnvironmentBridge.create(
-            sampleRate=48_000,frameSize=frames,maxSources=slots,maxOrder=2,maxDurationSec=2.5f,
-            sofaPath=HrtfSelection.STEAM_DEFAULT,lazyMusicSlots=lazy))
+            sampleRate=48_000,frameSize=frames,maxSources=slots,maxOrder=tier.reflectionCapacityOrder,maxDurationSec=2.5f,
+            sofaPath=HrtfSelection.STEAM_DEFAULT,lazyMusicSlots=lazy,qualityTier=tier))
         bridge.use {
             assertTrue(it.prepareSourceReflection(index))
             assertTrue(it.applyConfig(AcousticEnvironmentConfig(room=room,sources=sources,
@@ -60,6 +61,19 @@ class EnvironmentDryParityTest {
             putString("spatial_quality","environment_dry_live_vs_compact=$diff")
         })
         assertTrue("Dry output mismatch: $diff",diff.relativeRmsError <= .02)
+        assertTrue(abs(diff.levelDeltaDb)<=.15 && abs(diff.ildDeltaDb)<=.15 && diff.correlation>=.999)
+    }
+
+    @Test fun ultraDoesNotChangeTheDirectHrtfOrPropagationPath() {
+        val random = Random(882)
+        val signal = FloatArray(512*8) { (random.nextFloat()-.5f)*.08f }
+        val high = render(1,0,0,signal,EnvironmentQualityTier.HIGH_FIDELITY)
+        val ultra = render(1,0,0,signal,EnvironmentQualityTier.ULTRA_OFFLINE)
+        val diff = SpatialQualityMetrics.compare(high,ultra)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("spatial_quality", "hoa3_dry_vs_hoa2=$diff")
+        })
+        assertTrue("Direct sound changed with HOA capacity: $diff", diff.relativeRmsError <= .02)
         assertTrue(abs(diff.levelDeltaDb)<=.15 && abs(diff.ildDeltaDb)<=.15 && diff.correlation>=.999)
     }
 }

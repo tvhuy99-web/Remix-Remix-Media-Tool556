@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.aistudio.mediatool.core.spatial.*
 import com.aistudio.mediatool.core.spatial.environment.SteamAudioEnvironmentBridge
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentQualityTier
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
@@ -33,9 +34,16 @@ class HrtfSofaFixtureTest {
         }
         RealtimeSpatialBridge.createSession(48_000, sofaPath = file.absolutePath).use { assertTrue(it.isSofaLoaded()) }
         RealtimeSpatialBridge.createMultiSession(48_000, 2, sofaPath = file.absolutePath).use { assertTrue(it.isSofaLoaded()) }
-        checkNotNull(SteamAudioEnvironmentBridge.create(sofaPath = file.absolutePath)).use { assertTrue(it.isOpen) }
+        checkNotNull(SteamAudioEnvironmentBridge.create(maxSources = 1, sofaPath = file.absolutePath,
+            qualityTier = EnvironmentQualityTier.ULTRA_OFFLINE)).use {
+            assertTrue(it.isOpen)
+            assertTrue(it.isFullConvolution())
+            val field = checkNotNull(it.readAmbisonicsDiagnostics())
+            assertEquals(3, field.activeOrder)
+            assertEquals(16, field.capacityChannels)
+        }
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
-            putString("spatial_quality", "SOFA sha256=${SofaFileChecks.sha256(file)}; 14 directions; all three engines admitted")
+            putString("spatial_quality", "SOFA sha256=${SofaFileChecks.sha256(file)}; 14 directions; orders 1-3; all three engines admitted")
         })
     }
 }

@@ -31,7 +31,7 @@ class EnvironmentRenderBudgetTest {
         for (tier in EnvironmentQualityTier.entries) {
             val beforePss = Debug.getPss()
             val bridge = checkNotNull(SteamAudioEnvironmentBridge.create(
-                sampleRate = rate, frameSize = frames, maxSources = 6, maxOrder = 2,
+                sampleRate = rate, frameSize = frames, maxSources = 6, maxOrder = tier.reflectionCapacityOrder,
                 maxDurationSec = 2.5f, sofaPath = HrtfSelection.STEAM_DEFAULT, qualityTier = tier,
             ))
             bridge.use {
@@ -41,6 +41,10 @@ class EnvironmentRenderBudgetTest {
                     sources = sources,
                     options = EnvironmentSimulationOptions(qualityTier = tier),
                 ), runSync = true))
+                val field = checkNotNull(bridge.readAmbisonicsDiagnostics())
+                assertEquals(tier.ambisonicsOrder, field.activeOrder)
+                assertEquals(tier.reflectionCapacityChannels, field.capacityChannels)
+                assertEquals(tier.ambisonicsChannels, field.simulatedChannels)
                 bridge.resetAudioState()
                 val input = FloatArray(6 * frames)
                 val output = FloatArray(frames * 2)
@@ -69,7 +73,7 @@ class EnvironmentRenderBudgetTest {
                 fun pct(p: Double) = sorted[(ceil(p * sorted.size).toInt()-1).coerceIn(0, sorted.lastIndex)] / 1e6
                 val misses = times.count { it > budget }
                 val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else -1
-                val message = "tier=${tier.name},full_convolution=${bridge.isFullConvolution()},sources=6,blocks=${times.size},p50_ms=${pct(.50)},p95_ms=${pct(.95)},p99_ms=${pct(.99)},max_ms=${sorted.last()/1e6},deadline_ms=${budget/1e6},misses=$misses,pss_before_kib=$beforePss,pss_live_kib=${Debug.getPss()},thermal=$thermal,peak=$peak"
+                val message = "tier=${tier.name},full_convolution=${bridge.isFullConvolution()},order=${field.activeOrder},ir_channels=${field.simulatedChannels},capacity_channels=${field.capacityChannels},sources=6,blocks=${times.size},p50_ms=${pct(.50)},p95_ms=${pct(.95)},p99_ms=${pct(.99)},max_ms=${sorted.last()/1e6},deadline_ms=${budget/1e6},misses=$misses,pss_before_kib=$beforePss,pss_live_kib=${Debug.getPss()},thermal=$thermal,peak=$peak"
                 InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("spatial_quality", message) })
             }
         }

@@ -30,9 +30,9 @@ class SteamAudioEnvironmentBridge private constructor(
         get() = handleRef.get() != 0L
 
     fun applyConfig(config: AcousticEnvironmentConfig, runSync: Boolean = false): Boolean {
-        return lifetime.read {
+        return lifetime.write {
             val h = handleRef.get()
-            if (h == 0L) return false
+            if (h == 0L || !updateSimulationOptions(config.options)) return false
 
             val safeRoom = config.room.sanitized()
             val ok = nativeSetRoomGeometry(
@@ -49,8 +49,6 @@ class SteamAudioEnvironmentBridge private constructor(
             config.sources.take(maxSources).forEach { src ->
                 updateSource(src.clampedTo(safeRoom))
             }
-            updateSimulationOptions(config.options)
-
             if (runSync) {
                 nativeRunSimulationSync(h)
             }
@@ -107,10 +105,9 @@ class SteamAudioEnvironmentBridge private constructor(
         }
     }
 
-    fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
-        lifetime.read {
+    fun updateSimulationOptions(options: EnvironmentSimulationOptions): Boolean = lifetime.write {
             val h = handleRef.get()
-            if (h == 0L) return
+            if (h == 0L) return false
             val q = options.qualityTier
             nativeSetQuality(
                 handle = h,
@@ -128,8 +125,13 @@ class SteamAudioEnvironmentBridge private constructor(
                 enableTransmission = options.enableTransmission,
                 enableAirAbsorption = options.enableAirAbsorption,
                 enableReflections = options.enableReflections,
+                fullConvolution = q.fullConvolution,
             )
-        }
+    }
+
+    fun isFullConvolution(): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && nativeIsFullConvolution(h)
     }
 
     fun setSofaHrtf(sofaFilePath: String?): Boolean {
@@ -313,6 +315,7 @@ class SteamAudioEnvironmentBridge private constructor(
         maxDurationSec: Float,
         sofaPath: String?,
         lazyMusicSlots: Int,
+        fullConvolution: Boolean,
     ): Long
 
     private external fun nativeDestroy(handle: Long)
@@ -367,7 +370,10 @@ class SteamAudioEnvironmentBridge private constructor(
         enableTransmission: Boolean,
         enableAirAbsorption: Boolean,
         enableReflections: Boolean,
-    )
+        fullConvolution: Boolean,
+    ): Boolean
+
+    private external fun nativeIsFullConvolution(handle: Long): Boolean
 
     private external fun nativeSetSofaHrtf(handle: Long, sofaPath: String?): Boolean
 
@@ -436,18 +442,23 @@ class SteamAudioEnvironmentBridge private constructor(
             maxDurationSec: Float = 2.5f,
             sofaPath: String? = null,
             lazyMusicSlots: Int = 0,
+            qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
         ): SteamAudioEnvironmentBridge? {
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = HrtfSelection.withPinned(sofaPath) {
                 MediaResourceManager.createNativeSession {
                     bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec,
-                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots)
+                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots, qualityTier.fullConvolution)
                 }
             }
             if (handle == 0L) return null
             bridge.handleRef.set(handle)
             bridge.resourceLease = MediaResourceManager.registerNativeSession()
+            if (!bridge.updateSimulationOptions(EnvironmentSimulationOptions(qualityTier = qualityTier))) {
+                bridge.close()
+                return null
+            }
             return bridge
         }
     }

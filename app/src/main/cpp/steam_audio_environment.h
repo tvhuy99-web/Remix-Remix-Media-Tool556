@@ -202,7 +202,8 @@ public:
         float maxDurationSec,
         const char* sofaFilePath,
         std::string& errorOut,
-        int lazyMusicSlots = 0
+        int lazyMusicSlots = 0,
+        bool fullConvolution = false
     ) {
         shutdown();
 
@@ -246,7 +247,8 @@ public:
             IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS
         );
         simSettings.sceneType = IPL_SCENETYPE_DEFAULT;
-        simSettings.reflectionType = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        reflectionType_ = fullConvolution ? IPL_REFLECTIONEFFECTTYPE_CONVOLUTION : IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        simSettings.reflectionType = reflectionType_;
         simSettings.maxNumOcclusionSamples = 64;
         simSettings.maxNumRays = 4096;
         simSettings.numDiffuseSamples = 32;
@@ -257,6 +259,7 @@ public:
         simSettings.samplingRate = sampleRate_;
         simSettings.frameSize = frameSize_;
 
+        simulationSettings_ = simSettings;
         err = iplSimulatorCreate(context_, &simSettings, &simulator_);
         if (err != IPL_STATUS_SUCCESS || !simulator_) {
             errorOut = "Không khởi tạo được Steam Audio IPLSimulator";
@@ -565,7 +568,18 @@ public:
         workerCv_.notify_one();
     }
 
-    void setQualitySettings(const QualitySettings& q) {
+    bool setQualitySettings(const QualitySettings& q, bool fullConvolution) {
+        const auto requested = fullConvolution ? IPL_REFLECTIONEFFECTTYPE_CONVOLUTION : IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        // Capacity checks are explicit: do not label a clamped configuration Ultra.
+        if (!initialized_ || q.ambisonicsOrder > maxOrder_ || q.durationSec > maxDurationSec_) return false;
+        if (requested != reflectionType_) return switchReflectionType(requested, q);
+        updateQualitySettings(q);
+        return true;
+    }
+
+    bool isFullConvolution() const { return reflectionType_ == IPL_REFLECTIONEFFECTTYPE_CONVOLUTION; }
+
+    void updateQualitySettings(const QualitySettings& q) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             const QualitySettings previous = quality_;
@@ -962,6 +976,121 @@ public:
     int numSources() const { return numSources_; }
 
 private:
+    // Switch only after the old engine's DSP and PCM FIFOs have drained.
+    // Keep the old simulator and effects until all candidate allocations AND
+    // the first reflection simulation succeed. Existing source slots, direct
+    // effects, HRTF, EQ and room geometry are retained.
+    bool switchReflectionType(IPLReflectionEffectType requested, const QualitySettings& q) {
+        std::lock_guard<std::mutex> preparationLock(reflectionPreparationMutex_);
+        std::lock_guard<std::mutex> simLock(simRunMutex_);
+        std::lock_guard<std::mutex> audioLock(audioMutex_);
+        if (!initialized_ || !scene_ || tailPending_ || inputFifoFill_ > 0 ||
+            outputFifoReadPos_ < outputFifo_.size()) return false;
+
+        auto settings = simulationSettings_;
+        settings.reflectionType = requested;
+        IPLSimulator next = nullptr;
+        if (iplSimulatorCreate(context_, &settings, &next) != IPL_STATUS_SUCCESS || !next) {
+            if (next) iplSimulatorRelease(&next);
+            return false;
+        }
+        std::vector<IPLSource> stagedSources(sources_.size(), nullptr);
+        std::vector<IPLReflectionEffect> stagedEffects(sources_.size(), nullptr);
+        std::vector<bool> stagedRegistered(sources_.size(), false);
+        auto dispose = [](IPLSimulator& sim, std::vector<IPLSource>& src,
+                          std::vector<IPLReflectionEffect>& effects, const std::vector<bool>& registered) {
+            for (size_t i = 0; i < src.size(); ++i) {
+                if (src[i] && registered[i]) iplSourceRemove(src[i], sim);
+                if (src[i]) iplSourceRelease(&src[i]);
+                if (effects[i]) iplReflectionEffectRelease(&effects[i]);
+            }
+            if (sim) iplSimulatorRelease(&sim);
+        };
+        IPLSourceSettings sourceSettings{};
+        sourceSettings.flags = static_cast<IPLSimulationFlags>(
+            IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS);
+        for (size_t i = 0; i < sources_.size(); ++i) {
+            if (iplSourceCreate(next, &sourceSettings, &stagedSources[i]) != IPL_STATUS_SUCCESS ||
+                !stagedSources[i] || (sources_[i].reflectionEffect &&
+                    !createReflectionEffect(stagedEffects[i], requested))) {
+                dispose(next, stagedSources, stagedEffects, stagedRegistered);
+                return false;
+            }
+        }
+        iplSimulatorSetScene(next, scene_);
+        iplSimulatorCommit(next);
+
+        QualitySettings previous{};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            previous = quality_;
+        }
+        const auto previousType = reflectionType_;
+        const bool previousReset = reflectionResetPending_.load(std::memory_order_acquire);
+        std::vector<IPLSimulationOutputs> oldOutputs(sources_.size());
+        std::vector<SourceTelemetry> oldTelemetry;
+        {
+            std::lock_guard<std::mutex> outLock(outputsMutex_);
+            oldTelemetry = telemetry_;
+            for (size_t i = 0; i < sources_.size(); ++i) {
+                oldOutputs[i] = sources_[i].latestOutputs;
+                sources_[i].latestOutputs = IPLSimulationOutputs{};
+            }
+        }
+        // Swap handles; staged vectors now own the OLD resources.
+        std::swap(simulator_, next);
+        for (size_t i = 0; i < sources_.size(); ++i) {
+            auto& slot = sources_[i];
+            std::swap(slot.simSource, stagedSources[i]);
+            std::swap(slot.reflectionEffect, stagedEffects[i]);
+            stagedRegistered[i] = slot.simRegistered;
+            slot.simRegistered = false;
+        }
+        reflectionType_ = requested;
+        updateQualitySettings(q);
+        rebuildSceneAndSimulateLocked(false, true);
+
+        bool valid = true;
+        if (q.enableReflections) {
+            std::lock_guard<std::mutex> outLock(outputsMutex_);
+            for (const auto& slot : sources_) {
+                if (slot.simRegistered && (!slot.reflectionEffect || !slot.latestOutputs.reflections.ir)) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid) {
+            // Restore all old handles and the old simulator-owned IR references.
+            std::swap(simulator_, next);
+            for (size_t i = 0; i < sources_.size(); ++i) {
+                auto& slot = sources_[i];
+                std::swap(slot.simSource, stagedSources[i]);
+                std::swap(slot.reflectionEffect, stagedEffects[i]);
+                const bool currentRegistered = slot.simRegistered;
+                slot.simRegistered = stagedRegistered[i];
+                stagedRegistered[i] = currentRegistered;
+            }
+            reflectionType_ = previousType;
+            updateQualitySettings(previous);
+            reflectionResetPending_.store(previousReset, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> outLock(outputsMutex_);
+                telemetry_ = oldTelemetry;
+                for (size_t i = 0; i < sources_.size(); ++i) sources_[i].latestOutputs = oldOutputs[i];
+            }
+            dispose(next, stagedSources, stagedEffects, stagedRegistered);
+            return false;
+        }
+        simulationSettings_ = settings;
+        // All old tails were drained. Reset only the shared reflection decoder.
+        if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+        decodeTail_ = false;
+        reflectionResetPending_.store(false, std::memory_order_release);
+        dispose(next, stagedSources, stagedEffects, stagedRegistered);
+        return true;
+    }
+
     void runTimedDirectSimulation() {
         const auto start = std::chrono::steady_clock::now();
         iplSimulatorRunDirect(simulator_);
@@ -979,8 +1108,12 @@ private:
     }
 
     bool createReflectionEffect(IPLReflectionEffect& effect) {
+        return createReflectionEffect(effect, reflectionType_);
+    }
+
+    bool createReflectionEffect(IPLReflectionEffect& effect, IPLReflectionEffectType type) {
         IPLReflectionEffectSettings settings{};
-        settings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        settings.type = type;
         settings.irSize = maxIrSamples_;
         settings.numChannels = maxAmbisonicChannels_;
         const auto status = iplReflectionEffectCreate(context_, &audioSettings_, &settings, &effect);
@@ -1214,7 +1347,7 @@ private:
                 }
                 if (reflectInput) {
                     IPLReflectionEffectParams reflParams = simOut.reflections;
-                    reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+                    reflParams.type = reflectionType_;
                     reflParams.numChannels = activeAmbiCh;
                     reflParams.irSize = std::min(maxIrSamples_,
                         static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
@@ -1641,6 +1774,8 @@ private:
     IPLScene scene_ = nullptr;
     IPLStaticMesh staticMesh_ = nullptr;
     IPLSimulator simulator_ = nullptr;
+    IPLSimulationSettings simulationSettings_{};
+    IPLReflectionEffectType reflectionType_ = IPL_REFLECTIONEFFECTTYPE_HYBRID;
     IPLAmbisonicsDecodeEffect ambiDecodeEffect_ = nullptr;
 
     bool buffersAllocated_ = false;

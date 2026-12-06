@@ -53,7 +53,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jint maxOrder,
     jfloat maxDurationSec,
     jstring sofaPath,
-    jint lazyMusicSlots
+    jint lazyMusicSlots,
+    jboolean fullConvolution
 ) {
     auto session = std::unique_ptr<EnvJniSession>(new (std::nothrow) EnvJniSession());
     if (!session) return 0L;
@@ -76,7 +77,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
         static_cast<float>(maxDurationSec),
         sofaStr.empty() ? nullptr : sofaStr.c_str(),
         errorOut,
-        std::max(0, std::min(static_cast<int>(maxSources), static_cast<int>(lazyMusicSlots)))
+        std::max(0, std::min(static_cast<int>(maxSources), static_cast<int>(lazyMusicSlots))),
+        fullConvolution == JNI_TRUE
     );
     if (!ok) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SteamAudioEnvironmentEngine init failed: %s", errorOut.c_str());
@@ -259,7 +261,7 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     session->engine.setSourceSpec(static_cast<int>(sourceIndex), spec);
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeSetQuality(
     JNIEnv* /* env */,
     jobject /* thiz */,
@@ -277,10 +279,11 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jboolean enableOcclusion,
     jboolean enableTransmission,
     jboolean enableAirAbsorption,
-    jboolean enableReflections
+    jboolean enableReflections,
+    jboolean fullConvolution
 ) {
     auto* session = fromHandle(handle);
-    if (!session) return;
+    if (!session) return JNI_FALSE;
     mediatool_env::QualitySettings q{};
     q.numRays = static_cast<int>(numRays);
     q.numBounces = static_cast<int>(numBounces);
@@ -296,7 +299,13 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     q.enableTransmission = (enableTransmission == JNI_TRUE);
     q.enableAirAbsorption = (enableAirAbsorption == JNI_TRUE);
     q.enableReflections = (enableReflections == JNI_TRUE);
-    session->engine.setQualitySettings(q);
+    return session->engine.setQualitySettings(q, fullConvolution == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeIsFullConvolution(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session && session->engine.isFullConvolution() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

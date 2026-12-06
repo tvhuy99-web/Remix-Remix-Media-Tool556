@@ -73,6 +73,7 @@ object EnvironmentAudioExporter {
                 maxOrder = 2,
                 maxDurationSec = 2.5f, // same supported IR capacity as the live engine
                 sofaPath = sofaHrtfPath,
+                qualityTier = simulationOptions.qualityTier,
             ) ?: error("Không khởi tạo được Steam Audio/HRTF đã chọn để xuất tệp.")
 
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {

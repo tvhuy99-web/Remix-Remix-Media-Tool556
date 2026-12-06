@@ -268,6 +268,7 @@ enum class EnvironmentQualityTier(
     val numTransmissionRays: Int,
     val hybridTransitionSec: Float,
     val hybridOverlap: Float,
+    val fullConvolution: Boolean = false,
 ) {
     MOBILE_BALANCED(
         numRays = 1024,
@@ -289,6 +290,7 @@ enum class EnvironmentQualityTier(
         hybridTransitionSec = 0.8f,
         hybridOverlap = 0.25f,
     ),
+    // Retain the enum key for compatibility; Ultra now works live as well.
     ULTRA_OFFLINE(
         numRays = 4096,
         numBounces = 12,
@@ -298,6 +300,7 @@ enum class EnvironmentQualityTier(
         numTransmissionRays = 4,
         hybridTransitionSec = 1.2f,
         hybridOverlap = 0.25f,
+        fullConvolution = true,
     ),
 }
 

@@ -248,6 +248,8 @@ class EnvironmentAudioPlayer(
     private var footstepPreparing = false // guarded by sfxLock
     private var worldPreparing = false
     private val hardStopRequested = AtomicBoolean(false)
+    private val qualityChanging = AtomicBoolean(false)
+    private val renderIdle = AtomicBoolean(false)
 
     private val _placedDevices = MutableStateFlow<List<PlacedAudioDevice>>(emptyList())
     val placedDevices: StateFlow<List<PlacedAudioDevice>> = _placedDevices.asStateFlow()
@@ -332,7 +334,7 @@ class EnvironmentAudioPlayer(
     }
 
     private fun resumeMusicPlayback() = synchronized(focusLock) {
-        if (requestPlaybackAudioFocus()) {
+        if (!qualityChanging.get() && requestPlaybackAudioFocus()) {
             outputNeedsUserResume = false
             _playbackError.value = null
             globalPlaying.set(true)
@@ -482,8 +484,9 @@ class EnvironmentAudioPlayer(
         seqCounter: AtomicLong,
         isFootstep: Boolean,
     ) {
-        if (released.get() || outputNeedsUserResume || hardStopRequested.get() || !requestPlaybackAudioFocus()) return
+        if (released.get() || qualityChanging.get() || outputNeedsUserResume || hardStopRequested.get() || !requestPlaybackAudioFocus()) return
         val seq = synchronized(sfxLock) {
+            if (qualityChanging.get()) return
             if (isFootstep) footstepPreparing = true else worldPreparing = true
             seqCounter.incrementAndGet()
         }
@@ -622,14 +625,86 @@ class EnvironmentAudioPlayer(
         devices.forEach { pushSourceToBridgeLocked(it) }
     }
 
+    @Volatile private var pendingListenerPose: ListenerPose? = null
+
     fun updateListenerPose(pose: ListenerPose) {
-        bridge?.updateListenerPose(pose.clampedTo(roomDims()))
+        val safe = pose.clampedTo(roomDims())
+        if (qualityChanging.get()) {
+            pendingListenerPose = safe
+            return
+        }
+        bridge?.updateListenerPose(safe)
     }
 
+    // Mix-only changes remain lightweight. Tier changes must drain the old engine.
     fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
         val sanitized = EnvironmentMixPolicy.options(options)
+        check(!qualityChanging.get() && sanitized.qualityTier == simulationOptions.qualityTier)
+        check(bridge?.updateSimulationOptions(sanitized) == true)
         simulationOptions = sanitized
-        bridge?.updateSimulationOptions(sanitized)
+    }
+
+    private suspend fun awaitIdle() {
+        val start = android.os.SystemClock.elapsedRealtime()
+        while (!renderIdle.get()) {
+            currentCoroutineContext().ensureActive()
+            check(!released.get() && playbackJob?.isActive == true) { "Môi trường 3D đã đóng." }
+            check(android.os.SystemClock.elapsedRealtime() - start < 35_000L) {
+                "Chưa xả hết âm thanh cũ. Hãy thử lại."
+            }
+            delay(10)
+        }
+        check(!released.get()) { "Môi trường 3D đã đóng." }
+    }
+
+    /** Pauses without resetting any source cursors or discarding the old tail. */
+    suspend fun changeQuality(options: EnvironmentSimulationOptions) = withContext(Dispatchers.IO) {
+        importMutex.withLock {
+            check(!released.get() && qualityChanging.compareAndSet(false, true)) { "Đang xử lý môi trường 3D." }
+            try {
+                val next = EnvironmentMixPolicy.options(options)
+                val old = simulationOptions
+                if (next == old) return@withLock
+                if (old.qualityTier.fullConvolution != next.qualityTier.fullConvolution) {
+                    EnvironmentQualityAdmission.requireSwitchMemory(appContext, next.qualityTier, TOTAL_BRIDGE_SOURCES)
+                }
+                pauseAll()
+                awaitIdle()
+                val engine = checkNotNull(bridge)
+                check(engine.updateSimulationOptions(next)) {
+                    "Không thể chuẩn bị chất lượng đã chọn. Cấu hình trước đó được giữ nguyên."
+                }
+                engine.runSimulationSync()
+                simulationOptions = next
+                check(engine.isFullConvolution() == next.qualityTier.fullConvolution)
+                DiagnosticLogger.info("EnvironmentAudioPlayer", "quality_applied", fields = mapOf(
+                    "tier" to next.qualityTier.name, "full_convolution" to next.qualityTier.fullConvolution,
+                ))
+            } finally {
+                qualityChanging.set(false)
+                pendingListenerPose?.let { pose ->
+                    pendingListenerPose = null
+                    if (!released.get()) bridge?.updateListenerPose(pose)
+                }
+            }
+        }
+    }
+
+    /** Offline Ultra must not compete with an active Ultra render loop. */
+    suspend fun pauseForUltraExport() = withContext(Dispatchers.IO) {
+        importMutex.withLock {
+            check(!released.get() && qualityChanging.compareAndSet(false, true))
+            try {
+                pauseAll()
+                awaitIdle()
+            } finally {
+                qualityChanging.set(false)
+                pendingListenerPose?.let { pose ->
+                    pendingListenerPose = null
+                    if (!released.get()) bridge?.updateListenerPose(pose)
+                }
+            }
+        }
     }
 
     suspend fun addDeviceFromFile(
@@ -944,6 +1019,7 @@ class EnvironmentAudioPlayer(
     }
 
     fun toggleDevicePlayback(deviceId: String): PlacedAudioDevice? {
+        if (qualityChanging.get()) return null
         val updated = updateDeviceOrGroup(deviceId) { target, item ->
             if (!target.isPlaying && deviceCursorFrames[item.slotIndex].get() >= item.totalFrames) {
                 pendingSeekFrames[item.slotIndex].set(0L)
@@ -1125,6 +1201,7 @@ class EnvironmentAudioPlayer(
     }
 
     fun toggleAllPlayback(): Boolean {
+        if (qualityChanging.get()) return false
         val next = !globalPlaying.get()
         if (next) {
             synchronized(deviceLock) {
@@ -1156,11 +1233,13 @@ class EnvironmentAudioPlayer(
     }
 
     fun readDeviceTelemetry(deviceId: String): SourceAcousticTelemetry? {
+        if (qualityChanging.get()) return null
         val slot = synchronized(deviceLock) { devices.firstOrNull { it.id == deviceId }?.slotIndex } ?: return null
         return bridge?.readSourceTelemetry(slot)
     }
 
     fun readAverageRt60Seconds(): Float? {
+        if (qualityChanging.get()) return null
         val b = bridge ?: return null
         val activeSlot = synchronized(deviceLock) { devices.firstOrNull()?.slotIndex } ?: SLOT_SFX_FOOTSTEP
         return b.readSourceTelemetry(activeSlot)?.averageRt60Seconds?.takeIf { it > 0.01f }
@@ -1238,6 +1317,11 @@ class EnvironmentAudioPlayer(
         try {
             while (scope.isActive && !released.get()) {
               try {
+                if (qualityChanging.get() && renderIdle.get() && !hardStopRequested.get()) {
+                    Thread.sleep(5)
+                    continue
+                }
+                renderIdle.set(false)
                 if (hardStopRequested.getAndSet(false)) {
                     synchronized(sfxLock) {
                         footstepTriggerSeq.incrementAndGet(); worldTriggerSeq.incrementAndGet()
@@ -1268,7 +1352,10 @@ class EnvironmentAudioPlayer(
                         resetOutput()
                     }
                     val preparingSfx = synchronized(sfxLock) { footstepPreparing || worldPreparing }
-                    if (!globalPlaying.get() && !preparingSfx) abandonPlaybackAudioFocus()
+                    if (!globalPlaying.get() && !preparingSfx) {
+                        abandonPlaybackAudioFocus()
+                        renderIdle.set(true)
+                    }
                     Thread.sleep(5)
                     continue
                 }
@@ -1422,6 +1509,7 @@ class EnvironmentAudioPlayer(
               }
             }
         } finally {
+            renderIdle.set(false)
             resetOutput()
         }
     }

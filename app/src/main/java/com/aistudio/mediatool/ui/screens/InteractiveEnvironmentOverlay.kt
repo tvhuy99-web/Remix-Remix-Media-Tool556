@@ -133,8 +133,7 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     MOVEMENT_MODE("Kiểu di chuyển"),
     HEAD_TRACKING("Xoay theo điện thoại"),
     RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
-    LIVE_QUALITY("Chất lượng nghe trực tiếp"),
-    EXPORT_QUALITY("Chất lượng xuất tệp"),
+    LIVE_QUALITY("Chất lượng âm thanh"),
 }
 
 private enum class SaveMenuOption(val labelVi: String) {
@@ -302,7 +301,7 @@ fun InteractiveEnvironmentOverlay(
     var focusedEnvSettingIdx by remember { mutableIntStateOf(0) }
     var deleteConfirmArmedForId by remember { mutableStateOf<String?>(null) }
     var liveSimOptions by remember { mutableStateOf(EnvironmentSimulationOptions()) }
-    var exportQualityTier by remember { mutableStateOf(EnvironmentQualityTier.HIGH_FIDELITY) }
+    var isSwitchingQuality by remember { mutableStateOf(false) }
     var moveRelativeToFacing by remember { mutableStateOf(false) }
     var headTrackingEnabled by remember { mutableStateOf(false) }
     val headOrientationRef = remember { HeadOrientationRef() }
@@ -584,20 +583,21 @@ fun InteractiveEnvironmentOverlay(
 
     fun startExportWithName(customName: String?) {
         showSaveDialog = false
-        if (isExporting || exportJob?.isCompleted == false) return
+        if (isSwitchingQuality || isExporting || exportJob?.isCompleted == false) return
         exportStopping = false
         isExporting = true
         exportProgress = 0f
         speak("Đang lưu.")
         exportJob = scope.launch {
             try {
+                if (liveSimOptions.qualityTier.fullConvolution) player.pauseForUltraExport()
                 val result = EnvironmentAudioExporter.exportFromListenerPose(
                     context = context,
                     preset = safePreset,
                     listenerPose = effectiveListenerPose(),
                     devices = placedDevices,
                     customFileName = customName,
-                    simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
+                    simulationOptions = liveSimOptions,
                     sofaHrtfPath = sofaHrtfPath,
                     headphoneEq = headphoneEq,
                     exportFormat = exportFormat,
@@ -711,25 +711,15 @@ fun InteractiveEnvironmentOverlay(
             }
         EnvironmentSettingItem.RECENTER_HEAD_TRACKING ->
             if (headTrackingEnabled) "Căn giữa lại góc xoay: Sẵn sàng" else "Căn giữa lại góc xoay: Cần bật xoay theo điện thoại"
-        EnvironmentSettingItem.LIVE_QUALITY -> {
-            val label = if (liveSimOptions.qualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
-                "Chi tiết cao"
-            } else {
-                "Cân bằng, nhẹ pin"
-            }
-            "Chất lượng nghe trực tiếp: $label"
-        }
-        EnvironmentSettingItem.EXPORT_QUALITY -> {
-            val label = if (exportQualityTier == EnvironmentQualityTier.ULTRA_OFFLINE) {
-                "Tối đa Offline"
-            } else {
-                "Cao"
-            }
-            "Chất lượng xuất tệp: $label"
+        EnvironmentSettingItem.LIVE_QUALITY -> "Chất lượng âm thanh: " + when (liveSimOptions.qualityTier) {
+            EnvironmentQualityTier.MOBILE_BALANCED -> "Cân bằng"
+            EnvironmentQualityTier.HIGH_FIDELITY -> "Chi tiết cao"
+            EnvironmentQualityTier.ULTRA_OFFLINE -> "Ultra"
         }
     }
 
     fun handleEnvSettingAdjust(item: EnvironmentSettingItem, isUp: Boolean) {
+        if (isSwitchingQuality || isExporting) return
         val sign = if (isUp) 1f else -1f
         when (item) {
             EnvironmentSettingItem.REFLECTIONS_MIX -> {
@@ -791,27 +781,32 @@ fun InteractiveEnvironmentOverlay(
                 }
             }
             EnvironmentSettingItem.LIVE_QUALITY -> {
-                val nextTier = if (liveSimOptions.qualityTier == EnvironmentQualityTier.MOBILE_BALANCED) {
-                    EnvironmentQualityTier.HIGH_FIDELITY
-                } else {
-                    EnvironmentQualityTier.MOBILE_BALANCED
+                if (isLoadingDevice) {
+                    speak("Đang nạp loa. Hãy thử lại.")
+                    return
                 }
+                val tiers = EnvironmentQualityTier.entries
+                val nextTier = tiers[(liveSimOptions.qualityTier.ordinal + if (isUp) 1 else tiers.size - 1) % tiers.size]
                 val nextOpts = liveSimOptions.copy(qualityTier = nextTier)
-                liveSimOptions = nextOpts
-                player.updateSimulationOptions(nextOpts)
-                vibrate(25L, 140)
-                sfx.playAdjustTick(nextTier == EnvironmentQualityTier.HIGH_FIDELITY)
-                speak(describeEnvSetting(item))
-            }
-            EnvironmentSettingItem.EXPORT_QUALITY -> {
-                exportQualityTier = if (exportQualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
-                    EnvironmentQualityTier.ULTRA_OFFLINE
-                } else {
-                    EnvironmentQualityTier.HIGH_FIDELITY
+                isSwitchingQuality = true
+                speak("Đang chuẩn bị chất lượng âm thanh.")
+                scope.launch {
+                    try {
+                        player.changeQuality(nextOpts)
+                        liveSimOptions = nextOpts
+                        vibrate(25L, 140)
+                        sfx.playAdjustTick(isUp)
+                        speak(describeEnvSetting(item) + ". Nhấn phát để tiếp tục.")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        sfx.playLimitError()
+                        speak(error.message ?: "Không thể chuyển chất lượng.")
+                        Toast.makeText(context, error.message ?: "Không thể chuyển chất lượng.", Toast.LENGTH_LONG).show()
+                    } finally {
+                        isSwitchingQuality = false
+                    }
                 }
-                vibrate(25L, 140)
-                sfx.playAdjustTick(exportQualityTier == EnvironmentQualityTier.ULTRA_OFFLINE)
-                speak(describeEnvSetting(item))
             }
         }
     }
@@ -1315,8 +1310,7 @@ fun InteractiveEnvironmentOverlay(
                 if (currentItem == EnvironmentSettingItem.MOVEMENT_MODE ||
                     currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.RECENTER_HEAD_TRACKING ||
-                    currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
-                    currentItem == EnvironmentSettingItem.EXPORT_QUALITY
+                    currentItem == EnvironmentSettingItem.LIVE_QUALITY
                 ) {
                     handleEnvSettingAdjust(currentItem, isUp = true)
                 } else {
@@ -1653,10 +1647,11 @@ fun InteractiveEnvironmentOverlay(
     val maxTapMovePx = with(density) { 24.dp.toPx() }
 
     Dialog(
-        onDismissRequest = onExit,
+        onDismissRequest = { if (!isSwitchingQuality) onExit() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         BackHandler {
+            if (isSwitchingQuality) return@BackHandler
             if (touchExplorationEnabled && !showSaveDialog && !showGestureGuideDialog && !showStoragePermissionDialog && !isExporting) {
                 onExit()
             } else if (menuState != EnvironmentMenuState.ROOM) {
@@ -2094,6 +2089,16 @@ fun InteractiveEnvironmentOverlay(
                             },
                         ) { Text("Bộ chọn hệ thống") }
                     },
+                )
+            }
+
+            if (isSwitchingQuality) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+                    title = { Text("Đang chuẩn bị chất lượng âm thanh") },
+                    text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+                    confirmButton = {},
                 )
             }
 

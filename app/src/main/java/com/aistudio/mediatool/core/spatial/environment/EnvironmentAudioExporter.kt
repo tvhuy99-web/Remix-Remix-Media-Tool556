@@ -66,6 +66,9 @@ object EnvironmentAudioExporter {
             val maxFrames = audible.maxOf { it.totalFrames }
             SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f, MAX_TAIL_SECONDS + 1), "xuất môi trường 3D")
 
+            if (simulationOptions.qualityTier.fullConvolution) {
+                EnvironmentQualityAdmission.requireSwitchMemory(context, simulationOptions.qualityTier, audible.size)
+            }
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
                 frameSize = FRAME_SIZE,

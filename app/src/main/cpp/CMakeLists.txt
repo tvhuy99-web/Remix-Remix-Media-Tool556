@@ -69,6 +69,7 @@ add_library(
     multi_object_spatial_jni.cpp
     steam_audio_environment_jni.cpp
     sofa_validation_jni.cpp
+    hrtf_trial_jni.cpp
 )
 
 target_compile_definitions(

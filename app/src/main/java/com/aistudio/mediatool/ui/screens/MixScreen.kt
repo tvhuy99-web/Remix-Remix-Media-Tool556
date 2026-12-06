@@ -203,12 +203,22 @@ fun MixScreen(navController: NavController) {
         }
     }
 
+    fun applyBaseMedia(uri:Uri,name:String) {
+        previewJob?.cancel()
+        basePlayer?.release()
+        basePlayer=null
+        isBasePlaying=false
+        baseUriText=uri.toString()
+        baseName=name
+        hasOutput=false
+        outputPath=""
+    }
+
     LaunchedEffect(Unit) {
         RecentMediaBuffer.consumePendingHandoff(Route.Mix.path)?.let { entry ->
             runCatching { entry.contentUri(context) }.onSuccess { uri ->
                 isMixModeVideo = entry.isVideo
-                baseUriText = uri.toString()
-                baseName = entry.displayName
+                applyBaseMedia(uri,entry.displayName)
             }
         }
     }
@@ -216,15 +226,7 @@ fun MixScreen(navController: NavController) {
     val launcherBase = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
         if (uri != null) {
             DocumentUtils.persistReadPermission(context, uri)
-            baseUriText = uri.toString()
-            baseName = DocumentUtils.displayName(context, uri)
-            
-            // Release existing player so it reloads the new file
-            basePlayer?.release()
-            basePlayer = null
-            isBasePlaying = false
-            hasOutput = false
-            outputPath = ""
+            applyBaseMedia(uri,DocumentUtils.displayName(context,uri))
         }
     }
 
@@ -510,10 +512,10 @@ fun MixScreen(navController: NavController) {
             }
             RecentMediaQuickButton(
                 actionLabelPrefix = "Dùng bài vừa làm làm gốc",
+                enabled = !isProcessing,
                 onSelect = { uri, name ->
                     RecentMediaBuffer.latest.value?.let { isMixModeVideo = it.isVideo }
-                    baseUriText = uri.toString()
-                    baseName = name
+                    applyBaseMedia(uri,name)
                 },
             )
             

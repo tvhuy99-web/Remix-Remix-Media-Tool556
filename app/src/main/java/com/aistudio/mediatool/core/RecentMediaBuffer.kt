@@ -4,6 +4,10 @@ import android.content.Context
 import android.net.Uri
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.InputStream
+import java.io.FileOutputStream
+import java.util.UUID
+import android.os.StatFs
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -116,18 +120,8 @@ object RecentMediaBuffer {
 
         synchronized(ioLock) {
             runCatching {
-                val dir = File(appContext.filesDir, DIR_NAME).apply { mkdirs() }
-                val tmp = File(dir, "latest_tmp_${System.currentTimeMillis()}.$ext")
-                sourceFile.inputStream().use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                }
-                val target = File(dir, "latest.$ext")
-                dir.listFiles()?.forEach { existing ->
-                    if (existing != tmp && existing != target) existing.delete()
-                }
-                if (target.exists()) target.delete()
-                check(tmp.renameTo(target)) { "Không thể cập nhật bộ nhớ tạm" }
-                persistLocked(appContext, target, displayName, label, mime)
+                _latest.value?.takeIf { it.file == sourceFile && it.file.isFile } ?:
+                    publishSnapshot(appContext,ext,displayName,label,mime,sourceFile.length()) { sourceFile.inputStream() }
             }.getOrNull()
         }
     }
@@ -149,24 +143,82 @@ object RecentMediaBuffer {
 
         synchronized(ioLock) {
             runCatching {
-                val dir = File(appContext.filesDir, DIR_NAME).apply { mkdirs() }
-                val tmp = File(dir, "latest_tmp_${System.currentTimeMillis()}.$ext")
-                appContext.contentResolver.openInputStream(uri)?.use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                } ?: return@runCatching null
-                if (tmp.length() <= 0L) {
-                    tmp.delete()
-                    return@runCatching null
+                val current = _latest.value
+                if (current != null && current.file.isFile && current.contentUri(appContext) == uri) current
+                else publishSnapshot(appContext,ext,displayName,label,mimeType,
+                    runCatching { FileExportManager.contentLength(appContext,uri) }.getOrNull()?.takeIf { it > 0L }) {
+                    appContext.contentResolver.openInputStream(uri) ?: error("Không mở được tệp nguồn")
                 }
-                val target = File(dir, "latest.$ext")
-                dir.listFiles()?.forEach { existing ->
-                    if (existing != tmp && existing != target) existing.delete()
-                }
-                if (target.exists()) target.delete()
-                check(tmp.renameTo(target)) { "Không thể cập nhật bộ nhớ tạm" }
-                persistLocked(appContext, target, displayName, label, mimeType)
             }.getOrNull()
         }
+    }
+
+    /** Each generation has a unique URI. Never overwrite a file already handed
+     * to another tool. Keep the previous result until the new copy is committed. */
+    private fun publishSnapshot(context: Context, ext: String, name: String, label: String,
+                                mime: String, expected: Long?, open: () -> InputStream): RecentMediaEntry {
+        val dir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
+        val id = UUID.randomUUID().toString()
+        val tmp = File(dir,"latest_tmp_$id.$ext")
+        val target = File(dir,"latest_$id.$ext")
+        val reserve = 64L*1024*1024
+        fun checkFree(remaining:Long) {
+            val free = StatFs(dir.absolutePath).availableBytes
+            require(free >= reserve && remaining <= free-reserve) { "Không đủ dung lượng bộ nhớ tạm" }
+        }
+        var committed = false
+        try {
+            checkFree(expected ?: 0L)
+            open().buffered().use { input ->
+                FileOutputStream(tmp).use { output ->
+                    val buffer=ByteArray(128*1024)
+                    var copied=0L
+                    var nextCheck=8L*1024*1024
+                    while(true) {
+                        val count=input.read(buffer)
+                        if(count<0)break
+                        if(count==0)continue
+                        output.write(buffer,0,count)
+                        copied+=count
+                        if(copied>=nextCheck) {
+                            checkFree((expected?.minus(copied) ?: 0L).coerceAtLeast(0L))
+                            nextCheck=copied+8L*1024*1024
+                        }
+                    }
+                    require(copied>0 && (expected==null || copied==expected)) { "Bản sao media không hoàn chỉnh" }
+                    output.fd.sync()
+                }
+            }
+            check(tmp.renameTo(target)) { "Không thể cập nhật bộ nhớ tạm" }
+            val entry = persistLocked(context,target,name,label,mime)
+            committed=true
+            // Analysis A/B can retain an older generation until the screen exits.
+            runCatching {
+                dir.listFiles()?.forEach { existing ->
+                    if(existing!=target && existing.name.startsWith("latest")) MediaCachePins.deleteIfUnpinned(existing)
+                }
+            }
+            return entry
+        } finally {
+            tmp.delete()
+            if(!committed) target.delete()
+        }
+    }
+
+    internal fun retainForAnalysis(context:Context,uri:Uri):RecentMediaEntry? {
+        val entry=_latest.value ?: return null
+        if(uri!=Uri.fromFile(entry.file) && runCatching{entry.contentUri(context)}.getOrNull()!=uri) return null
+        MediaCachePins.pin(entry.file)
+        if(!entry.file.isFile) {
+            MediaCachePins.unpin(entry.file)
+            return null
+        }
+        return entry
+    }
+
+    internal fun releaseAnalysis(entry:RecentMediaEntry) {
+        MediaCachePins.unpin(entry.file)
+        if(_latest.value?.file!=entry.file) MediaCachePins.deleteIfUnpinned(entry.file)
     }
 
     fun stageHandoff(targetRoute: String, entry: RecentMediaEntry) {
@@ -203,13 +255,14 @@ object RecentMediaBuffer {
             mimeType = mimeType,
             updatedAtMs = now,
         )
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        val saved = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString("file_path", target.absolutePath)
             .putString("display_name", displayName)
             .putString("source_label", sourceLabel)
             .putString("mime_type", mimeType)
             .putLong("updated_at_ms", now)
-            .apply()
+            .commit()
+        check(saved) { "Không lưu được trạng thái bộ nhớ tạm" }
         _latest.value = entry
         return entry
     }

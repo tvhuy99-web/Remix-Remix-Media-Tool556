@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aistudio.mediatool.core.DocumentUtils
+import com.aistudio.mediatool.core.RecentMediaBuffer
+import com.aistudio.mediatool.core.RecentMediaEntry
 import com.aistudio.mediatool.core.analysis.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +34,18 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
     val state = _state.asStateFlow()
     private var job: Job? = null
     private var seeded = false
+    private var pinnedFirst: RecentMediaEntry? = null
+    private var pinnedSecond: RecentMediaEntry? = null
+
+    override fun onCleared() {
+        val pins = listOfNotNull(pinnedFirst,pinnedSecond)
+        pinnedFirst=null; pinnedSecond=null
+        val running=job
+        if(running!=null && !running.isCompleted) running.invokeOnCompletion {
+            pins.forEach(RecentMediaBuffer::releaseAnalysis)
+        } else pins.forEach(RecentMediaBuffer::releaseAnalysis)
+        super.onCleared()
+    }
 
     fun seed(first: Uri?, second: Uri?) {
         if (seeded) return
@@ -46,12 +60,22 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
         if (_state.value.busy) return
         val context = getApplication<Application>()
         DocumentUtils.persistReadPermission(context,uri)
-        val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "Tệp đã chọn"
+        val pinned = RecentMediaBuffer.retainForAnalysis(context,uri)
+        if(second) {
+            pinnedSecond?.let(RecentMediaBuffer::releaseAnalysis)
+            pinnedSecond=pinned
+        } else {
+            pinnedFirst?.let(RecentMediaBuffer::releaseAnalysis)
+            pinnedSecond?.let(RecentMediaBuffer::releaseAnalysis)
+            pinnedFirst=pinned; pinnedSecond=null
+        }
+        val fallback = pinned?.displayName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Tệp đã chọn"
         _state.update {
             val selected = AnalysisSelection(uri,fallback)
             if (second) it.copy(second=selected,message=null)
             else it.copy(first=selected,second=null,message=null)
         }
+        if(pinned != null) return
         viewModelScope.launch {
             val name = withContext(Dispatchers.IO) { DocumentUtils.displayName(context,uri) }
             _state.update { state ->
@@ -75,9 +99,11 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
         }
         job = viewModelScope.launch {
             try {
-                val report = AudioAnalysisEngine.analyze(getApplication<Application>(),selection.uri) { progress ->
+                val measured = AudioAnalysisEngine.analyze(getApplication<Application>(),selection.uri) { progress ->
                     _state.update { it.copy(progress=progress) }
                 }
+                val retained = if(second) pinnedSecond else pinnedFirst
+                val report = if(retained!=null) measured.copy(source=measured.source.copy(name=retained.displayName)) else measured
                 _state.update {
                     if (second) it.copy(second=selection.copy(name=report.source.name,report=report),message="Đã phân tích bản so sánh")
                     else it.copy(first=selection.copy(name=report.source.name,report=report),message="Đã phân tích hoàn tất")

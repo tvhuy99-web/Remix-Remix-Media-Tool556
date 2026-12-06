@@ -439,17 +439,10 @@ public:
             }
         }
 
-        // Measure direct-sound impulse peak delay (average of LL and RR) to phase-align preserved bass.
-        size_t peakIdxL = 0, peakIdxR = 0;
-        float peakValL = -1.0f, peakValR = -1.0f;
-        const size_t searchLimit = std::min<size_t>(irFrames, 4096u);
-        for (size_t i = 0; i < searchLimit; ++i) {
-            const float aL = std::fabs(ch[0][i]);
-            if (aL > peakValL) { peakValL = aL; peakIdxL = i; }
-            const float aR = std::fabs(ch[3][i]);
-            if (aR > peakValR) { peakValR = aR; peakIdxR = i; }
-        }
-        directDelaySamples_ = static_cast<int>((peakIdxL + peakIdxR) / 2u);
+        // Locate the first significant direct arrival, then its local peak.
+        // A louder late reflection must not move the dry/bass timeline.
+        directDelaySamples_ = mediatool_spatial::estimateBrirFrontDelay(
+            ch[0].data(), ch[3].data(), irFrames, targetSampleRate);
 
         blockSize_ = blockSize;
         fftSize_ = 1;
@@ -1155,11 +1148,23 @@ public:
                     sofaOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
                     const int sofaDelay = sofaBank_.directDelaySamples();
                     __android_log_print(ANDROID_LOG_INFO, kTag, "Loaded SOFA HRTF for Mode 1 (delay: %d samples)", sofaDelay);
-                    bassDelayL_.configure(sofaDelay);
-                    bassDelayR_.configure(sofaDelay);
-                    dryDelayL_.configure(sofaDelay);
-                    dryDelayR_.configure(sofaDelay);
-                    lfeDelay_.configure(sofaDelay);
+                    // Both paths share the same calibrated front-reference arrival.
+                    // Shift only the earlier stereo path; preserve ITD and room-relative delays.
+                    const int openAlDelay = mediatool_openal::measureOpenAlDirectDelaySamples(
+                        device_, sources_[0], ringL_, std::clamp(sampleRate_ / 50, 512, 4096));
+                    const auto alignment = mediatool_spatial::alignHybridPaths(sofaDelay, openAlDelay);
+                    alSourcef(sources_[0], AL_GAIN, 0.78f);
+                    sofaAlignL_.configure(alignment.directExtra);
+                    sofaAlignR_.configure(alignment.directExtra);
+                    openAlAlignL_.configure(alignment.wetExtra);
+                    openAlAlignR_.configure(alignment.wetExtra);
+                    bassDelayL_.configure(alignment.common);
+                    bassDelayR_.configure(alignment.common);
+                    dryDelayL_.configure(alignment.common);
+                    dryDelayR_.configure(alignment.common);
+                    lfeDelay_.configure(alignment.common);
+                    __android_log_print(ANDROID_LOG_INFO, kTag, "Hybrid alignment direct=%d wet=%d common=%d",
+                        sofaDelay, openAlDelay, alignment.common);
                     if (efxAvailable_) {
                         for (int i = 0; i < 2; ++i) {
                             if (directFilters_[i]) {
@@ -1176,7 +1181,7 @@ public:
                 }
             }
             if (!sofaLoaded) {
-                const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringL_);
+                const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringL_, std::clamp(sampleRate_ / 50, 512, 4096));
                 __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated OpenAL Soft direct delay: %d samples", calibratedDelay);
                 bassDelayL_.configure(calibratedDelay);
                 bassDelayR_.configure(calibratedDelay);
@@ -1253,6 +1258,10 @@ public:
         for (auto& cross : multiCross_) cross.reset();
         bassDelayL_.reset();
         bassDelayR_.reset();
+        sofaAlignL_.reset();
+        sofaAlignR_.reset();
+        openAlAlignL_.reset();
+        openAlAlignR_.reset();
         dryDelayL_.reset();
         dryDelayR_.reset();
         lfeLowpass_.reset();
@@ -1683,12 +1692,16 @@ private:
             const float rawDryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
             const float dryL = dryDelayL_.process(rawDryL);
             const float dryR = dryDelayR_.process(rawDryR);
+            // Advance both delay lines even with reverb muted, so enabling
+            // reverb does not change timing or replay old delayed samples.
+            const float wetL = openAlAlignL_.process(renderOut_[static_cast<size_t>(i * 2)]);
+            const float wetR = openAlAlignR_.process(renderOut_[static_cast<size_t>(i * 2 + 1)]);
             const float directWetL = useSofa
-                ? (sofaOut_[static_cast<size_t>(i * 2)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2)] : 0.0f))
-                : renderOut_[static_cast<size_t>(i * 2)];
+                ? (sofaAlignL_.process(sofaOut_[static_cast<size_t>(i * 2)]) + (needOpenAlWet ? wetL : 0.0f))
+                : wetL;
             const float directWetR = useSofa
-                ? (sofaOut_[static_cast<size_t>(i * 2 + 1)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2 + 1)] : 0.0f))
-                : renderOut_[static_cast<size_t>(i * 2 + 1)];
+                ? (sofaAlignR_.process(sofaOut_[static_cast<size_t>(i * 2 + 1)]) + (needOpenAlWet ? wetR : 0.0f))
+                : wetR;
             const float spL = directWetL + bassL_[static_cast<size_t>(i)];
             const float spR = directWetR + bassR_[static_cast<size_t>(i)];
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
@@ -1788,6 +1801,8 @@ private:
     mediatool_openal::LR4Crossover crossoverR_{};
     mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
     mediatool_openal::LookaheadLimiter limiter_{};
+    mediatool_openal::FixedDelayLine sofaAlignL_{}, sofaAlignR_{};
+    mediatool_openal::FixedDelayLine openAlAlignL_{}, openAlAlignR_{};
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
     mediatool_openal::FixedDelayLine dryDelayL_{};

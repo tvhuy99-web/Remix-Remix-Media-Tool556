@@ -197,10 +197,22 @@ public:
                 sofaOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
                 const int sofaDelay = sofaBank_.directDelaySamples();
                 __android_log_print(ANDROID_LOG_INFO, kTag, "Loaded SOFA HRTF for multi-object mode (delay: %d samples)", sofaDelay);
-                bassDelayL_.configure(sofaDelay);
-                bassDelayR_.configure(sofaDelay);
-                dryDelayL_.configure(sofaDelay);
-                dryDelayR_.configure(sofaDelay);
+                // Both paths share the same calibrated front-reference arrival.
+                // Shift only the earlier stereo path; preserve ITD and room-relative delays.
+                const int openAlDelay = mediatool_openal::measureOpenAlDirectDelaySamples(
+                    device_, sources_[0], ringsL_[0], std::clamp(sampleRate_ / 50, 512, 4096));
+                const auto alignment = mediatool_spatial::alignHybridPaths(sofaDelay, openAlDelay);
+                alSourcef(sources_[0], AL_GAIN, 0.72f);
+                sofaAlignL_.configure(alignment.directExtra);
+                sofaAlignR_.configure(alignment.directExtra);
+                openAlAlignL_.configure(alignment.wetExtra);
+                openAlAlignR_.configure(alignment.wetExtra);
+                bassDelayL_.configure(alignment.common);
+                bassDelayR_.configure(alignment.common);
+                dryDelayL_.configure(alignment.common);
+                dryDelayR_.configure(alignment.common);
+                __android_log_print(ANDROID_LOG_INFO, kTag, "Hybrid alignment direct=%d wet=%d common=%d",
+                    sofaDelay, openAlDelay, alignment.common);
                 if (efxAvailable_) {
                     for (int i = 0; i < numObjects_ * 2; ++i) {
                         if (directFilters_[i]) {
@@ -217,7 +229,7 @@ public:
             }
         }
         if (!sofaLoaded) {
-            const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringsL_[0]);
+            const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringsL_[0], std::clamp(sampleRate_ / 50, 512, 4096));
             __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated multi-object OpenAL Soft direct delay: %d samples", calibratedDelay);
             bassDelayL_.configure(calibratedDelay);
             bassDelayR_.configure(calibratedDelay);
@@ -318,6 +330,10 @@ public:
         }
         bassDelayL_.reset();
         bassDelayR_.reset();
+        sofaAlignL_.reset();
+        sofaAlignR_.reset();
+        openAlAlignL_.reset();
+        openAlAlignR_.reset();
         dryDelayL_.reset();
         dryDelayR_.reset();
         sofaBank_.reset();
@@ -664,12 +680,16 @@ private:
             const float dryR = dryDelayR_.process(sumDryR_[static_cast<size_t>(i)]);
             const float bassDelayedL = bassDelayL_.process(sumBassL_[static_cast<size_t>(i)]);
             const float bassDelayedR = bassDelayR_.process(sumBassR_[static_cast<size_t>(i)]);
+            // Advance both delay lines even with reverb muted, so enabling
+            // reverb does not change timing or replay old delayed samples.
+            const float wetL = openAlAlignL_.process(renderOut_[static_cast<size_t>(i * 2)]);
+            const float wetR = openAlAlignR_.process(renderOut_[static_cast<size_t>(i * 2 + 1)]);
             const float directWetL = useSofa
-                ? (sofaOut_[static_cast<size_t>(i * 2)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2)] : 0.0f))
-                : renderOut_[static_cast<size_t>(i * 2)];
+                ? (sofaAlignL_.process(sofaOut_[static_cast<size_t>(i * 2)]) + (needOpenAlWet ? wetL : 0.0f))
+                : wetL;
             const float directWetR = useSofa
-                ? (sofaOut_[static_cast<size_t>(i * 2 + 1)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2 + 1)] : 0.0f))
-                : renderOut_[static_cast<size_t>(i * 2 + 1)];
+                ? (sofaAlignR_.process(sofaOut_[static_cast<size_t>(i * 2 + 1)]) + (needOpenAlWet ? wetR : 0.0f))
+                : wetR;
             const float spL = directWetL + bassDelayedL;
             const float spR = directWetR + bassDelayedR;
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
@@ -786,6 +806,8 @@ private:
     ObjectPoseParams objects_[kMaxObjects]{};
     mediatool_openal::LR4Crossover crossL_[kMaxObjects]{};
     mediatool_openal::LR4Crossover crossR_[kMaxObjects]{};
+    mediatool_openal::FixedDelayLine sofaAlignL_{}, sofaAlignR_{};
+    mediatool_openal::FixedDelayLine openAlAlignL_{}, openAlAlignR_{};
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
     mediatool_openal::FixedDelayLine dryDelayL_{};

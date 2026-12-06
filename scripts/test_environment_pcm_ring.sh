@@ -15,3 +15,6 @@ timeout 60s "$tmp/propagation-test"
 timeout 60s "$tmp/propagation-sanitized"
 "${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/environment_ambisonics_test.cpp" -o "$tmp/hoa-test"
 timeout 60s "$tmp/hoa-test"
+
+"${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/spatial_path_alignment_test.cpp" -o "$tmp/alignment-test"
+timeout 60s "$tmp/alignment-test"

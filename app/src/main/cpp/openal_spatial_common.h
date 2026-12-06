@@ -1,5 +1,6 @@
 #pragma once
 
+#include "spatial_path_alignment.h"
 #include <AL/al.h>
 #include <AL/alc.h>
 #include <AL/alext.h>
@@ -166,8 +167,8 @@ inline Vec3 directionFromAngles(float azimuthDeg, float elevationDeg) {
 }
 
 struct BiquadFilter {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    float z1 = 0.0f, z2 = 0.0f;
+    double b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    double z1 = 0.0f, z2 = 0.0f;
 
     void reset() {
         z1 = 0.0f;
@@ -175,10 +176,10 @@ struct BiquadFilter {
     }
 
     void configureLowpass(float sr, float fc) {
-        const float w0 = 2.0f * kPi * fc / sr;
-        const float c = std::cos(w0);
-        const float a = std::sin(w0) / std::sqrt(2.0f);
-        const float a0 = 1.0f + a;
+        const double w0 = 2.0 * 3.14159265358979323846 * static_cast<double>(fc) / sr;
+        const double c = std::cos(w0);
+        const double a = std::sin(w0) / std::sqrt(2.0f);
+        const double a0 = 1.0f + a;
         b0 = ((1.0f - c) * 0.5f) / a0;
         b1 = (1.0f - c) / a0;
         b2 = ((1.0f - c) * 0.5f) / a0;
@@ -187,10 +188,10 @@ struct BiquadFilter {
     }
 
     void configureHighpass(float sr, float fc) {
-        const float w0 = 2.0f * kPi * fc / sr;
-        const float c = std::cos(w0);
-        const float a = std::sin(w0) / std::sqrt(2.0f);
-        const float a0 = 1.0f + a;
+        const double w0 = 2.0 * 3.14159265358979323846 * static_cast<double>(fc) / sr;
+        const double c = std::cos(w0);
+        const double a = std::sin(w0) / std::sqrt(2.0f);
+        const double a0 = 1.0f + a;
         b0 = ((1.0f + c) * 0.5f) / a0;
         b1 = -(1.0f + c) / a0;
         b2 = ((1.0f + c) * 0.5f) / a0;
@@ -199,10 +200,10 @@ struct BiquadFilter {
     }
 
     inline float process(float x) {
-        const float y = b0 * x + z1;
+        const double y = b0 * static_cast<double>(x) + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
-        return y;
+        return static_cast<float>(y);
     }
 };
 
@@ -233,8 +234,10 @@ struct LR4Crossover {
 class FixedDelayLine {
 public:
     void configure(int delaySamples) {
-        delay_ = std::max(0, std::min(8192, delaySamples));
-        buf_.assign(static_cast<size_t>(std::max(1, delay_ + 1)), 0.0f);
+        // BRIR admission bounds the complete response before allocation. Do not
+        // silently clamp the measured arrival to a different sample.
+        delay_ = std::max(0, delaySamples);
+        buf_.assign(static_cast<size_t>(delay_) + 1u, 0.0f);
         writePos_ = 0;
     }
 

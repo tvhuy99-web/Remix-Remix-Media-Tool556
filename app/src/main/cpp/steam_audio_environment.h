@@ -99,6 +99,13 @@ inline float clampF(float v, float lo, float hi, float fallback) {
     return std::max(lo, std::min(hi, v));
 }
 
+inline float wrapAngleDeg(float deg) {
+    if (!std::isfinite(deg)) return 0.0f;
+    float w = std::fmod(deg + 180.0f, 360.0f);
+    if (w < 0.0f) w += 360.0f;
+    return w - 180.0f;
+}
+
 inline IPLMaterial sanitizeMaterial(const IPLMaterial& m) {
     IPLMaterial out{};
     for (int i = 0; i < IPL_NUM_BANDS; ++i) {
@@ -208,6 +215,13 @@ public:
 
         // ~10 ms 1-pole smoothing coefficient for click-free gain & mix transitions
         gainSmoothCoeff_ = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.010f * static_cast<float>(sampleRate_)));
+        const float frameSec = static_cast<float>(frameSize_) / static_cast<float>(sampleRate_);
+        // Smooth walking glide (~85 ms time constant) & responsive head-turn smoothing (~35 ms)
+        posSmoothAlpha_ = 1.0f - std::exp(-frameSec / 0.085f);
+        oriSmoothAlpha_ = 1.0f - std::exp(-frameSec / 0.035f);
+        // 220 Hz 1-pole lowpass coefficient for near-field (< 1 m) bass proximity warmth
+        nearBassCoeff_ = 1.0f - std::exp(-2.0f * 3.14159265358979323846f * 220.0f / static_cast<float>(sampleRate_));
+        hasRenderedListener_ = false;
 
         IPLContextSettings ctxSettings{};
         ctxSettings.version = STEAMAUDIO_VERSION;
@@ -616,6 +630,11 @@ public:
         if (needScene || needDirect || needRefl) {
             rebuildSceneAndSimulateLocked(needScene, needRefl);
         }
+        // Snap rendered listener pose so offline export / sync startup has zero glide lag.
+        std::lock_guard<std::mutex> audioLock(audioMutex_);
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        renderedListener_ = listener_;
+        hasRenderedListener_ = true;
     }
 
     void runDirectSimulationSync() {
@@ -631,9 +650,43 @@ public:
             specsSnap = sourceSpecs_;
             directDirty_ = false;
         }
+        // Smoothly interpolate listener position (walking glide) & orientation per audio frame,
+        // snapping immediately on first frame or large teleports (> 2.0 m).
+        if (!hasRenderedListener_) {
+            renderedListener_ = listenerSnap;
+            hasRenderedListener_ = true;
+        } else {
+            const float dx = listenerSnap.x - renderedListener_.x;
+            const float dy = listenerSnap.y - renderedListener_.y;
+            const float dz = listenerSnap.z - renderedListener_.z;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > 4.0f || distSq < 1e-6f) {
+                renderedListener_.x = listenerSnap.x;
+                renderedListener_.y = listenerSnap.y;
+                renderedListener_.z = listenerSnap.z;
+            } else {
+                renderedListener_.x += dx * posSmoothAlpha_;
+                renderedListener_.y += dy * posSmoothAlpha_;
+                renderedListener_.z += dz * posSmoothAlpha_;
+            }
+
+            const float dYaw = wrapAngleDeg(listenerSnap.yawDeg - renderedListener_.yawDeg);
+            const float dPitch = listenerSnap.pitchDeg - renderedListener_.pitchDeg;
+            const float dRoll = listenerSnap.rollDeg - renderedListener_.rollDeg;
+            renderedListener_.yawDeg = (std::fabs(dYaw) < 0.05f)
+                ? listenerSnap.yawDeg
+                : wrapAngleDeg(renderedListener_.yawDeg + dYaw * oriSmoothAlpha_);
+            renderedListener_.pitchDeg = (std::fabs(dPitch) < 0.05f)
+                ? listenerSnap.pitchDeg
+                : (renderedListener_.pitchDeg + dPitch * oriSmoothAlpha_);
+            renderedListener_.rollDeg = (std::fabs(dRoll) < 0.05f)
+                ? listenerSnap.rollDeg
+                : (renderedListener_.rollDeg + dRoll * oriSmoothAlpha_);
+        }
+
         const IPLCoordinateSpace3 listenerSpace = poseToSteamSpace(
-            listenerSnap.x, listenerSnap.y, listenerSnap.z,
-            listenerSnap.yawDeg, listenerSnap.pitchDeg, listenerSnap.rollDeg
+            renderedListener_.x, renderedListener_.y, renderedListener_.z,
+            renderedListener_.yawDeg, renderedListener_.pitchDeg, renderedListener_.rollDeg
         );
         IPLSimulationSharedInputs shared{};
         shared.listener = listenerSpace;
@@ -713,7 +766,13 @@ public:
             if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
             if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
             slot.tailFramesRemaining = 0;
+            slot.smoothedNearL = 1.0f;
+            slot.smoothedNearR = 1.0f;
+            slot.smoothedNearBass = 0.0f;
+            slot.nearBassStateL = 0.0f;
+            slot.nearBassStateR = 0.0f;
         }
+        hasRenderedListener_ = false;
         if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
@@ -825,6 +884,11 @@ private:
         IPLReflectionEffect reflectionEffect = nullptr;
         IPLSimulationOutputs latestOutputs{};
         float smoothedGain = 1.0f;
+        float smoothedNearL = 1.0f;
+        float smoothedNearR = 1.0f;
+        float smoothedNearBass = 0.0f;
+        float nearBassStateL = 0.0f;
+        float nearBassStateR = 0.0f;
         int tailFramesRemaining = 0;
         bool simRegistered = false;
     };
@@ -950,6 +1014,64 @@ private:
             binParams.peakDelays = nullptr;
 
             iplBinauralEffectApply(slot.binauralEffect, &binParams, &directOutBuf_, &binauralTempBuf_);
+
+            // 2b. Near-Field Acoustic Model (< 1.0 m): smooth sub-1m loudness extension,
+            // ear-spacing ILD contrast, and subtle low-frequency proximity warmth.
+            const float sdx = srcSteamPos.x - listenerSpace.origin.x;
+            const float sdy = srcSteamPos.y - listenerSpace.origin.y;
+            const float sdz = srcSteamPos.z - listenerSpace.origin.z;
+            const float distM = std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
+            float targetNearL = 1.0f;
+            float targetNearR = 1.0f;
+            float targetNearBass = 0.0f;
+            if (distM < 1.0f) {
+                const float dEff = std::max(distM, 0.20f);
+                const float nf = clampF((1.0f - dEff) / 0.80f, 0.0f, 1.0f, 0.0f);
+                const float nearDistGain = 1.0f / std::pow(dEff, 0.45f);
+                constexpr float kEarHalfSpanM = 0.0875f;
+                constexpr float kFarRefDistM = 1.5f;
+                const float rx = clampF(relDir.x, -1.0f, 1.0f, 0.0f);
+                const float rR = std::sqrt(dEff * dEff + kEarHalfSpanM * kEarHalfSpanM - 2.0f * dEff * kEarHalfSpanM * rx);
+                const float rL = std::sqrt(dEff * dEff + kEarHalfSpanM * kEarHalfSpanM + 2.0f * dEff * kEarHalfSpanM * rx);
+                const float rR0 = std::sqrt(kFarRefDistM * kFarRefDistM + kEarHalfSpanM * kEarHalfSpanM - 2.0f * kFarRefDistM * kEarHalfSpanM * rx);
+                const float rL0 = std::sqrt(kFarRefDistM * kFarRefDistM + kEarHalfSpanM * kEarHalfSpanM + 2.0f * kFarRefDistM * kEarHalfSpanM * rx);
+                const float ildL = clampF((dEff / std::max(rL, 0.05f)) / (kFarRefDistM / rL0), 0.45f, 1.85f, 1.0f);
+                const float ildR = clampF((dEff / std::max(rR, 0.05f)) / (kFarRefDistM / rR0), 0.45f, 1.85f, 1.0f);
+                targetNearL = nearDistGain * (1.0f + nf * (ildL - 1.0f));
+                targetNearR = nearDistGain * (1.0f + nf * (ildR - 1.0f));
+                targetNearBass = 0.38f * nf;
+            }
+            const bool needNearField =
+                distM < 1.0f ||
+                std::fabs(slot.smoothedNearL - 1.0f) > 1e-4f ||
+                std::fabs(slot.smoothedNearR - 1.0f) > 1e-4f ||
+                slot.smoothedNearBass > 1e-4f;
+            if (needNearField) {
+                float* binL = binauralTempBuf_.data[0];
+                float* binR = binauralTempBuf_.data[1];
+                float nL = slot.smoothedNearL;
+                float nR = slot.smoothedNearR;
+                float nB = slot.smoothedNearBass;
+                float lpL = slot.nearBassStateL;
+                float lpR = slot.nearBassStateR;
+                for (int i = 0; i < frameSize_; ++i) {
+                    nL += (targetNearL - nL) * gainSmoothCoeff_;
+                    nR += (targetNearR - nR) * gainSmoothCoeff_;
+                    nB += (targetNearBass - nB) * gainSmoothCoeff_;
+                    const float sL = binL[i] * nL;
+                    const float sR = binR[i] * nR;
+                    lpL += (sL - lpL) * nearBassCoeff_;
+                    lpR += (sR - lpR) * nearBassCoeff_;
+                    binL[i] = sL + lpL * nB;
+                    binR[i] = sR + lpR * nB;
+                }
+                slot.smoothedNearL = nL;
+                slot.smoothedNearR = nR;
+                slot.smoothedNearBass = nB;
+                slot.nearBassStateL = lpL;
+                slot.nearBassStateR = lpR;
+            }
+
             iplAudioBufferMix(context_, &binauralTempBuf_, &directMixBuf_);
 
             // 3. Physics-based Hybrid Reflections (directional early convolution + parametric late tail).
@@ -1362,6 +1484,9 @@ private:
     float maxDurationSec_ = 2.0f;
     int maxIrSamples_ = 96000;
     float gainSmoothCoeff_ = 0.002f;
+    float posSmoothAlpha_ = 0.12f;
+    float oriSmoothAlpha_ = 0.26f;
+    float nearBassCoeff_ = 0.028f;
     float smoothedDirectMix_ = 1.0f;
     float smoothedReflMix_ = 1.0f;
 
@@ -1398,6 +1523,8 @@ private:
     IPLMaterial roomMaterials_[6]{};
     std::vector<WallObstacle> walls_;
     ListenerPose listener_{};
+    ListenerPose renderedListener_{};
+    bool hasRenderedListener_ = false;
     ListenerPose lastReflListener_{};
     QualitySettings quality_{};
 

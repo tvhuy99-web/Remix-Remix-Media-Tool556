@@ -426,7 +426,7 @@ class MultiLayerAudioPlayer(
         }
     }
 
-    fun play() = synchronized(playbackLock) {
+    fun play(): Unit = synchronized(playbackLock) {
         if (released.get() || loading || loadedTracks.isEmpty() || playing.get()) return@synchronized
         if (!requestPlaybackAudioFocus()) {
             onInitError?.invoke("Không thể xin quyền phát âm thanh. Hãy thử lại.")
@@ -435,6 +435,7 @@ class MultiLayerAudioPlayer(
         playing.set(true)
         _isPlaying.value = true
         if (playbackJob?.isActive != true) startPlaybackLoop()
+        Unit
     }
 
     fun pause() = synchronized(playbackLock) {

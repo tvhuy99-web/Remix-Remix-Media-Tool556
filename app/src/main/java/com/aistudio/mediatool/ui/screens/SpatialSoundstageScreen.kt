@@ -200,8 +200,8 @@ fun SpatialSoundstageScreen(
     val sourceUri = sourceUriText?.let(Uri::parse)
     val isMultiMode = config.mode == SoundstageMode.MULTI_LAYER
     val isSpeakerRoomMode = config.mode == SoundstageMode.MULTI_SPEAKER
-    val isMultiReady = isMultiMode && loadedLayers.isNotEmpty()
-    val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers
+    val isMultiReady = isMultiMode && loadedLayers.isNotEmpty() && !isSeparating && !isLoadingSpeakers
+    val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers && !isSeparating
     val useMultiPlayer = isMultiReady || isSpeakerReady
     val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
     val isEnvironmentMode = config.mode == SoundstageMode.ENVIRONMENT_3D
@@ -293,25 +293,36 @@ fun SpatialSoundstageScreen(
         player.pause()
         vm.isSeparating.value = true
         vm.separationProgress.value = 0.9f
-        vm.stemLoadJob?.cancel()
         vm.stemLoadJob = scope.launch {
-            val ok = multiPlayer.loadStems(pairs)
-            vm.isSeparating.value = false
-            vm.separationProgress.value = 0f
-            if (ok) {
-                val nextLayers = pairs.map { it.first }
-                vm.loadedLayers.value = nextLayers
-                vm.selectedLayer.value = nextLayers.first()
-                exportedPath = null
-            } else {
-                Toast.makeText(context, "Không thể nạp các lớp âm thanh", Toast.LENGTH_LONG).show()
+            try {
+                val ok = multiPlayer.loadStems(pairs)
+                if (ok) {
+                    val nextLayers = pairs.map { it.first }
+                    vm.loadedLayers.value = nextLayers
+                    // The shared player owns exactly one set of decoded sources.
+                    vm.speakerSlots.value = emptyList()
+                    vm.selectedSpeakerIndex.value = 0
+                    vm.selectedLayer.value = nextLayers.first()
+                    exportedPath = null
+                } else {
+                    vm.loadedLayers.value = emptyList()
+                    if (multiPlayer.currentTracks().isEmpty()) vm.speakerSlots.value = emptyList()
+                    Toast.makeText(context, "Không thể nạp các lớp âm thanh", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                vm.isSeparating.value = false
+                vm.separationProgress.value = 0f
+                if (multiPlayer.currentTracks().isEmpty()) {
+                    vm.loadedLayers.value = emptyList()
+                    vm.speakerSlots.value = emptyList()
+                }
             }
         }
     }
 
     fun startAutoSeparate() {
         val uri = sourceUri ?: return
-        if (isSeparating) return
+        if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) return
         player.pause()
         multiPlayer.pause()
         vm.isSeparating.value = true
@@ -378,6 +389,10 @@ fun SpatialSoundstageScreen(
     }
 
     fun applySourceMedia(uri: Uri, name: String) {
+        if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) {
+            Toast.makeText(context, "Hãy hoàn tất tác vụ đang chạy trước khi đổi nguồn.", Toast.LENGTH_SHORT).show()
+            return
+        }
         sourceUriText = uri.toString()
         sourceName = name
         exportedPath = null
@@ -399,23 +414,28 @@ fun SpatialSoundstageScreen(
         applySourceMedia(uri, DocumentUtils.displayName(context, uri))
     }
     fun reloadSpeakersIntoPlayer(nextSlots: List<SoundstageSpeakerSlot>, selectIndex: Int) {
+        if (vm.isLoadingSpeakers.value || vm.isSeparating.value || vm.isExporting.value) return
         player.pause()
         multiPlayer.pause()
-        vm.speakerSlots.value = nextSlots
-        vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, (nextSlots.lastIndex).coerceAtLeast(0))
-        exportedPath = null
-        vm.speakerLoadJob?.cancel()
-        if (nextSlots.isEmpty()) {
-            vm.isLoadingSpeakers.value = false
-            vm.speakerLoadJob = scope.launch { multiPlayer.loadSpeakers(emptyList(), mediaEngine) }
-            return
-        }
         vm.isLoadingSpeakers.value = true
         vm.speakerLoadJob = scope.launch {
-            val ok = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
-            vm.isLoadingSpeakers.value = false
-            if (!ok) {
-                Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
+            try {
+                val ok = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
+                if (ok) {
+                    // Publish identity and positions only after the PCM transaction succeeds.
+                    vm.speakerSlots.value = nextSlots.toList()
+                    vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, nextSlots.lastIndex.coerceAtLeast(0))
+                    vm.loadedLayers.value = emptyList()
+                    exportedPath = null
+                } else {
+                    if (multiPlayer.currentTracks().isEmpty()) {
+                        vm.speakerSlots.value = emptyList()
+                        vm.loadedLayers.value = emptyList()
+                    }
+                    Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                vm.isLoadingSpeakers.value = false
             }
         }
     }
@@ -440,6 +460,7 @@ fun SpatialSoundstageScreen(
     }
 
     fun updateSelectedSpeaker(transform: (SoundstageSpeakerSlot) -> SoundstageSpeakerSlot) {
+        if (vm.isLoadingSpeakers.value || vm.isSeparating.value || vm.isExporting.value) return
         val idx = selectedSpeakerIndex
         if (idx !in speakerSlots.indices) return
         val updated = speakerSlots.toMutableList()
@@ -646,7 +667,9 @@ fun SpatialSoundstageScreen(
 
 
     fun startExport() {
-        if (isExporting) return
+        if (vm.isExporting.value || vm.isSeparating.value || vm.isLoadingSpeakers.value) return
+        if ((isMultiMode && !isMultiReady) || (isSpeakerRoomMode && !isSpeakerReady) || isEnvironmentMode) return
+        if (!isMultiMode && !isSpeakerRoomMode && sourceUri == null) return
         player.pause()
         multiPlayer.pause()
         exportedPath = null
@@ -678,7 +701,6 @@ fun SpatialSoundstageScreen(
                         is SoundstageExporter.ExportState.Success -> {
                             exportedPath = state.outputFile.absolutePath
                             vm.exportProgress.value = 1f
-                            vm.isExporting.value = false
                         }
                     }
                 }
@@ -689,6 +711,8 @@ fun SpatialSoundstageScreen(
                 vm.isExporting.value = false
                 vm.exportProgress.value = 0f
                 Toast.makeText(context, error.message ?: "Không thể xuất tệp", Toast.LENGTH_LONG).show()
+            } finally {
+                vm.isExporting.value = false
             }
         }
     }
@@ -922,7 +946,7 @@ fun SpatialSoundstageScreen(
                     player = player,
                     multiPlayer = multiPlayer,
                     onTogglePlay = {
-                        if (isSeparating || isLoadingSpeakers) {
+                        if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) {
                             Toast.makeText(context, "Đang xử lý âm thanh.", Toast.LENGTH_SHORT).show()
                         } else if (useMultiPlayer) {
                             if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
@@ -943,6 +967,10 @@ fun SpatialSoundstageScreen(
                     onSelected = { idx ->
                         val nextMode = SoundstageMode.entries[idx]
                         if (nextMode != config.mode) {
+                            if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) {
+                                Toast.makeText(context, "Hãy hoàn tất tác vụ đang chạy trước khi đổi chế độ.", Toast.LENGTH_SHORT).show()
+                                return@CompactDropdown
+                            }
                             player.pause()
                             multiPlayer.pause()
                             val nextRoomId = if (nextMode == SoundstageMode.BRIR_ROOM) {

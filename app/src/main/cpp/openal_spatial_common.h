@@ -521,6 +521,8 @@ inline void applyEaxReverbPreset(
     alEffecti(effect, AL_EAXREVERB_DECAY_HFLIMIT, props.iDecayHFLimit);
 }
 
+constexpr int kMaxAcousticTailSeconds = 30;
+
 inline float estimateEfxTailSeconds(
     int roomPreset,
     float roomWet,
@@ -545,14 +547,18 @@ inline float estimateEfxTailSeconds(
             20.0f,
             props.flDecayTime
         );
-        tailSec = std::max(tailSec, safeDecay * 0.85f);
+        // Preserve the full modeled decay, including longer low/high-band decay
+        // and propagation within the EFX response. 1.5 RT60 is a -90 dB decay estimate.
+        const float longestBand = safeDecay * std::max({1.0f, props.flDecayHFRatio, props.flDecayLFRatio});
+        tailSec = std::max(tailSec, 1.5f * longestBand + 0.3f + props.flLateReverbDelay);
     }
     if (auxEffect == 1 && auxEffectMix > 0.001f) {
-        tailSec = std::max(tailSec, 1.0f);
+        // Echo feedback 0.30, conservatively allow 12 longest repeat periods.
+        tailSec = std::max(tailSec, 12.0f * (0.18f + 0.24f));
     } else if (auxEffect == 2 && auxEffectMix > 0.001f) {
         tailSec = std::max(tailSec, 0.35f);
     }
-    return clampFinite(tailSec, 0.45f, 4.0f, 0.45f);
+    return clampFinite(tailSec, 0.0f, static_cast<float>(kMaxAcousticTailSeconds), 0.0f);
 }
 
 class ScopedThreadContext {

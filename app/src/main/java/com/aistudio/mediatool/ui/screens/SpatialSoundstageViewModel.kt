@@ -91,6 +91,8 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
         val mediaAudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            // Our custom AudioProcessor already outputs binaural stereo.
+            .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
             .build()
         ExoPlayer.Builder(appContext, renderersFactory)
             .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ true)

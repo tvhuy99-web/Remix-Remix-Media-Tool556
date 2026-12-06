@@ -1409,7 +1409,7 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             if (brirConvolver_.isLoaded() && params_.brirWet > 0.001f) acoustic = std::max(acoustic, brirTailFrames());
         }
-        return latencyFrames() + frameSize_ + std::min(sampleRate_ * 4, acoustic);
+        return latencyFrames() + frameSize_ + std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic);
     }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
@@ -2096,13 +2096,13 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     if (flushTail == JNI_TRUE && params.enabled && session.hasTail()) {
         const float efxTailSec = mediatool_openal::estimateEfxTailSeconds(
             params.roomPreset, params.roomWet, params.reverbDecayScale, params.auxEffect, params.auxEffectMix);
-        acousticTail = std::min(session.sampleRate() * 4, std::max(session.brirTailFrames(),
+        acousticTail = std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds, std::max(session.brirTailFrames(),
             static_cast<int>(std::ceil(efxTailSec * session.sampleRate()))));
     }
     // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
     const int64_t targetFrames = inputFrames + acousticTail +
-        (flushTail == JNI_TRUE ? session.directLatencyFrames() : 0);
-    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 5);
+        (flushTail == JNI_TRUE ? session.directLatencyFrames() + session.frameSize() : 0);
+    const int fadeFrames = session.isBrirLoaded() ? 0 : std::min(acousticTail / 3, session.sampleRate() / 50);
     auto writeTail = [&](float* samples, int count) -> bool {
         const int skip = std::min(skipFrames, count);
         for (int i = skip; i < count; ++i) {

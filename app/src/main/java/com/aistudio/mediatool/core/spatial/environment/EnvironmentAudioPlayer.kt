@@ -1208,6 +1208,12 @@ class EnvironmentAudioPlayer(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .apply {
+                        if (Build.VERSION.SDK_INT >= 32) {
+                            setIsContentSpatialized(true)
+                            setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+                        }
+                    }
                     .build(),
             )
             .setAudioFormat(

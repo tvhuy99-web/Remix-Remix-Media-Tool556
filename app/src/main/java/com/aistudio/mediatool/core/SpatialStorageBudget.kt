@@ -85,8 +85,9 @@ internal object SpatialStorageBudget {
 
     // Conservative local workspace estimate: stereo render and final encoding, including
     // speed changes, tail and container overhead. Video source duplication is additional.
-    fun exportBytes(frames: Long, speed: Float): Long {
-        val withTail = Math.addExact(frames, 5L * 48_000L)
+    fun exportBytes(frames: Long, speed: Float, tailSeconds: Int = 31): Long {
+        require(tailSeconds in 0..60)
+        val withTail = Math.addExact(frames, tailSeconds.toLong() * 48_000L)
         val render = framesBytes(withTail)
         val encoded = framesBytes(kotlin.math.ceil(withTail / speed.coerceIn(0.5f, 2f).toDouble()).toLong())
         return Math.addExact(render, encoded)

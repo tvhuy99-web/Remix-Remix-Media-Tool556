@@ -365,7 +365,7 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             
         }
-        return latencyFrames() + frameSize_ + std::min(sampleRate_ * 4, acoustic);
+        return latencyFrames() + frameSize_ + std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic);
     }
     int numObjects() const { return numObjects_; }
     bool hasTail() const {
@@ -1214,12 +1214,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     if (flushTail == JNI_TRUE && gp.enabled && session.hasTail()) {
         const float tailSec = mediatool_openal::estimateEfxTailSeconds(
             gp.roomPreset, gp.roomWet, gp.reverbDecayScale, gp.auxEffect, gp.auxEffectMix);
-        acousticTail = std::min(session.sampleRate() * 4, static_cast<int>(std::ceil(tailSec * session.sampleRate())));
+        acousticTail = std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds, static_cast<int>(std::ceil(tailSec * session.sampleRate())));
     }
     // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
     const int64_t targetFrames = renderedFrames + acousticTail +
-        (flushTail == JNI_TRUE ? session.directLatencyFrames() : 0);
-    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 5);
+        (flushTail == JNI_TRUE ? session.directLatencyFrames() + session.frameSize() : 0);
+    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 50);
     auto writeTail = [&](float* samples, int count) -> bool {
         const int skip = std::min(skipFrames, count);
         for (int i = skip; i < count; ++i) {

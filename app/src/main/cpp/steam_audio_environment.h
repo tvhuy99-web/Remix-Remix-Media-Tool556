@@ -650,43 +650,9 @@ public:
             specsSnap = sourceSpecs_;
             directDirty_ = false;
         }
-        // Smoothly interpolate listener position (walking glide) & orientation per audio frame,
-        // snapping immediately on first frame or large teleports (> 2.0 m).
-        if (!hasRenderedListener_) {
-            renderedListener_ = listenerSnap;
-            hasRenderedListener_ = true;
-        } else {
-            const float dx = listenerSnap.x - renderedListener_.x;
-            const float dy = listenerSnap.y - renderedListener_.y;
-            const float dz = listenerSnap.z - renderedListener_.z;
-            const float distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq > 4.0f || distSq < 1e-6f) {
-                renderedListener_.x = listenerSnap.x;
-                renderedListener_.y = listenerSnap.y;
-                renderedListener_.z = listenerSnap.z;
-            } else {
-                renderedListener_.x += dx * posSmoothAlpha_;
-                renderedListener_.y += dy * posSmoothAlpha_;
-                renderedListener_.z += dz * posSmoothAlpha_;
-            }
-
-            const float dYaw = wrapAngleDeg(listenerSnap.yawDeg - renderedListener_.yawDeg);
-            const float dPitch = listenerSnap.pitchDeg - renderedListener_.pitchDeg;
-            const float dRoll = listenerSnap.rollDeg - renderedListener_.rollDeg;
-            renderedListener_.yawDeg = (std::fabs(dYaw) < 0.05f)
-                ? listenerSnap.yawDeg
-                : wrapAngleDeg(renderedListener_.yawDeg + dYaw * oriSmoothAlpha_);
-            renderedListener_.pitchDeg = (std::fabs(dPitch) < 0.05f)
-                ? listenerSnap.pitchDeg
-                : (renderedListener_.pitchDeg + dPitch * oriSmoothAlpha_);
-            renderedListener_.rollDeg = (std::fabs(dRoll) < 0.05f)
-                ? listenerSnap.rollDeg
-                : (renderedListener_.rollDeg + dRoll * oriSmoothAlpha_);
-        }
-
         const IPLCoordinateSpace3 listenerSpace = poseToSteamSpace(
-            renderedListener_.x, renderedListener_.y, renderedListener_.z,
-            renderedListener_.yawDeg, renderedListener_.pitchDeg, renderedListener_.rollDeg
+            listenerSnap.x, listenerSnap.y, listenerSnap.z,
+            listenerSnap.yawDeg, listenerSnap.pitchDeg, listenerSnap.rollDeg
         );
         IPLSimulationSharedInputs shared{};
         shared.listener = listenerSpace;
@@ -899,9 +865,43 @@ private:
         const std::vector<SourceSpec>& specsSnap,
         float* outStereoInterleaved
     ) {
+        // Smoothly interpolate listener position (walking glide) & orientation per audio frame,
+        // snapping immediately on first frame or large teleports (> 2.0 m).
+        if (!hasRenderedListener_) {
+            renderedListener_ = listenerSnap;
+            hasRenderedListener_ = true;
+        } else {
+            const float dx = listenerSnap.x - renderedListener_.x;
+            const float dy = listenerSnap.y - renderedListener_.y;
+            const float dz = listenerSnap.z - renderedListener_.z;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > 4.0f || distSq < 1e-6f) {
+                renderedListener_.x = listenerSnap.x;
+                renderedListener_.y = listenerSnap.y;
+                renderedListener_.z = listenerSnap.z;
+            } else {
+                renderedListener_.x += dx * posSmoothAlpha_;
+                renderedListener_.y += dy * posSmoothAlpha_;
+                renderedListener_.z += dz * posSmoothAlpha_;
+            }
+
+            const float dYaw = wrapAngleDeg(listenerSnap.yawDeg - renderedListener_.yawDeg);
+            const float dPitch = listenerSnap.pitchDeg - renderedListener_.pitchDeg;
+            const float dRoll = listenerSnap.rollDeg - renderedListener_.rollDeg;
+            renderedListener_.yawDeg = (std::fabs(dYaw) < 0.05f)
+                ? listenerSnap.yawDeg
+                : wrapAngleDeg(renderedListener_.yawDeg + dYaw * oriSmoothAlpha_);
+            renderedListener_.pitchDeg = (std::fabs(dPitch) < 0.05f)
+                ? listenerSnap.pitchDeg
+                : (renderedListener_.pitchDeg + dPitch * oriSmoothAlpha_);
+            renderedListener_.rollDeg = (std::fabs(dRoll) < 0.05f)
+                ? listenerSnap.rollDeg
+                : (renderedListener_.rollDeg + dRoll * oriSmoothAlpha_);
+        }
+
         const IPLCoordinateSpace3 listenerSpace = poseToSteamSpace(
-            listenerSnap.x, listenerSnap.y, listenerSnap.z,
-            listenerSnap.yawDeg, listenerSnap.pitchDeg, listenerSnap.rollDeg
+            renderedListener_.x, renderedListener_.y, renderedListener_.z,
+            renderedListener_.yawDeg, renderedListener_.pitchDeg, renderedListener_.rollDeg
         );
         if (reflectionResetPending_.exchange(false, std::memory_order_acq_rel)) {
             for (auto& slot : sources_) {

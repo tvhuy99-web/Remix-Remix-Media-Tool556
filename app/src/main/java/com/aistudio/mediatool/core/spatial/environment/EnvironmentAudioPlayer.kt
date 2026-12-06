@@ -12,6 +12,7 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -257,6 +258,11 @@ class EnvironmentAudioPlayer(
             )
             noisyReceiverRegistered = true
         }
+        DiagnosticLogger.info(
+            component = "EnvironmentAudioPlayer",
+            event = "env_player_init",
+            fields = mapOf("native_ready" to (bridge?.isOpen == true), "has_sofa" to (sofaHrtfPath != null)),
+        )
         scope.launch { preloadSpatialSfxAssets() }
         startAudioEngine()
     }
@@ -1235,8 +1241,15 @@ class EnvironmentAudioPlayer(
                     track.write(stereoOut, 0, stereoOut.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
-        } catch (_: Throwable) {
-            // AudioTrack / thread interrupted during release.
+        } catch (t: Throwable) {
+            if (!released.get()) {
+                DiagnosticLogger.error(
+                    component = "EnvironmentAudioPlayer",
+                    event = "playback_loop_error",
+                    message = t.message,
+                    error = t,
+                )
+            }
         } finally {
             runCatching { track.pause() }
             runCatching { track.flush() }

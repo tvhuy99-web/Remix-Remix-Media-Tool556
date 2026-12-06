@@ -105,7 +105,13 @@ object ProcessExitDiagnostics {
 
     fun recoverPreviousExit(context: Context) {
         val app = context.applicationContext
-        val checkpoint = load(app) ?: return
+        val checkpoint = load(app)
+        if (checkpoint == null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                recoverUnexpectedCrashApi30(app)
+            }
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             recoverApi30(app, checkpoint)
         } else {
@@ -172,6 +178,62 @@ object ProcessExitDiagnostics {
             message = message,
             handledAt = exitInfo?.timestamp ?: System.currentTimeMillis(),
         )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun recoverUnexpectedCrashApi30(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val handledAt = prefs.getLong(KEY_HANDLED_EXIT_AT, 0L)
+        val activityManager = context.getSystemService(ActivityManager::class.java)
+        val exitInfo = runCatching {
+            activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 8)
+                .firstOrNull { info ->
+                    info.timestamp > handledAt && isCrashOrAbort(info)
+                }
+        }.getOrNull() ?: return
+
+        val reason = reasonName(exitInfo)
+        val traceSnippet = runCatching {
+            exitInfo.traceInputStream?.bufferedReader()?.use { reader ->
+                val sb = StringBuilder()
+                var lines = 0
+                while (lines < 35 && sb.length < 2400) {
+                    val line = reader.readLine() ?: break
+                    sb.append(line).append('
+')
+                    lines++
+                }
+                sb.toString().trim().takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+
+        DiagnosticLogger.error(
+            component = "ProcessExitDiagnostics",
+            event = "previous_unexpected_exit",
+            message = "Lần chạy trước kết thúc bất thường ($reason)",
+            fields = mapOf(
+                "exit_reason" to reason,
+                "exit_status" to exitInfo.status,
+                "exit_importance" to exitInfo.importance,
+                "exit_pss_kb" to exitInfo.pss,
+                "exit_rss_kb" to exitInfo.rss,
+                "exit_description" to exitInfo.description,
+                "trace_snippet" to traceSnippet,
+            ),
+        )
+        prefs.edit().putLong(KEY_HANDLED_EXIT_AT, exitInfo.timestamp).commit()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun isCrashOrAbort(info: ApplicationExitInfo): Boolean = when (info.reason) {
+        ApplicationExitInfo.REASON_CRASH,
+        ApplicationExitInfo.REASON_CRASH_NATIVE,
+        ApplicationExitInfo.REASON_ANR,
+        ApplicationExitInfo.REASON_LOW_MEMORY,
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+        ApplicationExitInfo.REASON_SIGNALED,
+        -> true
+        else -> false
     }
 
     private fun completeRecovery(

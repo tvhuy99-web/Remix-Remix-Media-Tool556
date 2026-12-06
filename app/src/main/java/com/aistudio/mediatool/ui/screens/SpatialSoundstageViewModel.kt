@@ -61,7 +61,9 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
     val spatialProcessor = SpatialAudioProcessor(appContext, _config.value) { errMsg ->
         _toastMessages.tryEmit(errMsg)
     }
-    val multiPlayer = MultiLayerAudioPlayer(appContext, _config.value)
+    val multiPlayer = MultiLayerAudioPlayer(appContext, _config.value) { errMsg ->
+        _toastMessages.tryEmit(errMsg)
+    }
     val headTracker = HeadTrackingController(appContext) { yawDeg, pitchDeg ->
         spatialProcessor.updateListenerOrientation(yawDeg, pitchDeg)
         multiPlayer.updateListenerOrientation(yawDeg, pitchDeg)

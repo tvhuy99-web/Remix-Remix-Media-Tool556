@@ -767,7 +767,7 @@ fun SpatialSoundstageScreen(
                         }
                     }
 
-                    if (isEnvironmentMode) {
+                    if (!isBrirActive) {
                         val sofaName = config.customSofaPath
                             ?.let { File(it).name.substringAfter('_') }
                             ?.takeIf(String::isNotBlank)
@@ -788,11 +788,11 @@ fun SpatialSoundstageScreen(
                                 onClick = {
                                     config.customSofaPath?.let(::File)?.delete()
                                     updateConfig(config.copy(customSofaPath = null), preservePreset = true)
-                                    Toast.makeText(context, "Đã quay về HRTF mặc định Steam Audio", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Đã quay về HRTF mặc định", Toast.LENGTH_SHORT).show()
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("Dùng HRTF mặc định Steam Audio")
+                                Text("Dùng HRTF mặc định")
                             }
                         }
                     }

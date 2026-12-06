@@ -18,12 +18,14 @@ object RealtimeSpatialBridge {
         sampleRate: Int,
         frameSize: Int = DEFAULT_FRAME_SIZE,
         brirPath: String? = null,
+        sofaPath: String? = null,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
         val handle = nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             brirPath = brirPath.orEmpty(),
+            sofaPath = sofaPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
         return RealtimeSpatialSessionHandle(handle)
@@ -33,12 +35,14 @@ object RealtimeSpatialBridge {
         sampleRate: Int,
         numObjects: Int,
         frameSize: Int = DEFAULT_FRAME_SIZE,
+        sofaPath: String? = null,
     ): MultiSpatialSessionHandle {
         loadResult.getOrThrow()
         val handle = nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             numObjects = numObjects.coerceIn(1, 6),
+            sofaPath = sofaPath.orEmpty(),
         )
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
         return MultiSpatialSessionHandle(handle)
@@ -74,6 +78,7 @@ object RealtimeSpatialBridge {
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
             brirPath = brirPath.orEmpty(),
+            sofaPath = if (brirPath.isNullOrEmpty()) v.customSofaPath.orEmpty() else "",
             inputChannels = inputChannels,
             sampleRate = sampleRate,
             frameSize = frameSize,
@@ -150,6 +155,7 @@ object RealtimeSpatialBridge {
         val ok = nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
             outputPath = outputPcm.absolutePath,
+            sofaPath = v.customSofaPath.orEmpty(),
             sampleRate = sampleRate,
             frameSize = frameSize,
             enabled = v.enabled,
@@ -230,6 +236,7 @@ object RealtimeSpatialBridge {
     }
 
     internal fun isBrirLoaded(handle: Long): Boolean = nativeIsBrirLoaded(handle)
+    internal fun isSofaLoaded(handle: Long): Boolean = nativeIsSofaLoaded(handle)
     internal fun resetSession(handle: Long) = nativeResetSession(handle)
     internal fun destroySession(handle: Long) = nativeDestroySession(handle)
 
@@ -287,31 +294,34 @@ object RealtimeSpatialBridge {
         nativeProcessMultiInterleaved(handle, flatInputs, output, numFrames)
     }
 
+    internal fun isMultiSofaLoaded(handle: Long): Boolean = nativeIsMultiSofaLoaded(handle)
     internal fun resetMultiSession(handle: Long) = nativeResetMultiSession(handle)
     internal fun destroyMultiSession(handle: Long) = nativeDestroyMultiSession(handle)
 
     const val DEFAULT_FRAME_SIZE = 512
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
-    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String): Long
+    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String, sofaPath: String): Long
     private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float)
     private external fun nativeIsBrirLoaded(handle: Long): Boolean
+    private external fun nativeIsSofaLoaded(handle: Long): Boolean
     private external fun nativeUpdateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, inputChannels: Int, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, sofaPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
-    private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int): Long
+    private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
     private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
     private external fun nativeUpdateMultiListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeUpdateMultiObjectParams(handle: Long, objIndex: Int, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, gainDb: Float, muted: Boolean, solo: Boolean, reverbSend: Float)
     private external fun nativeSetMultiHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessMultiInterleaved(handle: Long, objectInputsFlat: FloatArray, output: FloatArray, numFrames: Int)
     private external fun nativeResetMultiSession(handle: Long)
+    private external fun nativeIsMultiSofaLoaded(handle: Long): Boolean
     private external fun nativeDestroyMultiSession(handle: Long)
-    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 }
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
@@ -354,6 +364,11 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
         ptr != 0L && RealtimeSpatialBridge.isBrirLoaded(ptr)
     }
 
+    fun isSofaLoaded(): Boolean = rwLock.read {
+        val ptr = handle.get()
+        ptr != 0L && RealtimeSpatialBridge.isSofaLoaded(ptr)
+    }
+
     fun reset() = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.resetSession(ptr)
@@ -394,6 +409,11 @@ class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Clos
         if (ptr != 0L) {
             RealtimeSpatialBridge.processMultiInterleaved(ptr, flatInputs, output, numFrames)
         }
+    }
+
+    fun isSofaLoaded(): Boolean = rwLock.read {
+        val ptr = handle.get()
+        ptr != 0L && RealtimeSpatialBridge.isMultiSofaLoaded(ptr)
     }
 
     fun reset() = rwLock.read {

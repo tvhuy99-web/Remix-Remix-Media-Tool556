@@ -46,6 +46,7 @@ class SpatialAudioProcessor(
     private var appliedAssetKey: String? = null
     private var activeSampleRate: Int = 0
     private var activeBrirPath: String? = null
+    private var activeSofaPath: String? = null
     private var failedSessionKey: String? = null
     private var session: RealtimeSpatialSessionHandle? = null
 
@@ -67,7 +68,7 @@ class SpatialAudioProcessor(
     }
 
     private fun assetKeyFor(cfg: SoundstageConfig): String =
-        "${cfg.mode.name}|${cfg.selectedBrirRoomId}|${cfg.brirPreset.name}|${cfg.customBrirPath}|" +
+        "${cfg.mode.name}|${cfg.selectedBrirRoomId}|${cfg.brirPreset.name}|${cfg.customBrirPath}|${cfg.customSofaPath}|" +
             "${cfg.headphoneEqPreset.name}|${cfg.customEqPath}|${cfg.bassBoostDb}|${cfg.trebleBoostDb}"
 
     private fun scheduleResolveAssets(cfg: SoundstageConfig) {
@@ -263,13 +264,15 @@ class SpatialAudioProcessor(
         val target = desiredConfig.get()
         val assets = getOrResolveAssets(target)
         val resolvedBrir = assets.brirPath
+        val resolvedSofa = if (resolvedBrir == null) target.customSofaPath else null
         if (session != null &&
             activeSampleRate == sampleRate &&
-            activeBrirPath == resolvedBrir
+            activeBrirPath == resolvedBrir &&
+            activeSofaPath == resolvedSofa
         ) {
             return
         }
-        val attemptKey = "$sampleRate|$resolvedBrir"
+        val attemptKey = "$sampleRate|$resolvedBrir|$resolvedSofa"
         if (session == null && failedSessionKey == attemptKey) {
             return
         }
@@ -279,11 +282,14 @@ class SpatialAudioProcessor(
                 sampleRate = sampleRate,
                 frameSize = blockFrames,
                 brirPath = resolvedBrir,
+                sofaPath = resolvedSofa,
             )
             created.updateParams(target)
             created.setHeadphoneEq(assets.eqProfile)
             if (resolvedBrir != null && !created.isBrirLoaded()) {
                 onInitError?.invoke("Không thể nạp tệp phòng BRIR (định dạng hoặc số kênh không hỗ trợ), tạm dùng mô phỏng 3D.")
+            } else if (resolvedSofa != null && !created.isSofaLoaded()) {
+                onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
             }
             session = created
             appliedConfig = target
@@ -292,6 +298,7 @@ class SpatialAudioProcessor(
             appliedPitchDeg = 0f
             activeSampleRate = sampleRate
             activeBrirPath = resolvedBrir
+            activeSofaPath = resolvedSofa
             failedSessionKey = null
         }.onFailure { err ->
             failedSessionKey = attemptKey
@@ -312,8 +319,9 @@ class SpatialAudioProcessor(
         val target = desiredConfig.get()
         val assets = getOrResolveAssets(target)
         val resolvedBrir = assets.brirPath
+        val resolvedSofa = if (resolvedBrir == null) target.customSofaPath else null
         val sampleRate = inputAudioFormat.sampleRate
-        if (sampleRate > 0 && (sampleRate != activeSampleRate || resolvedBrir != activeBrirPath)) {
+        if (sampleRate > 0 && (sampleRate != activeSampleRate || resolvedBrir != activeBrirPath || resolvedSofa != activeSofaPath)) {
             ensureSession()
             return
         }
@@ -336,6 +344,7 @@ class SpatialAudioProcessor(
         session = null
         activeSampleRate = 0
         activeBrirPath = null
+        activeSofaPath = null
         appliedAssetKey = null
         failedSessionKey = null
     }

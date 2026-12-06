@@ -3,6 +3,7 @@
 
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
+#include "steam_sofa_binaural.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,11 +72,13 @@ public:
         int sampleRate,
         int frameSize,
         int numObjects,
+        const std::string& sofaPath,
         bool asyncSim
     )
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
           numObjects_(std::max(1, std::min(kMaxObjects, numObjects))),
+          sofaPath_(sofaPath),
           exportMode_(!asyncSim) {}
 
     ~MultiObjectSpatialSession() { destroy(); }
@@ -167,16 +170,45 @@ public:
             }
         }
 
-        const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringsL_[0]);
-        __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated multi-object OpenAL Soft direct delay: %d samples", calibratedDelay);
-        bassDelayL_.configure(calibratedDelay);
-        bassDelayR_.configure(calibratedDelay);
-        dryDelayL_.configure(calibratedDelay);
-        dryDelayR_.configure(calibratedDelay);
-        alSourcef(sources_[0], AL_GAIN, 0.72f);
-        for (int obj = 0; obj < numObjects_; ++obj) {
-            ringsL_[obj].resetWithLookahead();
-            ringsR_[obj].resetWithLookahead();
+        bool sofaLoaded = false;
+        if (!sofaPath_.empty()) {
+            if (sofaBank_.init(sampleRate_, frameSize_, numObjects_ * 2, sofaPath_)) {
+                for (int i = 0; i < numObjects_ * 2; ++i) {
+                    sofaInputs_[i].assign(static_cast<size_t>(frameSize_), 0.0f);
+                }
+                sofaOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
+                const int sofaDelay = sofaBank_.directDelaySamples();
+                __android_log_print(ANDROID_LOG_INFO, kTag, "Loaded SOFA HRTF for multi-object mode (delay: %d samples)", sofaDelay);
+                bassDelayL_.configure(sofaDelay);
+                bassDelayR_.configure(sofaDelay);
+                dryDelayL_.configure(sofaDelay);
+                dryDelayR_.configure(sofaDelay);
+                if (efxAvailable_) {
+                    for (int i = 0; i < numObjects_ * 2; ++i) {
+                        if (directFilters_[i]) {
+                            alFilterf(directFilters_[i], AL_LOWPASS_GAIN, 0.0f);
+                            alFilterf(directFilters_[i], AL_LOWPASS_GAINHF, 0.0f);
+                            alSourcei(sources_[i], AL_DIRECT_FILTER, static_cast<ALint>(directFilters_[i]));
+                        }
+                    }
+                }
+                sofaLoaded = true;
+            } else {
+                __android_log_print(ANDROID_LOG_WARN, kTag, "SOFA HRTF load failed in multi-object mode, falling back to OpenAL Soft HRTF");
+            }
+        }
+        if (!sofaLoaded) {
+            const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringsL_[0]);
+            __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated multi-object OpenAL Soft direct delay: %d samples", calibratedDelay);
+            bassDelayL_.configure(calibratedDelay);
+            bassDelayR_.configure(calibratedDelay);
+            dryDelayL_.configure(calibratedDelay);
+            dryDelayR_.configure(calibratedDelay);
+            alSourcef(sources_[0], AL_GAIN, 0.72f);
+            for (int obj = 0; obj < numObjects_; ++obj) {
+                ringsL_[obj].resetWithLookahead();
+                ringsR_[obj].resetWithLookahead();
+            }
         }
         sumDryL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumDryR_.assign(static_cast<size_t>(frameSize_), 0.0f);
@@ -269,6 +301,7 @@ public:
         bassDelayR_.reset();
         dryDelayL_.reset();
         dryDelayR_.reset();
+        sofaBank_.reset();
         headphoneEq_.reset();
         limiter_.reset();
         motionPhaseRad_ = 0.0;
@@ -322,6 +355,9 @@ public:
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
     }
+    bool isSofaLoaded() const {
+        return sofaBank_.isLoaded();
+    }
 
 private:
     void updateHasTailCacheLocked() {
@@ -360,8 +396,19 @@ private:
         mediatool_openal::applySourceRadius(sources_[obj * 2], global_.sourceRadiusM);
         mediatool_openal::applySourceRadius(sources_[obj * 2 + 1], global_.sourceRadiusM);
         if (efxAvailable_) {
-            mediatool_openal::applyRearHeadDirectFilter(sources_[obj * 2], directFilters_[obj * 2], pL, listenerYawDeg_, listenerPitchDeg_);
-            mediatool_openal::applyRearHeadDirectFilter(sources_[obj * 2 + 1], directFilters_[obj * 2 + 1], pR, listenerYawDeg_, listenerPitchDeg_);
+            if (sofaBank_.isLoaded()) {
+                for (int ch = 0; ch < 2; ++ch) {
+                    const int idx = obj * 2 + ch;
+                    if (directFilters_[idx]) {
+                        alFilterf(directFilters_[idx], AL_LOWPASS_GAIN, 0.0f);
+                        alFilterf(directFilters_[idx], AL_LOWPASS_GAINHF, 0.0f);
+                        alSourcei(sources_[idx], AL_DIRECT_FILTER, static_cast<ALint>(directFilters_[idx]));
+                    }
+                }
+            } else {
+                mediatool_openal::applyRearHeadDirectFilter(sources_[obj * 2], directFilters_[obj * 2], pL, listenerYawDeg_, listenerPitchDeg_);
+                mediatool_openal::applyRearHeadDirectFilter(sources_[obj * 2 + 1], directFilters_[obj * 2 + 1], pR, listenerYawDeg_, listenerPitchDeg_);
+            }
         }
     }
 
@@ -504,11 +551,18 @@ private:
                 }
                 const float mid = 0.5f * (procL + procR);
                 const float side = 0.5f * (procL - procR) * sideGain;
-                ringsL_[obj].pushSample(mid + side);
-                ringsR_[obj].pushSample(mid - side);
+                const float sL = mid + side;
+                const float sR = mid - side;
+                ringsL_[obj].pushSample(sL);
+                ringsR_[obj].pushSample(sR);
+                if (sofaBank_.isLoaded()) {
+                    sofaInputs_[obj * 2][static_cast<size_t>(i)] = sL;
+                    sofaInputs_[obj * 2 + 1][static_cast<size_t>(i)] = sR;
+                }
             }
         }
 
+        float curAzOff = 0.0f;
         if (global_.motionMode == 1 || global_.motionMode == 2) {
             const double speed = static_cast<double>(clampF(global_.motionSpeedHz, 0.02f, 0.35f, 0.08f));
             motionPhaseRad_ += 2.0 * static_cast<double>(mediatool_openal::kPi) * speed *
@@ -516,22 +570,51 @@ private:
             if (motionPhaseRad_ > 2.0 * static_cast<double>(mediatool_openal::kPi) * 1000.0) {
                 motionPhaseRad_ = std::fmod(motionPhaseRad_, 2.0 * static_cast<double>(mediatool_openal::kPi));
             }
-            const float azOff = mediatool_openal::computeMotionAzimuthOffsetDeg(global_.motionMode, motionPhaseRad_);
+            curAzOff = mediatool_openal::computeMotionAzimuthOffsetDeg(global_.motionMode, motionPhaseRad_);
             const float angVel = mediatool_openal::computeMotionAngularVelRadPerSec(global_.motionMode, motionPhaseRad_, global_.motionSpeedHz);
             for (int obj = 0; obj < numObjects_; ++obj) {
-                applyObjectPoseLocked(obj, azOff, angVel);
+                applyObjectPoseLocked(obj, curAzOff, angVel);
             }
         }
 
-        for (int s = 0; s < numObjects_ * 2; ++s) {
-            ALint state = AL_INITIAL;
-            alGetSourcei(sources_[s], AL_SOURCE_STATE, &state);
-            if (state != AL_PLAYING) {
-                alSourcePlay(sources_[s]);
+        const bool useSofa = sofaBank_.isLoaded();
+        const bool needOpenAlWet = !useSofa || (efxAvailable_ &&
+            ((global_.roomPreset > 0 && global_.roomWet > 0.001f) || (global_.auxEffect > 0 && global_.auxEffectMix > 0.001f)));
+        if (needOpenAlWet) {
+            for (int s = 0; s < numObjects_ * 2; ++s) {
+                ALint state = AL_INITIAL;
+                alGetSourcei(sources_[s], AL_SOURCE_STATE, &state);
+                if (state != AL_PLAYING) {
+                    alSourcePlay(sources_[s]);
+                }
             }
+            alcRenderSamplesSOFT(device_, renderOut_.data(), count);
         }
 
-        alcRenderSamplesSOFT(device_, renderOut_.data(), count);
+        if (useSofa) {
+            const float* monoPtrs[kMaxObjects * 2]{};
+            float azs[kMaxObjects * 2]{};
+            float els[kMaxObjects * 2]{};
+            float dists[kMaxObjects * 2]{};
+            for (int obj = 0; obj < numObjects_; ++obj) {
+                const auto& op = objects_[obj];
+                const float wNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
+                const float halfAngle = std::min(85.0f, 48.0f * wNorm);
+                const float dist = clampF(op.distanceM, 0.5f, 5.0f, 1.5f);
+                const float centerAz = op.azimuthDeg + curAzOff;
+                monoPtrs[obj * 2] = sofaInputs_[obj * 2].data();
+                monoPtrs[obj * 2 + 1] = sofaInputs_[obj * 2 + 1].data();
+                azs[obj * 2] = centerAz - halfAngle;
+                azs[obj * 2 + 1] = centerAz + halfAngle;
+                els[obj * 2] = op.elevationDeg;
+                els[obj * 2 + 1] = op.elevationDeg;
+                dists[obj * 2] = dist;
+                dists[obj * 2 + 1] = dist;
+            }
+            sofaBank_.processSources(
+                monoPtrs, azs, els, dists, 0.72f, listenerYawDeg_, listenerPitchDeg_, sofaOut_.data(), count
+            );
+        }
 
         const float targetWet = global_.enabled ? 1.0f : 0.0f;
         for (int i = 0; i < count; ++i) {
@@ -542,8 +625,14 @@ private:
             const float dryR = dryDelayR_.process(sumDryR_[static_cast<size_t>(i)]);
             const float bassDelayedL = bassDelayL_.process(sumBassL_[static_cast<size_t>(i)]);
             const float bassDelayedR = bassDelayR_.process(sumBassR_[static_cast<size_t>(i)]);
-            const float spL = renderOut_[static_cast<size_t>(i * 2)] + bassDelayedL;
-            const float spR = renderOut_[static_cast<size_t>(i * 2 + 1)] + bassDelayedR;
+            const float directWetL = useSofa
+                ? (sofaOut_[static_cast<size_t>(i * 2)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2)] : 0.0f))
+                : renderOut_[static_cast<size_t>(i * 2)];
+            const float directWetR = useSofa
+                ? (sofaOut_[static_cast<size_t>(i * 2 + 1)] + (needOpenAlWet ? renderOut_[static_cast<size_t>(i * 2 + 1)] : 0.0f))
+                : renderOut_[static_cast<size_t>(i * 2 + 1)];
+            const float spL = directWetL + bassDelayedL;
+            const float spR = directWetR + bassDelayedR;
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
             float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
             headphoneEq_.processStereo(outL, outR);
@@ -556,6 +645,7 @@ private:
     void destroy() {
         std::lock_guard<std::mutex> lock(audioMutex_);
         initialized_ = false;
+        sofaBank_.clear();
         if (context_) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
             const int totalSources = numObjects_ * 2;
@@ -634,6 +724,7 @@ private:
     int sampleRate_;
     int frameSize_;
     int numObjects_;
+    std::string sofaPath_;
     bool exportMode_ = false;
 
     std::mutex audioMutex_;
@@ -663,6 +754,9 @@ private:
     mediatool_openal::LookaheadLimiter limiter_{};
 
     std::vector<float> sumDryL_, sumDryR_, sumBassL_, sumBassR_, bassEnvBuf_, renderOut_;
+    mediatool_openal::SteamSofaBinauralBank sofaBank_{};
+    std::vector<float> sofaInputs_[kMaxObjects * 2];
+    std::vector<float> sofaOut_;
 
     ALCdevice* device_ = nullptr;
     ALCcontext* context_ = nullptr;
@@ -686,13 +780,15 @@ private:
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeCreateMultiSession(
-    JNIEnv*,
+    JNIEnv* env,
     jobject,
     jint sampleRate,
     jint frameSize,
-    jint numObjects
+    jint numObjects,
+    jstring sofaPathJ
 ) {
-    auto* session = new MultiObjectSpatialSession(sampleRate, frameSize, numObjects, true);
+    const std::string sofaPath = jstrToStd(env, sofaPathJ);
+    auto* session = new MultiObjectSpatialSession(sampleRate, frameSize, numObjects, sofaPath, true);
     std::string err;
     if (!session->init(err)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "multi init failed: %s", err.c_str());
@@ -853,6 +949,16 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeResetMultiS
     if (handle != 0L) reinterpret_cast<MultiObjectSpatialSession*>(handle)->reset();
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeIsMultiSofaLoaded(
+    JNIEnv*,
+    jobject,
+    jlong handle
+) {
+    if (handle == 0L) return JNI_FALSE;
+    return reinterpret_cast<MultiObjectSpatialSession*>(handle)->isSofaLoaded() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeDestroyMultiSession(
     JNIEnv*,
@@ -868,6 +974,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     jobject,
     jobjectArray inputPathsJ,
     jstring outputPathJ,
+    jstring sofaPathJ,
     jint sampleRate,
     jint frameSize,
     jboolean enabled,
@@ -911,7 +1018,8 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         env->DeleteLocalRef(s);
     }
 
-    MultiObjectSpatialSession session(sampleRate, frameSize, numObjects, false);
+    const std::string sofaPath = jstrToStd(env, sofaPathJ);
+    MultiObjectSpatialSession session(sampleRate, frameSize, numObjects, sofaPath, false);
     std::string err;
     if (!session.init(err)) return JNI_FALSE;
 

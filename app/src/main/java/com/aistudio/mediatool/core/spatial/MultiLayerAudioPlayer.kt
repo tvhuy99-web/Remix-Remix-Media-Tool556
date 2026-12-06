@@ -46,6 +46,7 @@ import kotlinx.coroutines.withContext
 class MultiLayerAudioPlayer(
     context: Context,
     initialConfig: SoundstageConfig = SoundstageConfig(),
+    private val onInitError: ((String) -> Unit)? = null,
 ) {
     data class LoadedStemTrack(
         val layer: SoundstageLayer,
@@ -504,6 +505,7 @@ class MultiLayerAudioPlayer(
             var activeTrebleBoostDb = appliedConfig.trebleBoostDb
             var activeSpeed = appliedConfig.playbackSpeed
             var activePitch = appliedConfig.pitchSemitones
+            var activeSofaPath = appliedConfig.customSofaPath
 
             fun applyAudioTrackPlaybackParams(cfg: SoundstageConfig) {
                 runCatching {
@@ -517,29 +519,33 @@ class MultiLayerAudioPlayer(
             var nativeSession: MultiSpatialSessionHandle? = null
             val readers = mutableListOf<BufferedStereoPcmReader>()
             try {
-                val activeSession = RealtimeSpatialBridge.createMultiSession(
+                var activeSession = RealtimeSpatialBridge.createMultiSession(
                     sampleRate = SAMPLE_RATE,
                     numObjects = numObjects,
                     frameSize = BLOCK_FRAMES,
+                    sofaPath = activeSofaPath,
                 )
                 nativeSession = activeSession
+                if (activeSofaPath != null && !activeSession.isSofaLoaded()) {
+                    onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
+                }
 
                 fun currentPoseFor(idx: Int, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?): LayerSpatialPose {
                     if (custom != null && idx in custom.indices) return custom[idx]
                     return cfg.poseFor(tracks[idx].layer)
                 }
 
-                fun pushAllParams(cfg: SoundstageConfig, custom: List<LayerSpatialPose>?) {
-                    activeSession.updateGlobal(cfg)
+                fun pushAllParams(sess: MultiSpatialSessionHandle, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?) {
+                    sess.updateGlobal(cfg)
                     tracks.forEachIndexed { idx, _ ->
-                        activeSession.updateObject(idx, currentPoseFor(idx, cfg, custom))
+                        sess.updateObject(idx, currentPoseFor(idx, cfg, custom))
                     }
-                    activeSession.setHeadphoneEq(
+                    sess.setHeadphoneEq(
                         HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb),
                     )
                     applyAudioTrackPlaybackParams(cfg)
                 }
-                pushAllParams(appliedConfig, appliedCustomPoses)
+                pushAllParams(activeSession, appliedConfig, appliedCustomPoses)
 
                 for (t in tracks) {
                     readers += BufferedStereoPcmReader(RandomAccessFile(t.pcmFile, "r"))
@@ -589,7 +595,28 @@ class MultiLayerAudioPlayer(
                     val target = desiredConfig.get()
                     val targetCustom = customSpeakerPoses.get()
                     if (target != appliedConfig || targetCustom != appliedCustomPoses) {
-                        run {
+                        if (target.customSofaPath != activeSofaPath) {
+                            runCatching { activeSession.close() }
+                            activeSofaPath = target.customSofaPath
+                            activeSession = RealtimeSpatialBridge.createMultiSession(
+                                sampleRate = SAMPLE_RATE,
+                                numObjects = numObjects,
+                                frameSize = BLOCK_FRAMES,
+                                sofaPath = activeSofaPath,
+                            )
+                            nativeSession = activeSession
+                            if (activeSofaPath != null && !activeSession.isSofaLoaded()) {
+                                onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
+                            }
+                            pushAllParams(activeSession, target, targetCustom)
+                            activeSession.updateListenerOrientation(appliedYaw, appliedPitch)
+                            activeEqPreset = target.headphoneEqPreset
+                            activeEqPath = target.customEqPath
+                            activeBassBoostDb = target.bassBoostDb
+                            activeTrebleBoostDb = target.trebleBoostDb
+                            activeSpeed = target.playbackSpeed
+                            activePitch = target.pitchSemitones
+                        } else {
                             activeSession.updateGlobal(target)
                             tracks.forEachIndexed { idx, _ ->
                                 activeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))

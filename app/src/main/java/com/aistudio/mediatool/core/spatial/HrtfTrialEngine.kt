@@ -66,7 +66,10 @@ internal class HrtfTrialEngine(context: Context) {
             val a = renderRaw(candidateA, listOf(spec)).single()
             val b = renderRaw(candidateB, listOf(spec)).single()
             val matched = HrtfTrialSignals.matchLevels(listOf(a, b))
-            Clip(spec, matched[0]) to Clip(spec, matched[1])
+            // Equal playback duration prevents trailing padding length from revealing
+            // which candidate was chosen; preserve all actual HRIR samples.
+            val length = maxOf(matched[0].size, matched[1].size)
+            Clip(spec, matched[0].copyOf(length)) to Clip(spec, matched[1].copyOf(length))
         }
 
     private suspend fun renderRaw(candidateId: String?, specs: List<HrtfTrialSpec>): List<FloatArray> {

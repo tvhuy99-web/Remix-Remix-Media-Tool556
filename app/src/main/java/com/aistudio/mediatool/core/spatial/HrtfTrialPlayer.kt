@@ -151,6 +151,19 @@ internal class HrtfTrialPlayer(context: Context) {
                     }
                     if (n == 0) delay(3)
                 }
+                // The playback head reports consumed frames, not physical earbud
+                // output. Queue a fixed silent guard so pausing after drain is less
+                // likely to truncate the last audible frame on buffered routes.
+                var guardSamples = HrtfTrialSignals.SAMPLE_RATE * 2 * 400 / 1000
+                while (guardSamples > 0) {
+                    checkRoute()
+                    check(SystemClock.elapsedRealtime() < deadline) { "Hết thời gian xả đường phát âm thử." }
+                    val n = output.write(silence, 0, minOf(silence.size, guardSamples), AudioTrack.WRITE_NON_BLOCKING)
+                    check(n >= 0 && n % 2 == 0)
+                    queued += n / 2
+                    guardSamples -= n
+                    if (n == 0) delay(3)
+                }
                 while ((output.playbackHeadPosition.toLong() and 0xffffffffL) < queued) {
                     checkRoute()
                     check(SystemClock.elapsedRealtime() < deadline) { "Không xác nhận được âm thử đã phát hết." }

@@ -338,7 +338,10 @@ internal fun HrtfCalibrationDialog(
                     Text(if (result.decision.recommend) "HRTF được đề xuất" else "Giữ HRTF tham chiếu",
                         style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                     Text(name(chosen), style = MaterialTheme.typography.headlineSmall)
-                    if (chosen == null) Text("Hồ sơ dùng Steam Audio Default.", style = MaterialTheme.typography.bodySmall)
+                    if (chosen == null) Text(
+                        if (currentPath == null) "Steam Audio Default khác mặc định OpenAL. Chỉ lưu nếu muốn giữ cấu hình hiện tại."
+                        else "Hồ sơ dùng Steam Audio Default.",
+                        style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("Tham chiếu")
@@ -350,7 +353,7 @@ internal fun HrtfCalibrationDialog(
                         }
                     }
                     Text(if (result.decision.recommend) "Thắng ${result.decision.pairedWins}/6 cặp xác nhận."
-                        else "Chưa đủ bằng chứng để đổi HRTF.")
+                        else "Chưa đủ bằng chứng để đổi HRTF tham chiếu.")
                     HrtfScoreRows(result.referenceScore, score)
                     TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) "Thu gọn" else "Chi tiết kết quả") }
                     if (showDetails) {
@@ -391,7 +394,9 @@ internal fun HrtfCalibrationDialog(
                 Button(onClick = {
                     if (savedRoute != null) perform("Đang lưu…") { onSave(profileName, savedRoute, result, true) }
                 }, enabled = !busy && profileName.isNotBlank() && savedRoute != null,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Lưu và sử dụng") }
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                    Text(if (!result.decision.recommend && currentPath == null) "Lưu và dùng Steam Audio" else "Lưu và sử dụng")
+                }
                 OutlinedButton(onClick = {
                     if (savedRoute != null) perform("Đang lưu…") { onSave(profileName, savedRoute, result, false) }
                 }, enabled = !busy && profileName.isNotBlank() && savedRoute != null,

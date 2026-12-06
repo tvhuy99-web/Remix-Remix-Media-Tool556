@@ -21,8 +21,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -104,6 +102,8 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.20f))
             val brirPath = BrirAssetStore.resolveBrirPath(context, config)
+            if (config.mode == SoundstageMode.BRIR_ROOM) check(brirPath != null) { "Không tìm thấy BRIR đã chọn." }
+            HrtfSelection.requireUsable(if (brirPath == null) config.customSofaPath else null)
             val sourceChannels = probeAudioChannels(localSource)
             val decodeChannels = when {
                 sourceChannels >= 8 -> 8
@@ -117,78 +117,47 @@ class SoundstageExporter(
             val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed)
             val videoBytes = if (hasVideo) localSource.length() * 2L else 0L
             SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes, "xuất Không gian 3D")
-            val decodePipe = runCatching { FFmpegKitConfig.registerNewFFmpegPipe(context) }.getOrNull()
-            if (decodePipe != null) {
-                emit(ExportState.Progress(0.35f))
-                MediaProcessingForegroundController.update(context, taskId, "Đang giải mã & render trực tiếp Không gian 3D")
-                val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                    "-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"$decodePipe\""
-                try {
-                    coroutineScope {
-                        val decodeJob = async(Dispatchers.IO) { runFfmpeg(decodeCmd) }
-                        val renderJob = async(Dispatchers.IO) {
-                            try {
-                                renderOwned {
-                                    RealtimeSpatialBridge.renderFile(
-                                        inputPcm = File(decodePipe),
-                                        outputPcm = renderedPcm,
-                                        config = config,
-                                        brirPath = brirPath,
-                                        inputChannels = decodeChannels,
-                                        sampleRate = 48_000,
-                                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                                        flushTail = !hasVideo,
-                                        isStreamingPipe = true,
-                                    )
-                                }
-                            } catch (err: IllegalStateException) {
-                                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
-                                throw err
-                            }
-                        }
-                        val decodeResult = decodeJob.await()
-                        if (!ReturnCode.isSuccess(decodeResult)) {
-                            cancelOwnedNativeRender()
-                            renderJob.cancel()
-                            error("Không thể giải mã tệp nguồn")
-                        }
-                        renderJob.await()
-                    }
-                } finally {
-                    runCatching { FFmpegKitConfig.closeFFmpegPipe(decodePipe) }
-                }
-            } else {
-                SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes + SpatialStorageBudget.framesBytes(estimatedFrames, decodeChannels), "giải mã và xuất Không gian 3D")
-                val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                    "-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
-                val decodeResult = runFfmpeg(decodeCmd)
-                require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile && decodedPcm.length() >= 8L) {
-                    "Không thể giải mã tệp nguồn"
-                }
-                coroutineContext.ensureActive()
-
-                emit(ExportState.Progress(0.45f))
-                MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
-                try {
-                    renderOwned {
-                        RealtimeSpatialBridge.renderFile(
-                            inputPcm = decodedPcm,
-                            outputPcm = renderedPcm,
-                            config = config,
-                            brirPath = brirPath,
-                            inputChannels = decodeChannels,
-                            sampleRate = 48_000,
-                            frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                            flushTail = !hasVideo,
-                        )
-                    }
-                } catch (err: IllegalStateException) {
-                    if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
-                    throw err
-                } finally {
-                    decodedPcm.delete()
-                }
+            // A FIFO writer can block forever if HRTF/BRIR native initialization
+            // fails before the reader opens, or if FFmpeg fails before opening
+            // the writer. Stage exact Float32 PCM on disk instead. No resampling
+            // or precision change compared to the previous decoder command.
+            SpatialStorageBudget.requireFree(workDir, Math.addExact(Math.addExact(exportBytes, videoBytes),
+                SpatialStorageBudget.framesBytes(estimatedFrames, decodeChannels)), "giải mã và xuất Không gian 3D")
+            emit(ExportState.Progress(0.35f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang giải mã PCM Float32")
+            val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
+                "-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+            val decodeResult = runFfmpeg(decodeCmd)
+            val frameBytes = decodeChannels * 4L
+            require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile &&
+                decodedPcm.length() >= frameBytes && decodedPcm.length() % frameBytes == 0L) {
+                "Không thể giải mã đầy đủ tệp nguồn"
             }
+            coroutineContext.ensureActive()
+            // Recheck with measured frame count (metadata can be absent or wrong).
+            val actualFrames = decodedPcm.length() / frameBytes
+            SpatialStorageBudget.requireFree(workDir, Math.addExact(
+                SpatialStorageBudget.exportBytes(actualFrames, config.normalized().playbackSpeed), videoBytes),
+                "render Không gian 3D")
+            emit(ExportState.Progress(0.45f))
+            MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
+            try {
+                renderOwned {
+                    RealtimeSpatialBridge.renderFile(
+                        inputPcm = decodedPcm,
+                        outputPcm = renderedPcm,
+                        config = config,
+                        brirPath = brirPath,
+                        inputChannels = decodeChannels,
+                        sampleRate = 48_000,
+                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                        flushTail = !hasVideo,
+                    )
+                }
+            } catch (err: IllegalStateException) {
+                if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
+                throw err
+            } finally { decodedPcm.delete() }
             coroutineContext.ensureActive()
 
             emit(ExportState.Progress(0.80f))

@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
 import android.net.Uri
+import android.system.Os
 import android.util.AtomicFile
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.SpatialStorageBudget
@@ -73,6 +74,12 @@ internal class HrtfLibrary(context: Context) {
         )
     }.getOrNull()
 
+    /** Verify the content address, never trust the filename or length alone. */
+    private fun bytesMatch(file: File, id: String): Boolean = runCatching {
+        SofaFileChecks.requireContainer(file)
+        SofaFileChecks.sha256(file) == id
+    }.getOrDefault(false)
+
     private fun listLocked(): List<HrtfLibraryEntry> =
         dir.listFiles().orEmpty().filter { it.name.endsWith(".json") && SofaFileChecks.isId(it.nameWithoutExtension) }
             .mapNotNull { read(it.nameWithoutExtension) }
@@ -125,7 +132,8 @@ internal class HrtfLibrary(context: Context) {
             mutex.withLock {
                 require(candidate in HrtfCatalog.candidates)
                 prepareDir()
-                listLocked().firstOrNull { it.catalogId == candidate.id }?.let { return@withLock verifyLocked(it.id) }
+                listLocked().firstOrNull { it.catalogId == candidate.id && bytesMatch(dataFile(it.id), it.id) }
+                    ?.let { return@withLock verifyLocked(it.id) }
                 val connection = URL(candidate.url).openConnection() as HttpURLConnection
                 try {
                     connection.connectTimeout = 15_000
@@ -177,7 +185,7 @@ internal class HrtfLibrary(context: Context) {
             SofaFileChecks.requireContainer(part)
             val id = digest.digest().toHex()
             val existing = read(id)
-            if (existing != null) {
+            if (existing != null && bytesMatch(dataFile(id), id)) {
                 val verified = verifyLocked(id)
                 // Attach provenance only when the same bytes came directly from the catalog.
                 return if (candidate != null && verified.catalogId == null) verified.copy(
@@ -186,24 +194,25 @@ internal class HrtfLibrary(context: Context) {
                 ).also(::write) else verified
             }
             val entries = listLocked()
-            require(entries.size < MAX_ENTRIES) { "Thư viện đã đạt giới hạn 64 HRTF." }
+            require(existing != null || entries.size < MAX_ENTRIES) { "Thư viện đã đạt giới hạn 64 HRTF." }
             val storedBytes = dir.listFiles().orEmpty().filter { it.name.endsWith(".sofa") }.sumOf { it.length() }
             val destination = dataFile(id)
-            require(storedBytes + (if (destination.exists()) 0L else count) <= MAX_LIBRARY_BYTES) {
+            require(storedBytes - (if (destination.exists()) destination.length() else 0L) + count <= MAX_LIBRARY_BYTES) {
                 "Thư viện đã đạt ngân sách 512 MiB; không tự xóa HRTF đang dùng."
             }
             // Validate the staged immutable bytes before publishing the profile.
             SofaNativeProbe.validate(app, part)
             currentCoroutineContext().ensureActive()
-            if (destination.exists()) {
-                check(SofaFileChecks.sha256(destination) == id) { "Tệp HRTF trong thư viện đã bị thay đổi." }
-            } else {
-                check(part.renameTo(destination)) { "Không thể lưu tệp HRTF." }
-            }
-            val display = name.trim().removeSuffix(".sofa").take(120).ifBlank { "HRTF ${id.take(8)}" }
+            // Only validated bytes whose SHA equals this immutable content ID
+            // may replace a corrupt file. POSIX rename is atomic in this directory;
+            // old open descriptors remain valid. A different dataset gets a new ID.
+            if (!bytesMatch(destination, id)) Os.rename(part.absolutePath, destination.absolutePath)
+            val display = existing?.name ?: name.trim().removeSuffix(".sofa").take(120).ifBlank { "HRTF ${id.take(8)}" }
             val entry = HrtfLibraryEntry(
-                id, display, destination.absolutePath, count, System.currentTimeMillis(), SofaNativeProbe.VERSION,
-                candidate?.id, candidate?.url, candidate?.let { HrtfCatalog.LICENSE }, candidate?.let { HrtfCatalog.CREDIT },
+                id, display, destination.absolutePath, count, existing?.importedAt ?: System.currentTimeMillis(), SofaNativeProbe.VERSION,
+                candidate?.id ?: existing?.catalogId, candidate?.url ?: existing?.sourceUrl,
+                candidate?.let { HrtfCatalog.LICENSE } ?: existing?.license,
+                candidate?.let { HrtfCatalog.CREDIT } ?: existing?.attribution,
             )
             write(entry)
             return entry

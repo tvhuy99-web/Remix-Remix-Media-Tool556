@@ -709,7 +709,7 @@ class EnvironmentAudioPlayer(
                 SpatialStorageBudget.requireDecode(File(sourcePath), cacheDir, 1)
                 val cmd = "-y -i \"$sourcePath\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${pcmFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
-                if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.isFile || pcmFile.length() < 4L) {
+                if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.isFile || pcmFile.length() < 4L || pcmFile.length() % 4L != 0L) {
                     error("Không giải mã được tệp âm thanh")
                 }
             } catch (error: Throwable) {
@@ -758,8 +758,8 @@ class EnvironmentAudioPlayer(
             }
             synchronized(deviceLock) {
                 devices.add(device)
-                _placedDevices.value = devices.toList()
                 syncAllSourcesLocked()
+                _placedDevices.value = devices.toList()
             }
 
             if (autoPlay) {
@@ -817,7 +817,8 @@ class EnvironmentAudioPlayer(
                 val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
                 val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -filter_complex \"$filter\" -map \"[L]\" -f f32le \"${pcmFileL.absolutePath}\" -map \"[R]\" -f f32le \"${pcmFileR.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
-                if (!ReturnCode.isSuccess(session.returnCode) || !pcmFileL.isFile || !pcmFileR.isFile || pcmFileL.length() < 4L || pcmFileR.length() < 4L) {
+                if (!ReturnCode.isSuccess(session.returnCode) || !pcmFileL.isFile || !pcmFileR.isFile ||
+                    pcmFileL.length() < 4L || pcmFileL.length() % 4L != 0L || pcmFileL.length() != pcmFileR.length()) {
                     runCatching { pcmFileL.delete() }
                     runCatching { pcmFileR.delete() }
                     error("Không tách được 2 kênh Stereo từ tệp âm thanh")
@@ -835,7 +836,7 @@ class EnvironmentAudioPlayer(
                 currentCoroutineContext().ensureActive()
                 error("Môi trường 3D đã đóng")
             }
-            val frames = minOf(pcmFileL.length(), pcmFileR.length()) / 4L
+            val frames = pcmFileL.length() / 4L
             val yawRad = Math.toRadians(listenerPose.yawDeg.toDouble())
             val fwdX = sin(yawRad).toFloat()
             val fwdY = cos(yawRad).toFloat()
@@ -910,8 +911,8 @@ class EnvironmentAudioPlayer(
             synchronized(deviceLock) {
                 devices.add(devL)
                 devices.add(devR)
-                _placedDevices.value = devices.toList()
                 syncAllSourcesLocked()
+                _placedDevices.value = devices.toList()
             }
 
             if (autoPlay) {

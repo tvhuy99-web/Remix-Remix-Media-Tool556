@@ -321,7 +321,7 @@ internal fun HrtfLibraryDialog(
                     for (candidate in HrtfCatalog.candidates) {
                         val installed = entries.any { it.catalogId == candidate.id }
                         OutlinedButton(
-                            enabled = !busy && !installed,
+                            enabled = !busy,
                             onClick = {
                                 perform("Đang tải và kiểm tra ${candidate.name}…") {
                                     library.download(candidate) { progress.value = it }
@@ -331,7 +331,7 @@ internal fun HrtfLibraryDialog(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("${candidate.code} · ${candidate.name} · " +
-                                if (installed) "Đã lưu" else "Tải ~${candidate.approximateMiB} MiB")
+                                if (installed) "Kiểm tra lại" else "Tải ~${candidate.approximateMiB} MiB")
                         }
                     }
                 }

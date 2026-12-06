@@ -8,3 +8,9 @@ This pass fixes confirmed code-level issues rather than altering acoustic qualit
 - Added ARM regression tests for missing selected BRIR and malformed PCM, and updated the ADB expected count.
 
 Release and instrumentation compilation are separate from physical device acceptance. No claimed on-device measurements until a report is obtained.
+
+## Recovery and export lifecycle
+- A corrupt content-addressed SOFA can be repaired only with freshly SDK-validated identical SHA-256 bytes. Catalog entries can be checked again; a new dataset never silently replaces an old profile ID.
+- The single-mix/BRIR export stages decoded Float32 PCM rather than using a blocking FIFO. This intentionally trades disk space (preflight plus exact post-decode estimate) for bounded file I/O and failure handling. No new audio compression or quality reduction. At 48 kHz stereo, staging requires about 1.38 GB/hour; 8-channel PCM requires about 5.53 GB/hour. On insufficient space the operation refuses to export.
+- Environment stereo imports require exactly equal and frame-aligned decoded channels. Native source state is published before the corresponding UI/render snapshot. Pause/start during stem separation or speaker loading is gated at the screen.
+- Calibration's Steam reference is explicitly distinguished from the legacy OpenAL default when saving, including when no challenger is recommended.

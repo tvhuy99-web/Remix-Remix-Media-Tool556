@@ -89,6 +89,7 @@ import com.aistudio.mediatool.core.ml.StemModelRegistry
 import com.aistudio.mediatool.core.ml.StemService
 import com.aistudio.mediatool.core.spatial.AcousticRoomPreset
 import com.aistudio.mediatool.core.spatial.BrirRoomStore
+import com.aistudio.mediatool.core.spatial.BundledBrirPreset
 import com.aistudio.mediatool.core.spatial.SavedBrirRoom
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqParser
@@ -898,7 +899,9 @@ fun SpatialSoundstageScreen(
                     player = player,
                     multiPlayer = multiPlayer,
                     onTogglePlay = {
-                        if (useMultiPlayer) {
+                        if (isSeparating || isLoadingSpeakers) {
+                            Toast.makeText(context, "Đang xử lý âm thanh.", Toast.LENGTH_SHORT).show()
+                        } else if (useMultiPlayer) {
                             if (multiPlaying) multiPlayer.pause() else multiPlayer.play()
                         } else {
                             if (player.isPlaying) player.pause() else player.play()
@@ -1664,8 +1667,9 @@ fun SpatialSoundstageScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    val effectiveRoomId = config.selectedBrirRoomId?.takeIf { id -> brirRooms.any { it.id == id } }
-                        ?: brirRooms.firstOrNull()?.id
+                    val effectiveRoomId = config.selectedBrirRoomId
+                        ?: if (config.brirPreset == BundledBrirPreset.NONE) brirRooms.firstOrNull()?.id
+                        else brirRooms.firstOrNull { it.assetFileName != null && it.assetFileName == config.brirPreset.assetFileName }?.id
                     brirRooms.forEach { room ->
                         val isSelected = room.id == effectiveRoomId
                         Surface(

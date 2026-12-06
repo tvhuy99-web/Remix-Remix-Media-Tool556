@@ -94,6 +94,7 @@ object RealtimeSpatialBridge {
             auxEffect = v.auxEffect.ordinal,
             auxEffectMix = v.auxEffectMix,
             brirSurroundUpmix = v.brirSurroundUpmix,
+            brirWet = v.brirWet,
             eqPreampDb = eq.preampDb,
             eqTypes = eq.bands.map { it.type.nativeCode }.toIntArray(),
             eqFreqs = eq.bands.map { it.freqHz }.toFloatArray(),
@@ -205,6 +206,7 @@ object RealtimeSpatialBridge {
             auxEffect = v.auxEffect.ordinal,
             auxEffectMix = v.auxEffectMix,
             brirSurroundUpmix = v.brirSurroundUpmix,
+            brirWet = v.brirWet,
         )
     }
 
@@ -227,6 +229,7 @@ object RealtimeSpatialBridge {
         nativeProcessInterleaved(handle, input, inputChannels, output, numFrames)
     }
 
+    internal fun isBrirLoaded(handle: Long): Boolean = nativeIsBrirLoaded(handle)
     internal fun resetSession(handle: Long) = nativeResetSession(handle)
     internal fun destroySession(handle: Long) = nativeDestroySession(handle)
 
@@ -291,13 +294,14 @@ object RealtimeSpatialBridge {
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
     private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String): Long
-    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean)
+    private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float)
+    private external fun nativeIsBrirLoaded(handle: Long): Boolean
     private external fun nativeUpdateListenerOrientation(handle: Long, yawDeg: Float, pitchDeg: Float)
     private external fun nativeSetHeadphoneEq(handle: Long, preampDb: Float, types: IntArray, freqs: FloatArray, gains: FloatArray, qs: FloatArray)
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, inputChannels: Int, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
     private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int): Long
     private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
@@ -343,6 +347,11 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
                 }
             }
         }
+    }
+
+    fun isBrirLoaded(): Boolean = rwLock.read {
+        val ptr = handle.get()
+        ptr != 0L && RealtimeSpatialBridge.isBrirLoaded(ptr)
     }
 
     fun reset() = rwLock.read {

@@ -954,6 +954,7 @@ struct SoundstageParams {
     int auxEffect = 0;
     float auxEffectMix = 0.25f;
     bool brirSurroundUpmix = true;
+    float brirWet = 1.0f;
 };
 
 class RealtimeSpatialSession {
@@ -1071,6 +1072,8 @@ public:
             if (brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_)) {
                 bassDelayL_.configure(brirConvolver_.directDelaySamples());
                 bassDelayR_.configure(brirConvolver_.directDelaySamples());
+                dryDelayL_.configure(brirConvolver_.directDelaySamples());
+                dryDelayR_.configure(brirConvolver_.directDelaySamples());
                 lfeDelay_.configure(brirConvolver_.directDelaySamples());
                 brirLoaded = true;
             } else {
@@ -1082,6 +1085,8 @@ public:
             __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated OpenAL Soft direct delay: %d samples", calibratedDelay);
             bassDelayL_.configure(calibratedDelay);
             bassDelayR_.configure(calibratedDelay);
+            dryDelayL_.configure(calibratedDelay);
+            dryDelayR_.configure(calibratedDelay);
             lfeDelay_.configure(calibratedDelay);
             alSourcef(sources_[0], AL_GAIN, 0.78f);
             ringL_.resetWithLookahead();
@@ -1151,6 +1156,8 @@ public:
         crossoverR_.reset();
         bassDelayL_.reset();
         bassDelayR_.reset();
+        dryDelayL_.reset();
+        dryDelayR_.reset();
         lfeLowpass_.reset();
         lfeDelay_.reset();
         brirConvolver_.reset();
@@ -1171,7 +1178,7 @@ public:
             alSourcePlayv(2, sources_);
         }
         motionPhaseRad_ = 0.0;
-        wetMixEnvelope_ = params_.enabled ? 1.0f : 0.0f;
+        wetMixEnvelope_ = params_.enabled ? (brirConvolver_.isLoaded() ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 1.0f) : 0.0f;
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         smoothSideGain_ = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
         bassPreserveEnv_ = params_.preserveBass ? 1.0f : 0.0f;
@@ -1185,7 +1192,9 @@ public:
         std::lock_guard<std::mutex> lock(audioMutex_);
         if (!initialized_ || !inInterleaved || !outInterleaved || numFrames <= 0) return;
 
-        const float targetWet = params_.enabled ? 1.0f : 0.0f;
+        const float targetWet = params_.enabled
+            ? (brirConvolver_.isSurround71() ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 1.0f)
+            : 0.0f;
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         auto safe = [](float v) { return std::isfinite(v) ? v : 0.0f; };
 
@@ -1219,8 +1228,8 @@ public:
                     multiSpk_[6][static_cast<size_t>(i)] = rr;
                     const float lfeFilt = lfeLowpass_.process(lfe * 0.50f);
                     multiLfe_[static_cast<size_t>(i)] = lfeDelay_.process(lfeFilt);
-                    multiDryL_[static_cast<size_t>(i)] = (fl + 0.7071f * fc + 0.5f * lfe + 0.7071f * sl + 0.5f * rl) * 0.72f;
-                    multiDryR_[static_cast<size_t>(i)] = (frCh + 0.7071f * fc + 0.5f * lfe + 0.7071f * sr + 0.5f * rr) * 0.72f;
+                    multiDryL_[static_cast<size_t>(i)] = dryDelayL_.process((fl + 0.7071f * fc + 0.5f * lfe + 0.7071f * sl + 0.5f * rl) * 0.72f);
+                    multiDryR_[static_cast<size_t>(i)] = dryDelayR_.process((frCh + 0.7071f * fc + 0.5f * lfe + 0.7071f * sr + 0.5f * rr) * 0.72f);
                 }
                 const float* ptrs[7] = {
                     multiSpk_[0].data(), multiSpk_[1].data(), multiSpk_[2].data(),
@@ -1302,6 +1311,9 @@ public:
     int frameSize() const { return frameSize_; }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
+    }
+    bool isBrirLoaded() const {
+        return brirConvolver_.isLoaded();
     }
     int brirTailFrames() const {
         return brirConvolver_.isLoaded() ? brirConvolver_.irFrames() : 0;
@@ -1436,11 +1448,14 @@ private:
                 brirInR_[static_cast<size_t>(i)] = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
             }
             brirConvolver_.processStream(brirInL_.data(), brirInR_.data(), brirOutL_.data(), brirOutR_.data(), count, params_.brirSurroundUpmix);
+            const float targetBrirWet = params_.enabled ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 0.0f;
             for (int i = 0; i < count; ++i) {
-                if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
-                else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
-                const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
-                const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+                if (wetMixEnvelope_ < targetBrirWet) wetMixEnvelope_ = std::min(targetBrirWet, wetMixEnvelope_ + smoothStep);
+                else if (wetMixEnvelope_ > targetBrirWet) wetMixEnvelope_ = std::max(targetBrirWet, wetMixEnvelope_ - smoothStep);
+                const float rawDryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
+                const float rawDryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+                const float dryL = dryDelayL_.process(rawDryL);
+                const float dryR = dryDelayR_.process(rawDryR);
                 const float spL = brirOutL_[static_cast<size_t>(i)] + bassL_[static_cast<size_t>(i)];
                 const float spR = brirOutR_[static_cast<size_t>(i)] + bassR_[static_cast<size_t>(i)];
                 float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
@@ -1600,6 +1615,8 @@ private:
     mediatool_openal::LookaheadLimiter limiter_{};
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
+    mediatool_openal::FixedDelayLine dryDelayL_{};
+    mediatool_openal::FixedDelayLine dryDelayR_{};
     std::vector<float> bassL_;
     std::vector<float> bassR_;
     std::vector<float> renderOut_;
@@ -1676,7 +1693,8 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     jfloat externalization,
     jint auxEffect,
     jfloat auxEffectMix,
-    jboolean brirSurroundUpmix
+    jboolean brirSurroundUpmix,
+    jfloat brirWet
 ) {
     if (handle == 0L) return;
     auto* session = reinterpret_cast<RealtimeSpatialSession*>(handle);
@@ -1684,7 +1702,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     next.enabled = (enabled == JNI_TRUE);
     next.widthPercent = clampFinite(widthPercent, 0.0f, 150.0f, 100.0f);
     next.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
-    next.azimuthDeg = clampFinite(azimuthDeg, -90.0f, 90.0f, 0.0f);
+    next.azimuthDeg = clampFinite(azimuthDeg, -180.0f, 180.0f, 0.0f);
     next.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
     next.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     next.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
@@ -1698,7 +1716,18 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     next.auxEffect = std::max(0, std::min(2, static_cast<int>(auxEffect)));
     next.auxEffectMix = clampFinite(auxEffectMix, 0.0f, 0.8f, 0.25f);
     next.brirSurroundUpmix = (brirSurroundUpmix == JNI_TRUE);
+    next.brirWet = clampFinite(brirWet, 0.0f, 1.0f, 1.0f);
     session->updateParams(next);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeIsBrirLoaded(
+    JNIEnv*,
+    jobject,
+    jlong handle
+) {
+    if (handle == 0L) return JNI_FALSE;
+    return reinterpret_cast<RealtimeSpatialSession*>(handle)->isBrirLoaded() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1787,6 +1816,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jint auxEffect,
     jfloat auxEffectMix,
     jboolean brirSurroundUpmix,
+    jfloat brirWet,
     jfloat eqPreampDb,
     jintArray eqTypesJ,
     jfloatArray eqFreqsJ,
@@ -1807,7 +1837,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     params.enabled = (enabled == JNI_TRUE);
     params.widthPercent = clampFinite(widthPercent, 0.0f, 150.0f, 100.0f);
     params.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
-    params.azimuthDeg = clampFinite(azimuthDeg, -90.0f, 90.0f, 0.0f);
+    params.azimuthDeg = clampFinite(azimuthDeg, -180.0f, 180.0f, 0.0f);
     params.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
     params.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
     params.roomWet = clampFinite(roomWet, 0.0f, 1.0f, 0.25f);
@@ -1822,6 +1852,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     params.auxEffect = std::max(0, std::min(2, static_cast<int>(auxEffect)));
     params.auxEffectMix = clampFinite(auxEffectMix, 0.0f, 0.8f, 0.25f);
     params.brirSurroundUpmix = (brirSurroundUpmix == JNI_TRUE);
+    params.brirWet = clampFinite(brirWet, 0.0f, 1.0f, 1.0f);
     session.updateParams(params);
     int eqCount = 0;
     if (eqTypesJ && eqFreqsJ && eqGainsJ && eqQsJ) {

@@ -282,6 +282,9 @@ class SpatialAudioProcessor(
             )
             created.updateParams(target)
             created.setHeadphoneEq(assets.eqProfile)
+            if (resolvedBrir != null && !created.isBrirLoaded()) {
+                onInitError?.invoke("Không thể nạp tệp phòng BRIR (định dạng hoặc số kênh không hỗ trợ), tạm dùng mô phỏng 3D.")
+            }
             session = created
             appliedConfig = target
             appliedAssetKey = assets.configKey

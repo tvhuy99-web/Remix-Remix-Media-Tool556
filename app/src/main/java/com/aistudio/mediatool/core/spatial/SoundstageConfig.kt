@@ -374,6 +374,7 @@ data class SoundstageConfig(
     val selectedBrirRoomId: String? = null,
     val selectedEnvironmentPresetId: String? = null,
     val brirSurroundUpmix: Boolean = true,
+    val brirWet: Float = 1.0f,
     val preferredStemModelId: String? = null,
     val exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
     val autoPlayOnSelect: Boolean = false,
@@ -398,9 +399,10 @@ data class SoundstageConfig(
         return copy(
             widthPercent = finite(widthPercent, 100f).coerceIn(0f, 150f),
             elevationDeg = finite(elevationDeg, 0f).coerceIn(-45f, 45f),
-            azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-90f, 90f),
+            azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-180f, 180f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),
+            brirWet = finite(brirWet, 1.0f).coerceIn(0f, 1f),
             sourceRadiusM = finite(sourceRadiusM, 0.35f).coerceIn(0f, 1.5f),
             reverbDecayScale = finite(reverbDecayScale, 1.0f).coerceIn(0.4f, 2.0f),
             reverbBrightness = finite(reverbBrightness, 1.0f).coerceIn(0.2f, 1.5f),
@@ -570,6 +572,7 @@ object SoundstagePreferences {
             selectedBrirRoomId = savedRoomId,
             selectedEnvironmentPresetId = prefs.getString("selected_environment_preset_id", null),
             brirSurroundUpmix = prefs.getBoolean("brir_surround_upmix", true),
+            brirWet = prefs.getFloat("brir_wet", 1.0f),
             preferredStemModelId = prefs.getString("preferred_stem_model_id", null),
             exportFormat = SoundstageExportFormat.fromName(prefs.getString("export_format", null)),
             autoPlayOnSelect = prefs.getBoolean("auto_play_on_select", false),
@@ -653,6 +656,7 @@ object SoundstagePreferences {
             .putInt("hoa_order", v.hoaOrder.order)
             .putString("brir_preset", v.brirPreset.name)
             .putBoolean("brir_surround_upmix", v.brirSurroundUpmix)
+            .putFloat("brir_wet", v.brirWet)
             .putString("export_format", v.exportFormat.name)
             .putBoolean("auto_play_on_select", v.autoPlayOnSelect)
             .putString("headphone_eq_preset", v.headphoneEqPreset.name)

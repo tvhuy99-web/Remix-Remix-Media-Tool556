@@ -571,6 +571,35 @@ fun SpatialSoundstageScreen(
             }
         }
     }
+
+    val sofaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(context.filesDir, "sofa").apply { mkdirs() }
+                val rawName = DocumentUtils.displayName(context, uri)
+                    .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
+                    .trim('_')
+                    .ifBlank { "custom_hrtf.sofa" }
+                val safeName = if (rawName.endsWith(".sofa", ignoreCase = true)) rawName else "$rawName.sofa"
+                val target = File(dir, "${System.currentTimeMillis()}_$safeName")
+                context.contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Không thể mở tệp SOFA HRTF" }
+                    target.outputStream().use(input::copyTo)
+                }
+                require(target.length() in 1_024L..(64L * 1024L * 1024L)) { "Tệp SOFA HRTF không hợp lệ" }
+                withContext(Dispatchers.Main) {
+                    config.customSofaPath?.let(::File)?.takeIf { it.absolutePath != target.absolutePath }?.delete()
+                    updateConfig(config.copy(customSofaPath = target.absolutePath), preservePreset = true)
+                    Toast.makeText(context, "Đã nạp HRTF cá nhân: $safeName", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Không thể nạp tệp SOFA HRTF", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
     val exportPresetLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
@@ -738,6 +767,36 @@ fun SpatialSoundstageScreen(
                         }
                     }
 
+                    if (isEnvironmentMode) {
+                        val sofaName = config.customSofaPath
+                            ?.let { File(it).name.substringAfter('_') }
+                            ?.takeIf(String::isNotBlank)
+                        OutlinedButton(
+                            onClick = { sofaPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (sofaName == null) {
+                                    "Chọn HRTF cá nhân (.sofa) — Mặc định"
+                                } else {
+                                    "HRTF (.sofa): $sofaName"
+                                },
+                            )
+                        }
+                        if (config.customSofaPath != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    config.customSofaPath?.let(::File)?.delete()
+                                    updateConfig(config.copy(customSofaPath = null), preservePreset = true)
+                                    Toast.makeText(context, "Đã quay về HRTF mặc định Steam Audio", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Dùng HRTF mặc định Steam Audio")
+                            }
+                        }
+                    }
+
                     if (isMultiMode) {
                         val stemModelOptions = remember {
                             listOf<Pair<String?, String>>(null to "Tự động (ưu tiên đã tải)") +
@@ -823,6 +882,7 @@ fun SpatialSoundstageScreen(
                                         exportFormat = config.exportFormat,
                                         autoPlayOnSelect = config.autoPlayOnSelect,
                                         customEqPath = config.customEqPath,
+                                        customSofaPath = config.customSofaPath,
                                     ),
                                 )
                                 if (speakerSlots.isNotEmpty()) {
@@ -933,6 +993,13 @@ fun SpatialSoundstageScreen(
                             onCheckedChange = { updateConfig(config.copy(brirSurroundUpmix = it)) },
                         )
                     }
+                    AccessibleValueSlider(
+                        label = "Mức độ phòng (Wet/Dry)",
+                        valueDescription = "${(config.brirWet * 100f).roundToInt()}%",
+                        value = config.brirWet,
+                        onValueChange = { updateConfig(config.copy(brirWet = it)) },
+                        valueRange = 0f..1f,
+                    )
                 } else {
                     val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.name ?: "Tùy chỉnh"
                     OutlinedButton(
@@ -1149,7 +1216,7 @@ fun SpatialSoundstageScreen(
                             valueDescription = "${formatSignedDeg(pose.azimuthDeg)}",
                             value = pose.azimuthDeg,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(azimuthDeg = it))) },
-                            valueRange = -90f..90f,
+                            valueRange = -180f..180f,
                         )
                         AccessibleValueSlider(
                             label = "Khoảng cách",
@@ -1212,7 +1279,7 @@ fun SpatialSoundstageScreen(
                         valueDescription = "${formatSignedDeg(config.azimuthDeg)}",
                         value = config.azimuthDeg,
                         onValueChange = { updateConfig(config.copy(azimuthDeg = it)) },
-                        valueRange = -90f..90f,
+                        valueRange = -180f..180f,
                     )
                     AccessibleValueSlider(
                         label = "Khoảng cách",

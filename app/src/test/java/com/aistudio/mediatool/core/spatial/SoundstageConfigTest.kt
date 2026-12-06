@@ -11,17 +11,20 @@ class SoundstageConfigTest {
         val raw = SoundstageConfig(
             widthPercent = Float.NaN,
             elevationDeg = 90f,
-            azimuthDeg = -180f,
+            azimuthDeg = -250f,
             distanceM = 0.1f,
             roomWet = 2.5f,
+            brirWet = 2.0f,
             customSofaPath = "   ",
         ).normalized()
 
         assertEquals(100f, raw.widthPercent, 0f)
         assertEquals(45f, raw.elevationDeg, 0f)
-        assertEquals(-90f, raw.azimuthDeg, 0f)
+        assertEquals(-180f, raw.azimuthDeg, 0f)
         assertEquals(0.8f, raw.distanceM, 0f)
         assertEquals(1f, raw.roomWet, 0f)
+        assertEquals(1f, raw.brirWet, 0f)
+        assertEquals(1f, SoundstageConfig(brirWet = Float.NaN).normalized().brirWet, 0f)
         assertNull(raw.customSofaPath)
     }
 

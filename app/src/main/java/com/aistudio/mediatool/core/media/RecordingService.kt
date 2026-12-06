@@ -43,7 +43,10 @@ class RecordingService : Service() {
                     DiagnosticLogger.info(component = TAG, event = "microphone_start_received")
                     startAsForeground(isInternal = false)
                     serviceScope.launch {
-                        RecordingManager.beginMicrophoneCapture(this@RecordingService)
+                        RecordingManager.beginMicrophoneCapture(this@RecordingService,
+                            RecordingProfile.fromName(intent.getStringExtra(EXTRA_RECORDING_PROFILE),false)) {
+                            mainHandler.post { stopCaptureAndSelf() }
+                        }
                         if (!RecordingManager.isRecording.value) stopSelf()
                     }
                 }
@@ -106,7 +109,8 @@ class RecordingService : Service() {
             projectionCallback = callback
             mediaProjection = projection
             serviceScope.launch {
-                RecordingManager.beginInternalCapture(this@RecordingService, projection) {
+                RecordingManager.beginInternalCapture(this@RecordingService, projection,
+                    RecordingProfile.fromName(intent.getStringExtra(EXTRA_RECORDING_PROFILE),true)) {
                     mainHandler.post { stopCaptureAndSelf() }
                 }
                 if (!RecordingManager.isRecording.value) stopCaptureAndSelf()
@@ -228,5 +232,6 @@ class RecordingService : Service() {
         const val ACTION_STOP = "com.aistudio.mediatool.action.STOP_RECORDING"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_PERMISSION_DATA = "permission_data"
+        const val EXTRA_RECORDING_PROFILE = "recording_profile"
     }
 }

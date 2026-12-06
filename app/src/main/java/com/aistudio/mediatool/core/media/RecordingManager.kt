@@ -28,6 +28,8 @@ import java.util.UUID
 object RecordingManager {
     private var mediaRecorder: MediaRecorder? = null
     private var usingWav = false
+    private var activeInternal = false
+    private var activeProfile = RecordingProfile.AAC
     private var timerJob: Job? = null
     private var taskId: String? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -100,20 +102,22 @@ object RecordingManager {
         )
     }
 
-    fun startRecording(context: Context) {
+    fun startRecording(context: Context, profile: RecordingProfile = RecordingProfile.AAC) {
         if (!canStartNewRecording()) return
         prepareStartingState(context, captureMode = "microphone")
         try {
             ContextCompat.startForegroundService(
                 context,
-                Intent(context, RecordingService::class.java).setAction(RecordingService.ACTION_START_MIC),
+                Intent(context, RecordingService::class.java).setAction(RecordingService.ACTION_START_MIC)
+                    .putExtra(RecordingService.EXTRA_RECORDING_PROFILE, profile.name),
             )
         } catch (error: Exception) {
             onCaptureFailed(context, error)
         }
     }
 
-    fun startInternalRecording(context: Context, resultCode: Int, permissionData: Intent) {
+    fun startInternalRecording(context: Context, resultCode: Int, permissionData: Intent,
+                               profile: RecordingProfile = RecordingProfile.WAV16) {
         if (!canStartNewRecording() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         prepareStartingState(context, captureMode = "internal_audio")
         try {
@@ -122,7 +126,8 @@ object RecordingManager {
                 Intent(context, RecordingService::class.java)
                     .setAction(RecordingService.ACTION_START_INTERNAL)
                     .putExtra(RecordingService.EXTRA_RESULT_CODE, resultCode)
-                    .putExtra(RecordingService.EXTRA_PERMISSION_DATA, permissionData),
+                    .putExtra(RecordingService.EXTRA_PERMISSION_DATA, permissionData)
+                    .putExtra(RecordingService.EXTRA_RECORDING_PROFILE, profile.name),
             )
         } catch (error: Exception) {
             onCaptureFailed(context, error)
@@ -157,9 +162,23 @@ object RecordingManager {
     }
 
     @Synchronized
-    internal fun beginMicrophoneCapture(context: Context) {
+    internal fun beginMicrophoneCapture(context: Context, profile: RecordingProfile = RecordingProfile.AAC,
+                                        onCaptureEnded: () -> Unit = {}) {
         if (_isRecording.value) return
-        usingWav = false
+        activeInternal = false
+        activeProfile = profile
+        usingWav = profile != RecordingProfile.AAC
+        if (usingWav) {
+            val target = newRecordingFile(context, "wav")
+            try {
+                persistRecordingTarget(context,target)
+                WavRecorder.startMicrophone(context,target,profile,onCaptureEnded)
+                onCaptureStarted(context,target)
+            } catch (error: Exception) {
+                onCaptureFailed(context,error)
+            }
+            return
+        }
         val target = newRecordingFile(context, "m4a")
         var recorder: MediaRecorder? = null
         try {
@@ -189,13 +208,16 @@ object RecordingManager {
     }
 
     @Synchronized
-    internal fun beginInternalCapture(context: Context, mediaProjection: MediaProjection, onCaptureEnded: () -> Unit = {}) {
+    internal fun beginInternalCapture(context: Context, mediaProjection: MediaProjection,
+                                      profile: RecordingProfile = RecordingProfile.WAV16, onCaptureEnded: () -> Unit = {}) {
         if (_isRecording.value || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        activeInternal = true
+        activeProfile = profile
         usingWav = true
         val target = newRecordingFile(context, "wav")
         try {
             persistRecordingTarget(context, target)
-            WavRecorder.startRecording(mediaProjection, target, onCaptureEnded)
+            WavRecorder.startInternal(mediaProjection, target, profile, onCaptureEnded)
             onCaptureStarted(context, target)
         } catch (error: Exception) {
             runCatching { WavRecorder.stopRecording() }
@@ -235,7 +257,7 @@ object RecordingManager {
             event = "recording_started",
             sessionId = taskId,
             fields = mapOf(
-                "capture_mode" to if (usingWav) "internal_audio" else "microphone",
+                "capture_mode" to if (activeInternal) "internal_audio" else "microphone",
                 "format" to target.extension,
             ),
         )
@@ -278,7 +300,7 @@ object RecordingManager {
             event = "recording_start_failed",
             sessionId = taskId,
             message = _lastError.value,
-            fields = mapOf("capture_mode" to if (usingWav) "internal_audio" else "microphone"),
+            fields = mapOf("capture_mode" to if (activeInternal) "internal_audio" else "microphone"),
             error = error,
         )
     }
@@ -351,6 +373,7 @@ object RecordingManager {
         timerJob?.cancel()
         _isRecording.value = false
         _isPaused.value = false
+        if (usingWav) _recordingTimeSec.value = WavRecorder.elapsedSeconds
         val file = _outputFile.value
         val nonEmpty = file?.isFile == true && file.length() > 0L
         val pendingWriter = WavRecorder.hasPendingWriter
@@ -389,15 +412,35 @@ object RecordingManager {
                 sessionId = taskId,
                 message = _lastError.value,
                 fields = mapOf(
-                    "capture_mode" to if (usingWav) "internal_audio" else "microphone",
+                    "capture_mode" to if (activeInternal) "internal_audio" else "microphone",
                     "elapsed_ms" to android.os.SystemClock.elapsedRealtime() - finishStartedAt,
                     "file_valid" to fileIsValid,
                 ),
                 error = if (usingWav) WavRecorder.lastError else null,
             )
         } else {
-            val completedFile = requireNotNull(file)
-            TaskStateStore.save(
+            val original = requireNotNull(file)
+            var completedFile = original
+            if (usingWav && activeProfile.flac) {
+                val candidate = runCatching { RecordingFlacEncoder.encode(original,activeProfile) }
+                    .onFailure { _lastError.value = "Không hoàn tất FLAC: ${it.message}. Đã giữ bản WAV lossless." }.getOrNull()
+                if (candidate != null) {
+                    val committed = runCatching {
+                        TaskStateStore.save(context, PersistentTaskState(taskId ?: "recording", TASK_TYPE,
+                            PersistentTaskStatus.SUCCESS, progress = 1f, message = _lastError.value,
+                            outputPaths = listOf(candidate.absolutePath)), durable = true)
+                    }.isSuccess
+                    if (committed) {
+                        completedFile = candidate
+                        _outputFile.value = candidate
+                        original.delete()
+                    } else {
+                        candidate.delete()
+                        _lastError.value = "Không lưu được trạng thái FLAC; đã giữ bản WAV lossless"
+                    }
+                }
+            }
+            if (completedFile == original) TaskStateStore.save(
                 context,
                 PersistentTaskState(
                     taskId ?: "recording",
@@ -413,7 +456,7 @@ object RecordingManager {
                 event = "recording_success",
                 sessionId = taskId,
                 fields = mapOf(
-                    "capture_mode" to if (usingWav) "internal_audio" else "microphone",
+                    "capture_mode" to if (activeInternal) "internal_audio" else "microphone",
                     "format" to completedFile.extension,
                     "bytes" to completedFile.length(),
                     "duration_seconds" to _recordingTimeSec.value,
@@ -466,7 +509,10 @@ object RecordingManager {
         timerJob = scope.launch {
             while (_isRecording.value) {
                 delay(1_000)
-                if (!_isPaused.value && _isRecording.value) _recordingTimeSec.value++
+                if (_isRecording.value) {
+                    if (usingWav) _recordingTimeSec.value = WavRecorder.elapsedSeconds
+                    else if (!_isPaused.value) _recordingTimeSec.value++
+                }
             }
         }
     }

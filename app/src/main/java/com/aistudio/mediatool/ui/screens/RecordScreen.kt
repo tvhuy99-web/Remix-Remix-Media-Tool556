@@ -50,6 +50,10 @@ import androidx.navigation.NavController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.media.RecordingManager
+import com.aistudio.mediatool.core.media.RecordingProfile
+import com.aistudio.mediatool.core.media.WavRecorder
+import com.aistudio.mediatool.ui.components.CompactDropdown
+import androidx.compose.material3.LinearProgressIndicator
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.VideoPlayer
@@ -70,6 +74,11 @@ fun RecordScreen(navController: NavController) {
     val isPlaybackReady by RecordingManager.isPlaybackReady.collectAsStateWithLifecycle()
     val lastError by RecordingManager.lastError.collectAsStateWithLifecycle()
     var selectedSource by rememberSaveable { mutableIntStateOf(SOURCE_MICROPHONE) }
+    var microphoneProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.AAC.ordinal) }
+    var internalProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.WAV16.ordinal) }
+    val options = if (selectedSource == SOURCE_INTERNAL) RecordingProfile.entries.drop(1) else RecordingProfile.entries
+    val profile = RecordingProfile.entries.getOrElse(if (selectedSource == SOURCE_INTERNAL) internalProfile else microphoneProfile) { RecordingProfile.WAV16 }
+    val signal by WavRecorder.signal.collectAsStateWithLifecycle()
 
     val projectionManager = remember {
         context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -79,7 +88,7 @@ fun RecordScreen(navController: NavController) {
     ) { result ->
         val permissionData = result.data
         if (result.resultCode == Activity.RESULT_OK && permissionData != null) {
-            RecordingManager.startInternalRecording(context, result.resultCode, permissionData)
+            RecordingManager.startInternalRecording(context, result.resultCode, permissionData, profile)
         } else {
             Toast.makeText(context, "Bạn chưa cấp quyền ghi âm hệ thống", Toast.LENGTH_SHORT).show()
         }
@@ -87,7 +96,7 @@ fun RecordScreen(navController: NavController) {
 
     fun startForSelectedSource() {
         when (selectedSource) {
-            SOURCE_MICROPHONE -> RecordingManager.startRecording(context)
+            SOURCE_MICROPHONE -> RecordingManager.startRecording(context, profile)
             SOURCE_INTERNAL -> {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                     Toast.makeText(context, "Ghi âm hệ thống cần Android 10 trở lên", Toast.LENGTH_SHORT).show()
@@ -157,13 +166,27 @@ fun RecordScreen(navController: NavController) {
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     ) { Text("Âm thanh hệ thống") }
                 }
+                CompactDropdown(
+                    label = "Định dạng ghi âm",
+                    values = options.map { it.label },
+                    selectedIndex = options.indexOf(profile).coerceAtLeast(0),
+                    onSelected = { index ->
+                        if (selectedSource == SOURCE_INTERNAL) internalProfile = options[index].ordinal
+                        else microphoneProfile = options[index].ordinal
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (profile != RecordingProfile.AAC) Text(
+                    "Thu PCM trực tiếp; 24-bit/float32 không đồng nghĩa phần cứng có độ phân giải 24/32-bit. FLAC được nén và kiểm chứng sau khi dừng.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
 
             Text(
-                text = if (selectedSource == SOURCE_MICROPHONE) {
+                text = if (profile == RecordingProfile.AAC) {
                     "AAC ${SettingsManager.getAudioBitrateInt(context) / 1_000} kbps • M4A"
                 } else {
-                    "PCM stereo 44,1 kHz • WAV"
+                    "${profile.label} • ${if (selectedSource == SOURCE_INTERNAL) "stereo 44,1 kHz" else "mono 48 kHz"}"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -233,6 +256,26 @@ fun RecordScreen(navController: NavController) {
             }
 
             if (isRecording) {
+                if (profile != RecordingProfile.AAC && !isPaused) {
+                    signal?.let { level ->
+                        Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(level.captureSource, style = MaterialTheme.typography.bodySmall)
+                                level.peakDbfs.forEachIndexed { channel, peak ->
+                                    val name = if (level.peakDbfs.size == 1) "Mono" else if (channel == 0) "L" else "R"
+                                    Text("$name · Peak ${"%.1f".format(java.util.Locale.US, peak)} dBFS · RMS ${"%.1f".format(java.util.Locale.US, level.rmsDbfs[channel])} dBFS")
+                                    LinearProgressIndicator(progress = { ((peak+60f)/60f).coerceIn(0f,1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = if (peak >= -0.1f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                                }
+                                Text("Mẫu chạm toàn thang: ${level.fullScaleSamples}")
+                                level.remainingSeconds?.let { Text("Dung lượng còn lại ước tính: ${it/60} phút ${it%60} giây") }
+                            }
+                        }
+                    }
+                } else if (profile == RecordingProfile.AAC) {
+                    Text("Đồng hồ Peak/RMS đầy đủ có trong chế độ PCM lossless.", style = MaterialTheme.typography.bodySmall)
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

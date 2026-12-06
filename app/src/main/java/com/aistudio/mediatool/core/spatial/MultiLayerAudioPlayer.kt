@@ -260,52 +260,58 @@ class MultiLayerAudioPlayer(
     }
 
     suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = loadExclusive {
+        if (stems.isEmpty() || stems.size > MAX_SPEAKERS ||
+            stems.map { it.first }.distinct().size != stems.size ||
+            stems.any { !it.second.isFile || it.second.length() <= 0L }) return@loadExclusive false
         stopPlaybackSuspend()
-        cleanupCache()
-        customSpeakerPoses.set(null)
-        if (stems.isEmpty()) return@loadExclusive false
-
-        val decodeTaskId = "soundstage_decode_${System.currentTimeMillis()}"
-        MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp lớp âm thanh 3D")
+        val previousCache = cacheDir
+        val workDir = File(context.cacheDir, "soundstage_multilayer_${java.util.UUID.randomUUID()}")
+        val decodeTaskId = "soundstage_decode_${java.util.UUID.randomUUID()}"
         var committedLoad = false
+        var foreground = false
+        var pinned = false
         try {
-            val workDir = File(context.cacheDir, "soundstage_multilayer_${java.util.UUID.randomUUID()}")
-                .apply { mkdirs() }
-            cacheDir = workDir
+            MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp lớp âm thanh 3D")
+            foreground = true
+            check(workDir.mkdirs()) { "Không thể tạo bộ nhớ tạm cho lớp âm thanh" }
             MediaCachePins.pin(workDir)
-
+            pinned = true
             val decoded = mutableListOf<LoadedStemTrack>()
             var maxFrames = 0L
-            for ((index, pair) in stems.withIndex()) {
-                val (layer, source) = pair
-                if (!source.isFile || source.length() <= 0L) return@loadExclusive false
-                SpatialStorageBudget.requireDecode(source, workDir, 2)
-                val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
-                val cmd = "-y -i \"${source.absolutePath}\" -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
-                val session = OwnedFfmpeg.execute(cmd)
-                if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) {
-                    cleanupCache()
-                    return@loadExclusive false
+            MediaCachePins.retainFiles(stems.map { it.second }).use {
+                for ((index, pair) in stems.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    val (layer, source) = pair
+                    SpatialStorageBudget.requireDecode(source, workDir, 2)
+                    val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
+                    val cmd = "-y -i \"${source.absolutePath}\" -map 0:a:0 -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
+                    val session = OwnedFfmpeg.execute(cmd)
+                    if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile ||
+                        pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) return@loadExclusive false
+                    val frames = pcm.length() / BYTES_PER_FRAME
+                    maxFrames = maxOf(maxFrames, frames)
+                    decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames)
                 }
-                val frames = pcm.length() / BYTES_PER_FRAME
-                if (frames > maxFrames) maxFrames = frames
-                decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames)
             }
-
-            if (maxFrames <= 0L) {
-                cleanupCache()
-                return@loadExclusive false
-            }
-
+            if (maxFrames <= 0L) return@loadExclusive false
             currentCoroutineContext().ensureActive()
-            check(!released.get()) { "Trình phát đã đóng" }
-            loadedTracks = decoded.toList()
-            // Match native multi-file export: shorter non-looping stems are zero-padded.
-            totalFrames = maxFrames
-            seekTargetFrame.set(-1L)
-            _positionMs.value = 0L
-            _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
-            committedLoad = true
+            // No suspension between admission and publication. Old PCM is still owned
+            // until the new snapshot is complete. Existing export readers retain it.
+            synchronized(playbackLock) {
+                check(!released.get()) { "Trình phát đã đóng" }
+                cacheDir = workDir
+                loadedTracks = decoded.toList()
+                customSpeakerPoses.set(null)
+                totalFrames = maxFrames
+                seekTargetFrame.set(-1L)
+                _positionMs.value = 0L
+                _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+                committedLoad = true
+            }
+            previousCache?.let { dir ->
+                try { MediaCachePins.deleteWhenUnused(dir, recursively = true) }
+                finally { MediaCachePins.unpin(dir) }
+            }
             true
         } catch (error: CancellationException) {
             throw error
@@ -313,8 +319,11 @@ class MultiLayerAudioPlayer(
             onInitError?.invoke(error.message ?: "Không thể nạp lớp âm thanh")
             false
         } finally {
-            if (!committedLoad) cleanupCache()
-            MediaProcessingForegroundController.release(context, decodeTaskId, "decode_finished")
+            if (!committedLoad) {
+                try { MediaCachePins.deleteWhenUnused(workDir, recursively = true) }
+                finally { if (pinned) MediaCachePins.unpin(workDir) }
+            }
+            if (foreground) MediaProcessingForegroundController.release(context, decodeTaskId, "decode_finished")
         }
     }
 

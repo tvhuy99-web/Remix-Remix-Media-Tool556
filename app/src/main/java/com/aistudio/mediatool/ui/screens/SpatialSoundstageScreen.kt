@@ -159,6 +159,7 @@ fun SpatialSoundstageScreen(
     val latestStemServiceState by StemService.separationState.collectAsStateWithLifecycle()
 
     val loadedLayers by vm.loadedLayers.collectAsStateWithLifecycle()
+    val loadedStemSource by vm.loadedStemSource.collectAsStateWithLifecycle()
     val selectedLayer by vm.selectedLayer.collectAsStateWithLifecycle()
     val speakerSlots by vm.speakerSlots.collectAsStateWithLifecycle()
     val selectedSpeakerIndex by vm.selectedSpeakerIndex.collectAsStateWithLifecycle()
@@ -280,7 +281,7 @@ fun SpatialSoundstageScreen(
         player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
     }
 
-    fun loadStemSuccess(success: SeparationState.Success) {
+    suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource) {
         val pairs = buildList {
             add(SoundstageLayer.VOCALS to success.vocalsFile)
             val hasFour = success.drumsFile != null && success.bassFile != null && success.otherFile != null
@@ -293,37 +294,49 @@ fun SpatialSoundstageScreen(
             }
         }
         player.pause()
-        vm.isSeparating.value = true
         vm.separationProgress.value = 0.9f
+        val previous = multiPlayer.currentTracks()
+        try {
+            val ok = multiPlayer.loadStems(pairs)
+            if (!ok) Toast.makeText(context, "Không thể nạp lớp mới; giữ nguyên dữ liệu đang dùng.", Toast.LENGTH_LONG).show()
+        } finally {
+            // A cancellation at withContext's return boundary can occur after the
+            // player committed. Reconcile identity with the actual PCM snapshot.
+            val current = multiPlayer.currentTracks()
+            if (current !== previous && current.isNotEmpty() && current.all { it.speakerId == null }) {
+                val nextLayers = current.map { it.layer }
+                vm.loadedStemSource.value = source
+                vm.loadedLayers.value = nextLayers
+                vm.speakerSlots.value = emptyList()
+                vm.selectedSpeakerIndex.value = 0
+                vm.selectedLayer.value = nextLayers.first()
+                exportedPath = null
+            } else if (current.isEmpty()) {
+                vm.loadedStemSource.value = null
+                vm.loadedLayers.value = emptyList()
+                vm.speakerSlots.value = emptyList()
+            }
+        }
+    }
+
+    fun startStemLoad(success: SeparationState.Success) {
+        if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) return
+        vm.isSeparating.value = true
         vm.stemLoadJob = scope.launch {
             try {
-                val ok = multiPlayer.loadStems(pairs)
-                if (ok) {
-                    val nextLayers = pairs.map { it.first }
-                    vm.loadedLayers.value = nextLayers
-                    // The shared player owns exactly one set of decoded sources.
-                    vm.speakerSlots.value = emptyList()
-                    vm.selectedSpeakerIndex.value = 0
-                    vm.selectedLayer.value = nextLayers.first()
-                    exportedPath = null
-                } else {
-                    vm.loadedLayers.value = emptyList()
-                    if (multiPlayer.currentTracks().isEmpty()) vm.speakerSlots.value = emptyList()
-                    Toast.makeText(context, "Không thể nạp các lớp âm thanh", Toast.LENGTH_LONG).show()
-                }
+                // The service result does not prove identity with the current picker.
+                // Export as audio unless the exact source is known.
+                loadStemSuccess(success, SpatialSoundstageViewModel.LoadedStemSource("Kết quả vừa tách"))
             } finally {
                 vm.isSeparating.value = false
                 vm.separationProgress.value = 0f
-                if (multiPlayer.currentTracks().isEmpty()) {
-                    vm.loadedLayers.value = emptyList()
-                    vm.speakerSlots.value = emptyList()
-                }
             }
         }
     }
 
     fun startAutoSeparate() {
         val uri = sourceUri ?: return
+        val stemSource = SpatialSoundstageViewModel.LoadedStemSource(sourceName ?: "Tệp đã chọn", if (sourceHasVideo) uri.toString() else null)
         if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) return
         player.pause()
         multiPlayer.pause()
@@ -367,25 +380,23 @@ fun SpatialSoundstageScreen(
                         }
                         is SeparationState.Success -> withContext(Dispatchers.Main) {
                             vm.activeSeparator = null
-                            loadStemSuccess(state)
+                            loadStemSuccess(state, stemSource)
                         }
                     }
                 }
-            } catch (_: CancellationException) {
-                withContext(Dispatchers.Main) {
-                    vm.activeSeparator = null
-                    vm.isSeparating.value = false
-                    vm.separationProgress.value = 0f
-                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {
-                    vm.activeSeparator = null
-                    vm.isSeparating.value = false
-                    vm.separationProgress.value = 0f
                     Toast.makeText(context, error.message ?: "Không thể tách lớp", Toast.LENGTH_LONG).show()
                 }
             } finally {
                 MediaProcessingForegroundController.release(context, sepTaskId, "separation_finished")
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    vm.activeSeparator = null
+                    vm.isSeparating.value = false
+                    vm.separationProgress.value = 0f
+                }
             }
         }
     }
@@ -399,7 +410,7 @@ fun SpatialSoundstageScreen(
         sourceName = name
         exportedPath = null
         multiPlayer.pause()
-        vm.loadedLayers.value = emptyList()
+        // Keep the old decoded stems and their own source identity until replacement commits.
     }
 
     LaunchedEffect(Unit) {
@@ -428,6 +439,7 @@ fun SpatialSoundstageScreen(
                     vm.speakerSlots.value = nextSlots.toList()
                     vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, nextSlots.lastIndex.coerceAtLeast(0))
                     vm.loadedLayers.value = emptyList()
+                    vm.loadedStemSource.value = null
                     exportedPath = null
                 } else {
                     if (multiPlayer.currentTracks().isEmpty()) {
@@ -691,7 +703,7 @@ fun SpatialSoundstageScreen(
                     isMultiReady -> exporter.exportMultiLayer(
                         tracks = multiPlayer.currentTracks(),
                         config = config,
-                        sourceVideoUri = if (sourceHasVideo) sourceUri else null,
+                        sourceVideoUri = vm.loadedStemSource.value?.videoUriText?.let(Uri::parse),
                     )
                     else -> {
                         val uri = sourceUri ?: return@launch
@@ -1214,16 +1226,17 @@ fun SpatialSoundstageScreen(
                             onClick = {
                                 vm.activeSeparator?.cancel()
                                 vm.separationJob?.cancel()
+                                vm.stemLoadJob?.cancel()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Hủy tách lớp")
+                            Text("Hủy tách hoặc nạp lớp")
                         }
                     } else if (!isMultiReady) {
                         val stemSuccess = latestStemServiceState as? SeparationState.Success
                         if (stemSuccess != null) {
                             Button(
-                                onClick = { loadStemSuccess(stemSuccess) },
+                                onClick = { startStemLoad(stemSuccess) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text("Dùng kết quả vừa tách")
@@ -1238,6 +1251,14 @@ fun SpatialSoundstageScreen(
                             }
                         }
                     } else {
+                        Text("Bộ lớp đang dùng: ${loadedStemSource?.name ?: "Bộ lớp đã nạp"}")
+                        if (sourceUri != null) OutlinedButton(onClick = ::startAutoSeparate, modifier = Modifier.fillMaxWidth()) {
+                            Text("Tách bộ lớp mới từ tệp đang chọn")
+                        }
+                        val latest = latestStemServiceState as? SeparationState.Success
+                        if (latest != null) OutlinedButton(onClick = { startStemLoad(latest) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Thay bằng kết quả vừa tách")
+                        }
                         val layerIdx = loadedLayers.indexOf(selectedLayer).coerceAtLeast(0)
                         val activeLayer = loadedLayers[layerIdx]
                         val pose = config.poseFor(activeLayer)

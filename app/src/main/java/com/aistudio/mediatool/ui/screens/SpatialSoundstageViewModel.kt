@@ -154,6 +154,8 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
     private val _brirRooms = MutableStateFlow<List<SavedBrirRoom>>(emptyList())
     val brirRooms: StateFlow<List<SavedBrirRoom>> = _brirRooms.asStateFlow()
 
+    data class LoadedStemSource(val name: String, val videoUriText: String? = null)
+    val loadedStemSource = MutableStateFlow<LoadedStemSource?>(null)
     val loadedLayers = MutableStateFlow<List<SoundstageLayer>>(emptyList())
     val selectedLayer = MutableStateFlow(SoundstageLayer.VOCALS)
     val speakerSlots = MutableStateFlow<List<SoundstageSpeakerSlot>>(emptyList())

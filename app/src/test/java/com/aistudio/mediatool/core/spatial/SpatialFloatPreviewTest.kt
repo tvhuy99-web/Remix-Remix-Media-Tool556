@@ -211,6 +211,28 @@ class SpatialFloatPreviewTest {
         assertTrue(wrapped.isEnded)
     }
 
+    @Test fun reusedStorageIsAcknowledgedAfterEachInputAndEos() {
+        val dsp = TestSpatial()
+        val wrapped = OncePerStreamAudioProcessor(dsp)
+        wrapped.configure(AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT))
+        wrapped.flush()
+        repeat(16) { index ->
+            val sample = index / 32f
+            wrapped.queueInput(pcm(sample, -sample))
+            assertEquals(listOf(sample * .5f, -sample * .5f), floats(wrapped.output))
+            assertFalse(wrapped.output.hasRemaining())
+        }
+        // Signal EOS before the processor's last output is retrieved.
+        wrapped.queueInput(pcm(.5f, -.5f))
+        wrapped.queueEndOfStream()
+        assertEquals(0, dsp.eosCalls)
+        assertEquals(listOf(.25f, -.25f), floats(wrapped.output))
+        assertFalse(wrapped.isEnded)
+        assertEquals(listOf(.125f, -.125f), floats(wrapped.output))
+        assertTrue(wrapped.isEnded)
+        assertEquals(1, dsp.eosCalls)
+    }
+
     private fun submit(sink: AudioSink, input: ByteBuffer, pts: Long) {
         var accepted = false
         repeat(64) { if (!accepted) accepted = sink.handleBuffer(input, pts, 1) }

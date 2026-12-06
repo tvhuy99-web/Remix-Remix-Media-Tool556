@@ -153,6 +153,10 @@ internal class OncePerStreamAudioProcessor(
         // tail before that buffer has been consumed by the next stage.
         if (!eosRequested || eosSent || awaitingOutput ||
             outstandingOutput?.hasRemaining() == true) return
+        // The consumed buffer may be reused by the delegate for the tail.
+        // Drop our old reference BEFORE calling it, or getOutput() could
+        // return the reused storage without acknowledging the delegate's output.
+        outstandingOutput = null
         eosSent = true
         delegate.queueEndOfStream()
     }
@@ -168,7 +172,11 @@ internal class OncePerStreamAudioProcessor(
             check(!inputBuffer.hasRemaining()) { "PCM supplied after EOS" }
             return
         }
-        check(outstandingOutput?.hasRemaining() != true) { "PCM supplied before prior output was consumed" }
+        check(!awaitingOutput && outstandingOutput?.hasRemaining() != true) {
+            "PCM supplied before prior output was consumed"
+        }
+        // queueInput may clear and refill the same ByteBuffer instance.
+        outstandingOutput = null
         delegate.queueInput(inputBuffer)
         awaitingOutput = true
     }

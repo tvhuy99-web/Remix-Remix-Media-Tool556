@@ -205,6 +205,7 @@ class EnvironmentAudioPlayer(
         maxOrder = 2,
         maxDurationSec = 2.5f,
         sofaPath = sofaHrtfPath,
+        lazyMusicSlots = MAX_DEVICES,
     )
 
     private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
@@ -245,7 +246,7 @@ class EnvironmentAudioPlayer(
 
     init {
         bridge?.let { b ->
-            val cfg = roomPreset.toEnvironmentConfig().copy(options = simulationOptions)
+            val cfg = roomPreset.toEnvironmentConfig().copy(options = simulationOptions, sources = emptyList())
             headphoneEq?.let { b.setHeadphoneEq(it) }
             b.applyConfig(cfg, runSync = true)
             for (i in 0 until TOTAL_BRIDGE_SOURCES) {
@@ -696,6 +697,7 @@ class EnvironmentAudioPlayer(
             val id = "dev_${UUID.randomUUID().toString().take(8)}"
             val pcmFile = File(cacheDir, "$id.f32")
             try {
+                check(bridge?.prepareSourceReflection(slotIndex) == true) { "Không đủ tài nguyên để chuẩn bị phản xạ đầy đủ cho loa" }
                 SpatialStorageBudget.requireDecode(File(sourcePath), cacheDir, 1)
                 val cmd = "-y -i \"$sourcePath\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${pcmFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
@@ -801,6 +803,9 @@ class EnvironmentAudioPlayer(
             val pcmFileR = File(cacheDir, "$idR.f32")
 
             try {
+                check(bridge?.prepareSourceReflection(slotL) == true && bridge?.prepareSourceReflection(slotR) == true) {
+                    "Không đủ tài nguyên để chuẩn bị phản xạ đầy đủ cho cặp Stereo"
+                }
                 SpatialStorageBudget.requireDecode(srcCopy, cacheDir, 2)
                 val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
                 val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -filter_complex \"$filter\" -map \"[L]\" -f f32le \"${pcmFileL.absolutePath}\" -map \"[R]\" -f f32le \"${pcmFileR.absolutePath}\""

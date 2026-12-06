@@ -52,7 +52,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jint maxSources,
     jint maxOrder,
     jfloat maxDurationSec,
-    jstring sofaPath
+    jstring sofaPath,
+    jint lazyMusicSlots
 ) {
     auto session = std::unique_ptr<EnvJniSession>(new (std::nothrow) EnvJniSession());
     if (!session) return 0L;
@@ -74,7 +75,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
         static_cast<int>(maxOrder),
         static_cast<float>(maxDurationSec),
         sofaStr.empty() ? nullptr : sofaStr.c_str(),
-        errorOut
+        errorOut,
+        std::max(0, std::min(static_cast<int>(maxSources), static_cast<int>(lazyMusicSlots)))
     );
     if (!ok) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SteamAudioEnvironmentEngine init failed: %s", errorOut.c_str());
@@ -82,7 +84,21 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     }
 
     session->scratchMultiPtrs.resize(static_cast<size_t>(session->engine.numSources()), nullptr);
+    const size_t frame = static_cast<size_t>(session->engine.frameSize());
+    session->scratchStereoIn.resize(frame * 2);
+    session->scratchLeft.resize(frame);
+    session->scratchRight.resize(frame);
+    session->scratchStereoOut.resize(frame * 2);
+    session->scratchPlanarIn.resize(frame * static_cast<size_t>(session->engine.numSources()));
     return reinterpret_cast<jlong>(session.release());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativePrepareSourceReflection(
+    JNIEnv*, jobject, jlong handle, jint index
+) {
+    auto* session = fromHandle(handle);
+    return session && session->engine.prepareSourceReflection(index) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

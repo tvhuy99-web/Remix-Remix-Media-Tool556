@@ -201,7 +201,8 @@ public:
         int maxOrder,
         float maxDurationSec,
         const char* sofaFilePath,
-        std::string& errorOut
+        std::string& errorOut,
+        int lazyMusicSlots = 0
     ) {
         shutdown();
 
@@ -314,6 +315,10 @@ public:
             inputFifo_[static_cast<size_t>(i)].assign(static_cast<size_t>(frameSize_), 0.0f);
 
             SourceSpec spec{};
+            if (lazyMusicSlots > 0) {
+                spec.active = false;
+                spec.gain = 0.0f;
+            }
             if (numSources_ == 2) {
                 spec.x = (i == 0) ? -1.25f : 1.25f;
                 spec.y = 2.0f;
@@ -359,11 +364,9 @@ public:
                 return false;
             }
 
-            IPLReflectionEffectSettings reflSettings{};
-            reflSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-            reflSettings.irSize = maxIrSamples_;
-            reflSettings.numChannels = maxAmbisonicChannels_;
-            if (iplReflectionEffectCreate(context_, &audioSettings_, &reflSettings, &slot.reflectionEffect) != IPL_STATUS_SUCCESS) {
+            // Reserve SFX effects immediately; music slots are prepared on an import worker
+            // before publication. The exact same full-size effect is used in either case.
+            if (i >= lazyMusicSlots && !createReflectionEffect(slot.reflectionEffect)) {
                 errorOut = "Không tạo được IPLReflectionEffect";
                 shutdown();
                 return false;
@@ -393,7 +396,12 @@ public:
     }
 
     void shutdown() {
-        stopWorker_.store(true, std::memory_order_release);
+        // Publish the stop predicate under the condition-variable mutex to prevent
+        // a lost wakeup while the simulation worker enters its indefinite wait.
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            stopWorker_.store(true, std::memory_order_release);
+        }
         workerCv_.notify_all();
         if (workerThread_.joinable()) {
             workerThread_.join();
@@ -780,6 +788,10 @@ public:
             std::copy(sourceSpecs_.begin(), sourceSpecs_.end(), renderSpecs_.begin());
         }
         const auto& specsSnap = renderSpecs_;
+        for (int s = 0; s < numSources_; ++s) {
+            const auto& spec = specsSnap[static_cast<size_t>(s)];
+            if (spec.active && !sources_[static_cast<size_t>(s)].reflectionEffect) return false;
+        }
         const int activeCount = std::min(numSources_, inputSourceCount);
         // Normal 512-frame calls do not need an intermediate output FIFO. Preserve the
         // generic framing path whenever there is pending partial input or queued output.
@@ -855,6 +867,24 @@ public:
         return processBlock(ptrs, numSources_, numFrames, outStereoInterleaved);
     }
 
+    // Called only from a preparation/import worker. Keep prepared effects for the
+    // lifetime of the room: never free or truncate an in-flight convolution tail.
+    bool prepareSourceReflection(int index) {
+        if (!initialized_ || index < 0 || index >= numSources_) return false;
+        std::lock_guard<std::mutex> preparationLock(reflectionPreparationMutex_);
+        {
+            std::lock_guard<std::mutex> audioLock(audioMutex_);
+            if (sources_[static_cast<size_t>(index)].reflectionEffect) return true;
+        }
+        IPLReflectionEffect next = nullptr;
+        if (!createReflectionEffect(next)) return false;
+        {
+            std::lock_guard<std::mutex> audioLock(audioMutex_);
+            sources_[static_cast<size_t>(index)].reflectionEffect = next;
+        }
+        return true;
+    }
+
     bool getSourceTelemetry(int index, SourceTelemetry& out) const {
         if (index < 0 || index >= numSources_) return false;
         std::lock_guard<std::mutex> lock(outputsMutex_);
@@ -867,6 +897,19 @@ public:
     int numSources() const { return numSources_; }
 
 private:
+    bool createReflectionEffect(IPLReflectionEffect& effect) {
+        IPLReflectionEffectSettings settings{};
+        settings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+        settings.irSize = maxIrSamples_;
+        settings.numChannels = maxAmbisonicChannels_;
+        const auto status = iplReflectionEffectCreate(context_, &audioSettings_, &settings, &effect);
+        if (status != IPL_STATUS_SUCCESS || !effect) {
+            if (effect) iplReflectionEffectRelease(&effect);
+            return false;
+        }
+        return true;
+    }
+
     struct SourceSlot {
         IPLSource simSource = nullptr;
         IPLDirectEffect directEffect = nullptr;
@@ -952,7 +995,7 @@ private:
 
             if (targetGain <= 1e-5f && slot.smoothedGain <= 1e-5f) {
                 slot.smoothedGain = 0.0f;
-                if (slot.tailFramesRemaining > 0 && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f) {
+                if (slot.reflectionEffect && slot.tailFramesRemaining > 0 && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f) {
                     IPLSimulationOutputs tailSimOut{};
                     {
                         std::lock_guard<std::mutex> outLock(outputsMutex_);
@@ -1099,7 +1142,7 @@ private:
             iplAudioBufferMix(context_, &binauralTempBuf_, &directMixBuf_);
 
             // 3. Physics-based Hybrid Reflections (directional early convolution + parametric late tail).
-            if (qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr) {
+            if (slot.reflectionEffect && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr) {
                 IPLReflectionEffectParams reflParams = simOut.reflections;
                 reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
                 reflParams.numChannels = activeAmbiCh;
@@ -1189,16 +1232,9 @@ private:
         IPLHRTF newHrtf = nullptr;
         IPLerror err = iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &newHrtf);
         if (err != IPL_STATUS_SUCCESS || !newHrtf) {
-            if (sofaFilePath && sofaFilePath[0] != '\0') {
-                hrtfSettings.type = IPL_HRTFTYPE_DEFAULT;
-                hrtfSettings.sofaFileName = nullptr;
-                hrtfSettings.normType = IPL_HRTFNORMTYPE_NONE;
-                err = iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &newHrtf);
-            }
-            if (err != IPL_STATUS_SUCCESS || !newHrtf) {
-                errorOut = "Không khởi tạo được Steam Audio IPLHRTF";
-                return false;
-            }
+            if (newHrtf) iplHRTFRelease(&newHrtf);
+            errorOut = "Không khởi tạo được Steam Audio HRTF đã chọn";
+            return false;
         }
 
         if (hrtf_) {
@@ -1570,6 +1606,7 @@ private:
     mutable std::mutex outputsMutex_;
     std::mutex simRunMutex_;
     std::mutex audioMutex_;
+    std::mutex reflectionPreparationMutex_;
 
     std::condition_variable workerCv_;
     std::atomic<bool> stopWorker_{false};

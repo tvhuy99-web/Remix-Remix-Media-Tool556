@@ -268,6 +268,14 @@ class SteamAudioEnvironmentBridge private constructor(
         }
     }
 
+    /** Prepare full-resolution reflection state before publishing a music source. */
+    fun prepareSourceReflection(index: Int): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && index in 0 until maxSources && nativePrepareSourceReflection(h, index)
+    }
+
+    private external fun nativePrepareSourceReflection(handle: Long, index: Int): Boolean
+
     private external fun nativeCreate(
         sampleRate: Int,
         frameSize: Int,
@@ -275,6 +283,7 @@ class SteamAudioEnvironmentBridge private constructor(
         maxOrder: Int,
         maxDurationSec: Float,
         sofaPath: String?,
+        lazyMusicSlots: Int,
     ): Long
 
     private external fun nativeDestroy(handle: Long)
@@ -397,11 +406,12 @@ class SteamAudioEnvironmentBridge private constructor(
             maxOrder: Int = 2,
             maxDurationSec: Float = 2.5f,
             sofaPath: String? = null,
+            lazyMusicSlots: Int = 0,
         ): SteamAudioEnvironmentBridge? {
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = MediaResourceManager.createNativeSession {
-                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath)
+                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath, lazyMusicSlots)
             }
             if (handle == 0L) return null
             bridge.handleRef.set(handle)

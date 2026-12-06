@@ -10,6 +10,7 @@ on:
       - 'app/build.gradle.kts'
       - '.github/workflows/build-spatial-quality-tests.yml'
       - 'scripts/*spatial_quality*'
+      - 'scripts/test_environment_pcm_ring.sh'
   workflow_dispatch:
 
 permissions:
@@ -34,6 +35,8 @@ jobs:
           validate-wrappers: true
       - name: Verify ADB result parser
         run: python3 -m unittest discover -s scripts -p test_spatial_quality_runner.py
+      - name: Stress test Float32 PCM ring on host
+        run: bash scripts/test_environment_pcm_ring.sh
       - name: Restore stable CI signing identity
         run: base64 --decode .ci/mediatool-ci-debug.keystore.b64 > .ci/mediatool-ci-debug.keystore
       - name: Compile ARM64 app and native instrumentation tests
@@ -54,6 +57,7 @@ jobs:
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             scripts/run_spatial_quality_checks.py
             docs/HRTF_QUALITY_ACCEPTANCE.md
+            docs/ENVIRONMENT_REALTIME_OUTPUT.md
             spatial-quality-commit.txt
           if-no-files-found: error
           compression-level: 0

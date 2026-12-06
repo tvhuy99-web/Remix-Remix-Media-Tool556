@@ -22,3 +22,6 @@ Các model được tải khi chạy và không nằm trong kho mã nguồn.
 ## PFFFT (Pretty Fast FFT)
 - Source: https://github.com/marton78/pffft (derived from Julien Pommier's PFFFT)
 - License: BSD-like (see `app/src/main/cpp/third_party/pffft/LICENSE.txt`)
+
+## Oboe
+- Google Oboe 1.9.3, commit b15f5e39c01a7ada306d959e5129620b145fb8b4 — Apache License 2.0; statically linked into mediatool_spatial. Source: https://github.com/google/oboe/tree/b15f5e39c01a7ada306d959e5129620b145fb8b4. License: app/src/main/assets/licenses/oboe_apache_2.txt.

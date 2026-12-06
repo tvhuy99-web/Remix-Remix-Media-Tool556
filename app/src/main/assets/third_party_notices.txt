@@ -21,3 +21,7 @@ Source: ValveSoftware/steam-audio, release v4.8.1
 - **TH Köln KU100 HRTF** — TH Köln (Bernschütz), CC BY-SA 3.0.
 - **FABIAN HRTF (TU Berlin)** — TU Berlin (Brinkmann et al., JAES 2017), CC BY 4.0.
 - **Synthetic Binaural Room** — M0Rf30/easyeffects-presets (MIT).
+
+Google Oboe 1.9.3 (b15f5e39c01a7ada306d959e5129620b145fb8b4)
+License: Apache License 2.0 (licenses/oboe_apache_2.txt)
+Source: https://github.com/google/oboe

@@ -22,6 +22,7 @@ CLASSES = {
     "SteamAudioQualityTest": 3,
     "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,
+    "EnvironmentRealtimeOutputTest": 2,
     "EnvironmentDryParityTest": 1,
     "SpatialExportEncodingTest": 1,
     "AudioAnalyzerIntegrationTest": 1,
@@ -54,6 +55,7 @@ def main():
     parser.add_argument("--report", type=pathlib.Path, default=pathlib.Path("spatial-quality-report.json"))
     parser.add_argument("--sofa", type=pathlib.Path, action="append", default=[],
                         help="Optional trusted SOFA on this computer; repeat for additional files")
+    parser.add_argument("--require-aaudio", action="store_true", help="Fail if the exact Float32 AAudio stream cannot be tested")
     parser.add_argument("--commit", default="unknown", help="Commit SHA of the installed matching APKs")
     args = parser.parse_args()
     _, devices = run(["adb", "devices"])
@@ -78,7 +80,8 @@ def main():
     report = {"commit": args.commit, "timestamp": datetime.now(timezone.utc).isoformat(),
               "model": model.strip(), "sdk": sdk.strip(), "abi": abi.strip(), "results": [],
               "sofa_fixtures_requested": len(args.sofa),
-              "scope": "ARM instrumentation; no physical listening or sustained AudioTrack performance certification"}
+              "require_aaudio": args.require_aaudio,
+              "scope": "ARM instrumentation; no physical listening or sustained realtime performance certification"}
 
     def execute(cls, expected, extra=(), fixture_sha=None):
         command = adb + ["shell", "am", "instrument", "-w", "-r", "-e", "class", TEST_PREFIX + cls,
@@ -98,7 +101,8 @@ def main():
 
     try:
         for cls, count in CLASSES.items():
-            execute(cls, count)
+            extra = ("-e", "requireAAudio", "true") if cls == "EnvironmentRealtimeOutputTest" and args.require_aaudio else ()
+            execute(cls, count, extra)
         for local in args.sofa:
             if not local.is_file() or not 1024 <= local.stat().st_size <= 64 * 1024 * 1024:
                 raise ValueError("Invalid SOFA fixture size/path: " + str(local))
@@ -116,8 +120,12 @@ def main():
                 run(adb + ["shell", "rm", "-f", staging], check=False)
                 run(adb + ["shell", "run-as", PACKAGE, "rm", "-f", private], check=False)
     finally:
+        report["aaudio_tested"] = any(metric.startswith("aaudio_tested=true;")
+                                    for item in report["results"] if item["class"] == "EnvironmentRealtimeOutputTest"
+                                    for metric in item["metrics"])
         report["passed"] = (len(report["results"]) == len(CLASSES) + len(args.sofa)
-                            and all(item["passed"] for item in report["results"]))
+                            and all(item["passed"] for item in report["results"])
+                            and (not args.require_aaudio or report["aaudio_tested"]))
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         print("Report: " + str(args.report))

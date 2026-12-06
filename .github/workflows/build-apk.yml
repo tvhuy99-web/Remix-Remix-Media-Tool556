@@ -47,6 +47,8 @@ jobs:
 
       - name: Test audio analysis native DSP against deterministic signals
         run: bash scripts/test_audio_analyzer_native.sh
+      - name: Stress test Float32 PCM ring on host
+        run: bash scripts/test_environment_pcm_ring.sh
 
       # Slow legacy tasks intentionally excluded: assembleInternal, assembleDebugAndroidTest.
       - name: Build app-debug APK

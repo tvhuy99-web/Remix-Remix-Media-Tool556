@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+src=app/src/main/cpp
+flags=(-std=c++17 -Wall -Wextra -Werror -pthread -I"$src")
+"${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/stereo_pcm_ring_test.cpp" -o "$tmp/ring-test"
+timeout 60s "$tmp/ring-test"
+"${CXX:-c++}" "${flags[@]}" -O1 -g -fsanitize=undefined -fno-omit-frame-pointer "$src/tests/stereo_pcm_ring_test.cpp" -o "$tmp/ring-sanitized"
+timeout 60s "$tmp/ring-sanitized"

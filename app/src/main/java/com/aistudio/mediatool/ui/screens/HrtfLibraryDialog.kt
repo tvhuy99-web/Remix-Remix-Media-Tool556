@@ -73,6 +73,7 @@ internal fun HrtfLibraryDialog(
     var job by remember { mutableStateOf<Job?>(null) }
     val progress = remember { MutableStateFlow(0L) }
     val received by progress.collectAsState()
+    var showCalibration by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     var directionIndex by remember { mutableStateOf(0) }
     var stimulusIndex by remember { mutableStateOf(0) }
@@ -155,6 +156,16 @@ internal fun HrtfLibraryDialog(
         }
     }
 
+    if (showCalibration) {
+        HrtfCalibrationDialog(
+            entries = entries,
+            currentPath = currentPath,
+            onPreviewStart = onPreviewStart,
+            onDismiss = { showCalibration = false },
+        )
+        return
+    }
+
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Thư viện HRTF") },
@@ -163,7 +174,12 @@ internal fun HrtfLibraryDialog(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Chọn HRTF đã kiểm tra hoặc nhập dữ liệu SOFA của bạn. Tính năng này chưa phải bài hiệu chuẩn cá nhân.")
+                Text("Chọn HRTF đã kiểm tra hoặc nhập dữ liệu SOFA của bạn.")
+                OutlinedButton(
+                    enabled = !busy && entries.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { comparison = null; showCalibration = true },
+                ) { Text("Tìm HRTF phù hợp — kiểm tra ẩn danh") }
                 if (busy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (received > 0) Text("Đã đọc ${received / 1024} KiB — sau đó kiểm tra bằng Steam Audio.")

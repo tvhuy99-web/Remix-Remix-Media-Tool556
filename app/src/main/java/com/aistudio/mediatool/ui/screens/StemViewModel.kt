@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class StemViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -59,7 +58,6 @@ class StemViewModel(application: Application) : AndroidViewModel(application) {
         initializationJob = viewModelScope.launch {
             val spec = model.modelSpec
             val initialState = withContext(Dispatchers.IO) {
-                deleteRemovedMelBandFiles()
                 when {
                     downloader.isModelDownloaded(spec) -> DownloadState.Success(downloader.modelFile(spec))
                     downloader.partialFile(spec).length() > 0L -> {
@@ -71,12 +69,6 @@ class StemViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (_selectedModel.value.id == model.id) _downloadState.value = initialState
         }
-    }
-
-    private fun deleteRemovedMelBandFiles() {
-        File(appContext.filesDir, "models").listFiles().orEmpty()
-            .filter { it.name.startsWith(REMOVED_MEL_BAND_PREFIX) }
-            .forEach(File::delete)
     }
 
     fun downloadModel() {
@@ -109,15 +101,14 @@ class StemViewModel(application: Application) : AndroidViewModel(application) {
 
     fun discardPartialDownload() {
         val model = _selectedModel.value
-        downloadJob?.cancel()
-        downloadJob = null
-        viewModelScope.launch(Dispatchers.IO) {
-            downloader.deletePartial(model.modelSpec)
-            if (_selectedModel.value.id == model.id) _downloadState.value = DownloadState.Idle
+        val previous = downloadJob
+        previous?.cancel()
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+            previous?.join()
+            val deleted = downloader.discardPartial(model.modelSpec)
+            if (_selectedModel.value.id == model.id) _downloadState.value = if (deleted) DownloadState.Idle
+                else DownloadState.Error("Không thể xóa tệp tải tạm")
         }
     }
 
-    companion object {
-        private const val REMOVED_MEL_BAND_PREFIX = "melband-roformer-kj-vocals-"
-    }
 }

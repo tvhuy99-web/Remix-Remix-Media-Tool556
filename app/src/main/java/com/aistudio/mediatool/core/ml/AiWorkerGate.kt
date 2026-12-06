@@ -13,6 +13,7 @@ internal class AiWorkerGate {
     }
 
     @Synchronized fun ownsType(type: String): Boolean = owner?.type == type
+    @Synchronized fun isBusy(): Boolean = owner != null
 
     @Synchronized fun release(lease: Lease): Boolean {
         if (owner != lease) return false

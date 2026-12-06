@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -225,6 +226,8 @@ class MultiLayerAudioPlayer(
     val durationMs: StateFlow<Long> = _durationMs.asStateFlow()
 
     private val loadMutex = Mutex()
+    private val activeLoad = AtomicReference<Job?>(null)
+    private val releaseComplete = CompletableDeferred<Unit>()
     private val playbackLock = Any()
     private var loading = false // guarded by playbackLock
     @Volatile private var loadedTracks: List<LoadedStemTrack> = emptyList()
@@ -253,7 +256,14 @@ class MultiLayerAudioPlayer(
                 if (released.get()) return@withLock false
                 loading = true
             }
-            try { action() } finally {
+            val owner = checkNotNull(currentCoroutineContext()[Job])
+            activeLoad.set(owner)
+            try {
+                if (released.get()) owner.cancel()
+                owner.ensureActive()
+                action()
+            } finally {
+                activeLoad.compareAndSet(owner, null)
                 synchronized(playbackLock) { loading = false }
             }
         }
@@ -466,6 +476,7 @@ class MultiLayerAudioPlayer(
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
+        activeLoad.get()?.cancel()
         pause()
         if (noisyReceiverRegistered) {
             noisyReceiverRegistered = false
@@ -478,8 +489,16 @@ class MultiLayerAudioPlayer(
                     stopPlaybackSuspend()
                     cleanupCache()
                 }
-            } finally { scope.cancel() }
+            } finally {
+                releaseComplete.complete(Unit)
+                scope.cancel()
+            }
         }
+    }
+
+    internal suspend fun releaseAndAwait() {
+        release()
+        releaseComplete.await()
     }
 
     /** Release idle DSP before heavy work without changing PCM or playhead. */

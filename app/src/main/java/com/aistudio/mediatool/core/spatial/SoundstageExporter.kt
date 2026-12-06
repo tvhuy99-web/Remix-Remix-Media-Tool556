@@ -132,7 +132,7 @@ class SoundstageExporter(
             val renderRate = sourceFormat.sampleRate
             val fullBrir = brirPath?.let { BrirRoomStore.readWavInfo(File(it)) }
             fullBrir?.requireAdmission(context, renderRate, RealtimeSpatialBridge.DEFAULT_FRAME_SIZE)
-            val tailSeconds = maxOf(31, fullBrir?.let { ((it.frames + it.sampleRate - 1) / it.sampleRate).toInt() + 2 } ?: 0)
+            val tailSeconds = maxOf(31, fullBrir?.let { 2 * ((it.frames + it.sampleRate - 1) / it.sampleRate).toInt() + 2 } ?: 0)
             // Keep the source PCM unchanged for spatialization, as in the current live pipeline.
             // Tempo/pitch is applied to the final stereo mix at encoding time.
             val sourceDuration = SpatialStorageBudget.durationMs(localSource)

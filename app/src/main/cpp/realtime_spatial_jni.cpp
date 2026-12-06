@@ -273,7 +273,7 @@ public:
                 // input spectra, rounding overhead and working space. Mirrored in BrirWavInfo.
                 const uint64_t peakBytes = 32ull * 1024u * 1024u + chunkSize
                     + 4u * filters * (rawFrames + targetFrames)
-                    + 16u * (filters + speakers) * (targetFrames + 8u * static_cast<uint64_t>(blockSize));
+                    + 16u * (filters + speakers) * (targetFrames + 8u * static_cast<uint64_t>(blockSize)) + 20u * targetFrames;
                 if (peakBytes > 256ull * 1024u * 1024u) return false;
                 pcmData.resize(chunkSize);
                 file.read(reinterpret_cast<char*>(pcmData.data()), static_cast<std::streamsize>(chunkSize));
@@ -1128,11 +1128,16 @@ public:
             try { loaded = brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_, exportMode_); }
             catch (const std::bad_alloc&) { errorOut = "Insufficient memory for full BRIR"; return false; }
             if (loaded) {
-                bassDelayL_.configure(brirConvolver_.directDelaySamples());
-                bassDelayR_.configure(brirConvolver_.directDelaySamples());
-                dryDelayL_.configure(brirConvolver_.directDelaySamples());
-                dryDelayR_.configure(brirConvolver_.directDelaySamples());
-                lfeDelay_.configure(brirConvolver_.directDelaySamples());
+                try {
+                    bassDelayL_.configure(brirConvolver_.directDelaySamples());
+                    bassDelayR_.configure(brirConvolver_.directDelaySamples());
+                    dryDelayL_.configure(brirConvolver_.directDelaySamples());
+                    dryDelayR_.configure(brirConvolver_.directDelaySamples());
+                    lfeDelay_.configure(brirConvolver_.directDelaySamples());
+                } catch (const std::bad_alloc&) {
+                    errorOut = "Insufficient memory for measured BRIR arrival alignment";
+                    return false;
+                }
                 brirLoaded = true;
             } else {
                 errorOut = "Full-length BRIR admission or load failed";

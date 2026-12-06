@@ -336,7 +336,7 @@ fun SpatialSoundstageScreen(
 
     fun startAutoSeparate() {
         val uri = sourceUri ?: return
-        val stemSource = SpatialSoundstageViewModel.LoadedStemSource(sourceName ?: "Tệp đã chọn", if (sourceHasVideo) uri.toString() else null)
+        val stemSourceName = sourceName ?: "Tệp đã chọn"
         if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) return
         player.pause()
         multiPlayer.pause()
@@ -346,6 +346,15 @@ fun SpatialSoundstageScreen(
             val sepTaskId = "soundstage_sep_${UUID.randomUUID().toString().take(8)}"
             MediaProcessingForegroundController.acquire(context, sepTaskId, "Đang tách lớp cho Không gian 3D")
             try {
+                // Probe the captured URI, not asynchronous metadata belonging to the previous picker item.
+                val hasVideo = runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, uri)
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO).equals("yes", ignoreCase = true)
+                    } finally { retriever.release() }
+                }.getOrDefault(false)
+                val stemSource = SpatialSoundstageViewModel.LoadedStemSource(stemSourceName, if (hasVideo) uri.toString() else null)
                 multiPlayer.releaseIdleEngineForHeavyWork()
                 val downloader = ModelDownloader(context)
                 val chosenModel = config.preferredStemModelId?.let(StemModelRegistry::find)

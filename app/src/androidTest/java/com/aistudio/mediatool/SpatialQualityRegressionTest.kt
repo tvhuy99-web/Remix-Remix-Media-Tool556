@@ -13,6 +13,7 @@ import kotlin.random.Random
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlinx.coroutines.runBlocking
 
 /**
  * Real ARM SDK regression checks at the Float32 PCM boundary.
@@ -222,6 +223,86 @@ class SpatialQualityRegressionTest {
             assertTrue(peakAt(aligned, impulseFrame + late) > .01f)
             assertTrue(peakAt(aligned, impulseFrame + irFrames - 1) > .005f)
             assertDryParity("full-length BRIR", aligned, offline, offline.size / 2)
+        }
+    }
+
+    @Test fun replacementStemDecodeFailureKeepsPublishedPcmAndPlayhead() = work { dir ->
+        runBlocking {
+            fun wavFile(name: String, frameCount: Int): File {
+                val bytes = frameCount * 4
+                val wav = ByteBuffer.allocate(44 + bytes).order(ByteOrder.LITTLE_ENDIAN)
+                wav.put("RIFF".toByteArray()).putInt(36 + bytes).put("WAVE".toByteArray())
+                wav.put("fmt ".toByteArray()).putInt(16).putShort(1.toShort()).putShort(2.toShort())
+                wav.putInt(rate).putInt(rate * 4).putShort(4.toShort()).putShort(16.toShort())
+                wav.put("data".toByteArray()).putInt(bytes)
+                repeat(frameCount) { wav.putShort(1000.toShort()).putShort((-1000).toShort()) }
+                return File(dir, name).apply { writeBytes(wav.array()) }
+            }
+            val oldVocal = wavFile("vocal.wav", rate / 10)
+            val oldMusic = wavFile("music.wav", rate / 5)
+            val player = MultiLayerAudioPlayer(context)
+            try {
+                assertTrue(player.loadStems(listOf(SoundstageLayer.VOCALS to oldVocal, SoundstageLayer.MUSIC to oldMusic)))
+                val old = player.currentTracks()
+                val contents = old.map { it.pcmFile.readBytes() }
+                val duration = player.durationMs.value
+                assertEquals(200L, duration)
+                player.seekTo(60)
+                val corrupt = File(dir, "bad.wav").apply { writeText("not a wave") }
+                assertFalse(player.loadStems(listOf(SoundstageLayer.VOCALS to oldMusic, SoundstageLayer.MUSIC to corrupt)))
+                assertSame(old, player.currentTracks())
+                assertEquals(duration, player.durationMs.value)
+                assertEquals(60L, player.positionMs.value)
+                old.forEachIndexed { i, track -> assertArrayEquals(contents[i], track.pcmFile.readBytes()) }
+                // Replace successfully after failure; old PCM is retired only now.
+                assertTrue(player.loadStems(listOf(SoundstageLayer.VOCALS to oldMusic, SoundstageLayer.MUSIC to oldVocal)))
+                assertNotSame(old, player.currentTracks())
+                assertTrue(old.none { it.pcmFile.exists() })
+            } finally { player.releaseAndAwait() }
+        }
+    }
+
+    @Test fun preCancelledNativeRenderNeverWritesPartialOutputAndNextJobWorks() = work { dir ->
+        val pcm = write(File(dir, "input.f32"), fixture(13))
+        val out = File(dir, "cancelled.f32")
+        RealtimeSpatialBridge.prepareRenderCancellation()
+        RealtimeSpatialBridge.cancelActiveRender()
+        assertTrue(runCatching {
+            RealtimeSpatialBridge.renderFile(pcm, out, cfg, resetCancellation = false)
+        }.isFailure)
+        assertFalse(out.exists())
+        RealtimeSpatialBridge.renderFile(pcm, out, cfg, flushTail = false)
+        assertEquals(frames * 8L, out.length())
+    }
+
+    @Test fun hybridFrontArrivalAndPreviewExportRemainAlignedWithBassAndReverb() = work { dir ->
+        val samples = FloatArray(frames * 2).apply { this[0] = .1f; this[1] = .1f }
+        val pcm = write(File(dir, "phase-impulse.f32"), samples)
+        fun peakIndex(samples: FloatArray): Int = (0 until samples.size / 2).maxByOrNull {
+            maxOf(abs(samples[it * 2]), abs(samples[it * 2 + 1]))
+        } ?: error("No PCM")
+        val front = cfg.copy(widthPercent = 0f, distanceM = 1f, azimuthDeg = 0f, elevationDeg = 0f,
+            roomPreset = AcousticRoomPreset.OFF, roomWet = 0f)
+        for (sr in listOf(44_100, 48_000, 96_000)) {
+            val dry = File(dir, "dry-$sr.f32")
+            val hrtf = File(dir, "hrtf-$sr.f32")
+            RealtimeSpatialBridge.renderFile(pcm, dry, front.copy(enabled = false), sampleRate = sr, flushTail = true)
+            RealtimeSpatialBridge.renderFile(pcm, hrtf, front, sampleRate = sr, flushTail = true)
+            val dryPeak = peakIndex(read(dry))
+            val hrtfPeak = peakIndex(read(hrtf))
+            // Peak-reference alignment is not a broadband phase identity.
+            assertTrue("Front peak mismatch at $sr Hz: dry=$dryPeak hrtf=$hrtfPeak", abs(dryPeak - hrtfPeak) <= 4)
+            val wetCfg = front.copy(preserveBass = true, roomPreset = AcousticRoomPreset.STUDIO, roomWet = .3f)
+            RealtimeSpatialBridge.createSession(sr, block, sofaPath = wetCfg.customSofaPath).use { session ->
+                session.updateParams(wetCfg)
+                session.reset()
+                val live = realtime(listOf(samples), session.latencyFrames()) { input, output ->
+                    session.processInterleaved(input, output, block)
+                }
+                val wet = File(dir, "wet-$sr.f32")
+                RealtimeSpatialBridge.renderFile(pcm, wet, wetCfg, sampleRate = sr, flushTail = false)
+                assertDryParity("hybrid bass/reverb $sr", live, read(wet))
+            }
         }
     }
 

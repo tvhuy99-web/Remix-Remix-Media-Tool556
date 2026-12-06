@@ -21,7 +21,7 @@ internal data class BrirWavInfo(
         val speakers = if (channels >= 14) 7L else 2L
         val filters = speakers * 2
         return 32L * MIB + dataBytes + 4L * filters * (frames + target) +
-            16L * (filters + speakers) * (target + 8L * blockSize)
+            16L * (filters + speakers) * (target + 8L * blockSize) + 20L * target
     }
 
     fun requireAdmission(context: Context, rate: Int, blockSize: Int) {

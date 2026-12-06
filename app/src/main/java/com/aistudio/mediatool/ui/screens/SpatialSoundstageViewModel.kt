@@ -59,8 +59,16 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
     private val _config = MutableStateFlow(SoundstagePreferences.load(appContext))
     val config: StateFlow<SoundstageConfig> = _config.asStateFlow()
 
-    val spatialProcessor = SpatialAudioProcessor(appContext, _config.value) { errMsg ->
+    val spatialProcessor = SpatialAudioProcessor(appContext, _config.value,
+        onRequiredHrtfError = { errMsg -> pauseForRequiredHrtfError(errMsg) }) { errMsg ->
         _toastMessages.tryEmit(errMsg)
+    }
+
+    private fun pauseForRequiredHrtfError(message: String) {
+        viewModelScope.launch {
+            player.pause()
+            _toastMessages.tryEmit("Không phát bằng HRTF/BRIR khác: $message")
+        }
     }
     val multiPlayer = MultiLayerAudioPlayer(appContext, _config.value) { errMsg ->
         _toastMessages.tryEmit(errMsg)

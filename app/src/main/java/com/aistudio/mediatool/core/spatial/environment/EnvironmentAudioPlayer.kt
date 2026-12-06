@@ -197,11 +197,6 @@ class EnvironmentAudioPlayer(
         }
     }
 
-    private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
-        mkdirs()
-        MediaCachePins.pin(this)
-    }
-
     private val bridge: SteamAudioEnvironmentBridge? = SteamAudioEnvironmentBridge.create(
         sampleRate = SAMPLE_RATE,
         frameSize = FRAME_SIZE,
@@ -211,6 +206,11 @@ class EnvironmentAudioPlayer(
         sofaPath = sofaHrtfPath,
         lazyMusicSlots = MAX_DEVICES,
     )
+
+    private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
+        mkdirs()
+        MediaCachePins.pin(this)
+    }
 
     private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
     @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions()

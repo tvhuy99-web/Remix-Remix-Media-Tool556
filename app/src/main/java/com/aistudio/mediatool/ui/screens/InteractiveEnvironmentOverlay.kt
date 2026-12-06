@@ -204,7 +204,7 @@ fun InteractiveEnvironmentOverlay(
                     sofaHrtfPath = sofaHrtfPath,
                     headphoneEq = headphoneEq,
                 )
-                check(owned?.isNativeReady == true) { "Không thể khởi tạo Steam Audio ở chất lượng đã chọn" }
+                check(owned?.isNativeReady == true) { "Không thể nạp HRTF hoặc Steam Audio ở chất lượng đã chọn." }
             }
             engineLoad.value = Result.success(checkNotNull(owned))
             awaitCancellation()

@@ -840,6 +840,10 @@ class MultiLayerAudioPlayer(
                     writeOutput(framesToWrite)
                     _positionMs.value = currentFrame * 1_000L / SAMPLE_RATE
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onInitError?.invoke(error.message ?: "Không thể phát với HRTF đã chọn.")
             } finally {
                 playing.set(false)
                 _isPlaying.value = false

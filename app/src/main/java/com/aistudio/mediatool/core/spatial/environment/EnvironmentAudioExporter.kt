@@ -76,7 +76,7 @@ object EnvironmentAudioExporter {
                 maxOrder = 2,
                 maxDurationSec = 4.0f,
                 sofaPath = sofaHrtfPath,
-            ) ?: error("Không khởi tạo được lõi Steam Audio để xuất tệp.")
+            ) ?: error("Không khởi tạo được Steam Audio/HRTF đã chọn để xuất tệp.")
 
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {
                 mkdirs()

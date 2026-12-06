@@ -67,7 +67,7 @@ private data class CalibrationLaunch(val previous: HrtfProfile?, val path: Strin
 @Composable
 internal fun HrtfProfilesDialog(
     currentPath: String?,
-    onSelect: (String?) -> Unit,
+    onSelect: suspend (String?) -> Unit,
     onPreviewStart: () -> Unit,
     onDismiss: () -> Unit,
 ) {

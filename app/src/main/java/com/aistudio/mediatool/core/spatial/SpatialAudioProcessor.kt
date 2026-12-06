@@ -21,6 +21,7 @@ import kotlin.math.roundToInt
 class SpatialAudioProcessor(
     context: Context,
     initialConfig: SoundstageConfig = SoundstageConfig(),
+    private val onRequiredHrtfError: ((String) -> Unit)? = null,
     private val onInitError: ((String) -> Unit)? = null,
 ) : BaseAudioProcessor() {
 
@@ -60,6 +61,8 @@ class SpatialAudioProcessor(
     fun updateConfig(config: SoundstageConfig) {
         desiredConfig.set(config.normalized())
     }
+
+    private fun requiresExactSession(cfg: SoundstageConfig) = cfg.mode == SoundstageMode.BRIR_ROOM || cfg.customSofaPath != null
 
     private fun sessionKey(cfg: SoundstageConfig, rate: Int): String =
         if (cfg.mode == SoundstageMode.BRIR_ROOM) {
@@ -173,7 +176,10 @@ class SpatialAudioProcessor(
         eqPreparation.invalidate()
         failedKey = null
         failedEqKey = null
-        if (activeSampleRate != inputAudioFormat.sampleRate) releaseSession()
+        // A seek after an explicit profile change discards only the paused old
+        // session. Do not consume new PCM through the wrong HRTF while loading.
+        if (activeSampleRate != inputAudioFormat.sampleRate ||
+            activeKey != sessionKey(desiredConfig.get(), inputAudioFormat.sampleRate)) releaseSession()
         session?.reset()
         ensureSession()
         syncParamsIfNeeded()
@@ -222,9 +228,12 @@ class SpatialAudioProcessor(
         val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
         val incomingFrames = remaining / (inChannels * bytesPerSample)
         if (incomingFrames <= 0) return
-        hasInput = true
-
         ensureSession()
+        // Media3 may call queueInput again with the same unconsumed buffer.
+        // Backpressure keeps the beginning of the track intact while preparing
+        // a required HRTF/BRIR, rather than outputting non-spatial stereo.
+        if (session == null && requiresExactSession(desiredConfig.get())) return
+        hasInput = true
         syncParamsIfNeeded()
 
         val totalFramesAvailable = pendingFrames + incomingFrames
@@ -311,7 +320,9 @@ class SpatialAudioProcessor(
                 val error = ready.result.exceptionOrNull()
                 val msg = error?.message ?: "Không thể khởi tạo Không gian 3D"
                 DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "prepare_session_failed", message = msg, fields = mapOf("sampleRate" to rate), error = error)
-                onInitError?.invoke(msg)
+                if (requiresExactSession(target)) onRequiredHrtfError?.invoke(msg)
+                    ?: onInitError?.invoke(msg)
+                else onInitError?.invoke(msg)
             } else {
                 val old = session
                 val next = prepared.handle
@@ -320,7 +331,9 @@ class SpatialAudioProcessor(
                 next.reset()
                 previousSession = old
                 session = next
-                transition = SpatialTransition(old?.latencyFrames() ?: 0, next.latencyFrames(), rate, blockFrames)
+                transition = if (old != null) SpatialTransition(old.latencyFrames(), next.latencyFrames(), rate, blockFrames)
+                    else if (requiresExactSession(target)) null
+                    else SpatialTransition(0, next.latencyFrames(), rate, blockFrames)
                 activeKey = key
                 activeSampleRate = rate
                 failedKey = null

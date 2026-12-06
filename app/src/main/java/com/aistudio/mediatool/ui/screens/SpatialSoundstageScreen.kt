@@ -682,10 +682,16 @@ fun SpatialSoundstageScreen(
         HrtfProfilesDialog(
             currentPath = config.customSofaPath,
             onSelect = { path ->
+                check(vm.config.value.mode != SoundstageMode.BRIR_ROOM) { "BRIR đã có HRTF đo trong phòng." }
+                player.pause()
+                multiPlayer.pause()
+                // Release the paused multi engine (preserves PCM/positions).
+                // Flush Media3 at the same position so queued old-HRTF PCM
+                // cannot be heard after resuming the newly selected profile.
+                multiPlayer.releaseIdleEngineForHeavyWork()
                 val latest = vm.config.value
-                if (latest.mode != SoundstageMode.BRIR_ROOM) {
-                    updateConfig(latest.copy(customSofaPath = path), preservePreset = true)
-                }
+                updateConfig(latest.copy(customSofaPath = path), preservePreset = true)
+                if (player.currentMediaItem != null) player.seekTo(player.currentPosition)
                 showHrtfLibrary = false
             },
             onPreviewStart = {

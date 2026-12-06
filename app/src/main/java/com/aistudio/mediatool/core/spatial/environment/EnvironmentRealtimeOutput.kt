@@ -3,6 +3,11 @@ package com.aistudio.mediatool.core.spatial.environment
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.AudioRouting
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import android.os.Build
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.SpatialAudioBufferController
@@ -13,6 +18,9 @@ import java.io.Closeable
 internal interface EnvironmentRealtimeOutput : Closeable {
     /** Non-blocking, return accepted stereo frames (not samples). */
     fun write(pcm: FloatArray, sampleOffset: Int, frames: Int): Int
+    /** AAudio can reserve a complete DSP block before the producer renders. */
+    fun readyForBlock(): Boolean = true
+    val backendName: String
     /** May start a final short prefill. True only once queued content has drained. */
     fun drained(): Boolean
     fun sample(performance: SpatialPerformanceMonitor)
@@ -38,6 +46,7 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     private var previousXruns = -1L
 
     private external fun nativeOpen(): Long
+    private external fun nativeWritable(handle: Long): Int
     private external fun nativeWrite(handle: Long, pcm: FloatArray, offset: Int, frames: Int): Int
     private external fun nativeDrain(handle: Long): Int
     private external fun nativePoll(handle: Long, stats: LongArray): Boolean
@@ -57,6 +66,14 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
         }
     }
 
+    override val backendName = "AAudio"
+
+    override fun readyForBlock(): Boolean {
+        val writable = nativeWritable(handle)
+        check(writable >= 0) { "Đường phát AAudio đã ngắt kết nối." }
+        return writable >= 512
+    }
+
     override fun write(pcm: FloatArray, sampleOffset: Int, frames: Int): Int {
         check(handle != 0L)
         val n = nativeWrite(handle, pcm, sampleOffset, frames)
@@ -73,7 +90,7 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     override fun sample(performance: SpatialPerformanceMonitor) {
         val now = System.nanoTime()
         if (sampledAt != 0L && now - sampledAt < 1_000_000_000L) return
-        check(nativePoll(handle, stats)) { "Đường phát AAudio đã ngắt kết nối." }
+        readStats(stats)
         sampledAt = now
         val underruns = (stats[0] - previousUnderruns).coerceAtLeast(0)
         val xruns = if (previousXruns >= 0 && stats[2] >= previousXruns) stats[2] - previousXruns else 0
@@ -90,6 +107,11 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
         ))
     }
 
+    internal fun readStats(destination: LongArray) {
+        require(destination.size >= 12)
+        check(handle != 0L && nativePoll(handle, destination)) { "Đường phát AAudio đã ngắt kết nối." }
+    }
+
     override fun close() {
         val old = handle
         handle = 0L
@@ -97,7 +119,8 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     }
 }
 
-private class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
+internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
+    override val backendName = "AudioTrack"
     private val minBytes = AudioTrack.getMinBufferSize(48_000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
         .coerceAtLeast(512 * 2 * 4 * 2)
     private val track = AudioTrack.Builder()
@@ -118,16 +141,34 @@ private class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
     private var queued = 0L
     private var played = 0L
     private var lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
+    private val closed = AtomicBoolean(false)
+    private val routeChanged = AtomicBoolean(false)
+    private val firstRoute = AtomicInteger(0)
+    private val routingListener = AudioRouting.OnRoutingChangedListener { routing ->
+        if (!closed.get()) {
+            val id = runCatching { routing.routedDevice?.id }.getOrNull()
+            if (id != null) {
+                val original = firstRoute.get()
+                if (original == 0) firstRoute.compareAndSet(0, id)
+                else if (id != original) routeChanged.set(true)
+            }
+        }
+    }
 
     init {
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED && track.sampleRate == 48_000 &&
                 track.channelCount == 2 && track.audioFormat == AudioFormat.ENCODING_PCM_FLOAT)
             bufferController = SpatialAudioBufferController(track, 512, minBytes / 8, "steam_audio_environment")
+            track.addOnRoutingChangedListener(routingListener, Handler(Looper.getMainLooper()))
         } catch (error: Throwable) {
             track.release()
             throw error
         }
+    }
+
+    private fun checkRoute() {
+        check(!closed.get() && !routeChanged.get()) { "Thiết bị phát âm thanh đã thay đổi." }
     }
 
     private fun updateHead() {
@@ -137,24 +178,32 @@ private class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
     }
 
     override fun write(pcm: FloatArray, sampleOffset: Int, frames: Int): Int {
+        checkRoute()
         val written = track.write(pcm, sampleOffset, frames * 2, AudioTrack.WRITE_NON_BLOCKING)
         check(written >= 0 && written % 2 == 0) { "Đường phát AudioTrack bị gián đoạn." }
         queued += written / 2
-        if (!started) { track.play(); started = true }
+        if (!started && written > 0) {
+            track.play(); started = true
+            track.routedDevice?.id?.let { firstRoute.compareAndSet(0, it) }
+        }
         return written / 2
     }
 
     override fun drained(): Boolean {
+        checkRoute()
         if (!started) return true
         updateHead()
         return played >= queued
     }
 
     override fun sample(performance: SpatialPerformanceMonitor) {
+        checkRoute()
         bufferController.observe(performance.sampleTrack(track))
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { track.removeOnRoutingChangedListener(routingListener) }
         runCatching { track.pause() }
         runCatching { track.flush() }
         runCatching { track.release() }

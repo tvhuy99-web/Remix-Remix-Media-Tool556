@@ -22,11 +22,13 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
@@ -149,6 +151,10 @@ class EnvironmentAudioPlayer(
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Keep the producer separate from shared IO workers and the AAudio callback.
+    private val renderDispatcher = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "EnvironmentAudioRender")
+    }.asCoroutineDispatcher()
     private val released = AtomicBoolean(false)
     private val globalPlaying = AtomicBoolean(false)
     private val deviceLock = Any()
@@ -161,6 +167,7 @@ class EnvironmentAudioPlayer(
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var focusRequest: AudioFocusRequest? = null
     @Volatile private var hasAudioFocus = false
+    @Volatile private var outputNeedsUserResume = false
     @Volatile private var focusDuckGain = 1.0f
     private var noisyReceiverRegistered = false
 
@@ -171,6 +178,7 @@ class EnvironmentAudioPlayer(
             -> {
                 hasAudioFocus = false
                 focusDuckGain = 1.0f
+                outputNeedsUserResume = true
                 hardStopRequested.set(true)
                 pauseAll()
             }
@@ -187,6 +195,7 @@ class EnvironmentAudioPlayer(
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                outputNeedsUserResume = true
                 hardStopRequested.set(true)
                 pauseAll()
                 abandonPlaybackAudioFocus()
@@ -460,7 +469,7 @@ class EnvironmentAudioPlayer(
         seqCounter: AtomicLong,
         isFootstep: Boolean,
     ) {
-        if (released.get() || !requestPlaybackAudioFocus()) return
+        if (released.get() || outputNeedsUserResume || hardStopRequested.get() || !requestPlaybackAudioFocus()) return
         val seq = synchronized(sfxLock) {
             if (isFootstep) footstepPreparing = true else worldPreparing = true
             seqCounter.incrementAndGet()
@@ -749,6 +758,7 @@ class EnvironmentAudioPlayer(
 
             if (autoPlay) {
                 if (requestPlaybackAudioFocus()) {
+                    outputNeedsUserResume = false
                     _playbackError.value = null
                     globalPlaying.set(true)
                     _isPlaying.value = true
@@ -904,6 +914,7 @@ class EnvironmentAudioPlayer(
 
             if (autoPlay) {
                 if (requestPlaybackAudioFocus()) {
+                    outputNeedsUserResume = false
                     _playbackError.value = null
                     globalPlaying.set(true)
                     _isPlaying.value = true
@@ -939,6 +950,7 @@ class EnvironmentAudioPlayer(
         }
         if (updated != null && updated.isPlaying && !globalPlaying.get()) {
             if (requestPlaybackAudioFocus()) {
+                outputNeedsUserResume = false
                 _playbackError.value = null
                 globalPlaying.set(true)
                 _isPlaying.value = true
@@ -1132,6 +1144,7 @@ class EnvironmentAudioPlayer(
                 }
             }
             if (requestPlaybackAudioFocus()) {
+                outputNeedsUserResume = false
                 _playbackError.value = null
                 globalPlaying.set(true)
                 _isPlaying.value = true
@@ -1190,7 +1203,8 @@ class EnvironmentAudioPlayer(
 
     private fun startAudioEngine() {
         if (released.get() || bridge == null || playbackJob?.isActive == true) return
-        playbackJob = scope.launch {
+        playbackJob = scope.launch(renderDispatcher) {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             runPlaybackLoop()
         }
     }
@@ -1240,8 +1254,8 @@ class EnvironmentAudioPlayer(
                         if (worldSlotActive) deactivateSfxSlot(SLOT_SFX_WORLD)
                         footstepSlotActive = false; worldSlotActive = false
                     }
-                    b.resetAudioState()
                     resetOutput()
+                    b.resetAudioState()
                 }
                 val snapshot = _placedDevices.value
                 val anySolo = EnvironmentMixPolicy.hasSolo(snapshot)
@@ -1260,13 +1274,28 @@ class EnvironmentAudioPlayer(
                         }
                         resetOutput()
                     }
-                    if (!globalPlaying.get()) abandonPlaybackAudioFocus()
-                    Thread.sleep(10)
+                    val preparingSfx = synchronized(sfxLock) { footstepPreparing || worldPreparing }
+                    if (!globalPlaying.get() && !preparingSfx) abandonPlaybackAudioFocus()
+                    Thread.sleep(5)
                     continue
                 }
                 idleWaitStarted = 0L
                 // Open before consuming any PCM; fallback cannot lose a rendered block.
-                val activeOutput = output ?: EnvironmentRealtimeOutput.open().also { output = it }
+                if (hardStopRequested.get()) continue
+                // Focus may have been lost while an SFX was preparing. Never
+                // reopen a stream from a movement event after route/focus loss.
+                if (outputNeedsUserResume) { Thread.sleep(5); continue }
+                if (!hasAudioFocus) check(requestPlaybackAudioFocus()) { "Không được cấp quyền phát âm thanh." }
+                val activeOutput = output ?: EnvironmentRealtimeOutput.open().also {
+                    output = it
+                    DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf("backend" to it.backendName))
+                }
+                val waitStarted = android.os.SystemClock.elapsedRealtime()
+                while (!activeOutput.readyForBlock() && !released.get() && !hardStopRequested.get()) {
+                    check(android.os.SystemClock.elapsedRealtime() - waitStarted < 2_000L) { "Đường phát không phản hồi." }
+                    Thread.sleep(1)
+                }
+                if (released.get() || hardStopRequested.get() || (musicActive && !globalPlaying.get())) continue
                 finished.fill(false)
 
                 java.util.Arrays.fill(planarIn, 0f)
@@ -1385,6 +1414,7 @@ class EnvironmentAudioPlayer(
               } catch (t: Exception) {
                   if (!released.get()) {
                       DiagnosticLogger.error("EnvironmentAudioPlayer", "playback_loop_error", message = t.message, error = t)
+                      outputNeedsUserResume = true
                       _playbackError.value = "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
                       globalPlaying.set(false)
                       _isPlaying.value = false
@@ -1420,6 +1450,7 @@ class EnvironmentAudioPlayer(
             runCatching { appContext.unregisterReceiver(becomingNoisyReceiver) }
         }
         playbackJob?.cancelAndJoin()
+        renderDispatcher.close()
         importMutex.withLock {
         for (i in 0 until MAX_DEVICES) {
             synchronized(slotIoLocks[i]) {

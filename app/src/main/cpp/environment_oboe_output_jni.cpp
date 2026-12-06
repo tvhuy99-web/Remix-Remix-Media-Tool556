@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <time.h>
 #include "stereo_pcm_ring.h"
 
 namespace {
@@ -21,6 +22,7 @@ struct Callback final : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCal
     std::atomic<int32_t> error{0};
     std::atomic<uint64_t> underruns{0}, missingFrames{0};
     uint64_t timeline = 0; // only callback thread
+    std::atomic<uint64_t> submittedFrames{0};
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* buffer, int32_t frames) override {
         if (frames <= 0) return oboe::DataCallbackResult::Continue;
@@ -28,6 +30,7 @@ struct Callback final : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCal
         const bool wanted = expecting.load(std::memory_order_acquire);
         const auto n = ring.pop(pcm, static_cast<size_t>(frames), timeline);
         timeline += static_cast<uint64_t>(frames);
+        submittedFrames.store(timeline, std::memory_order_release);
         if (wanted && n < static_cast<size_t>(frames)) {
             underruns.fetch_add(1, std::memory_order_relaxed);
             missingFrames.fetch_add(static_cast<uint64_t>(frames) - n, std::memory_order_relaxed);
@@ -89,7 +92,8 @@ struct Output {
             stream->getSampleRate() != kRate || stream->getChannelCount() != 2 ||
             burst <= 0 || burst > kCapacity / 2) return false;
         device = stream->getDeviceId();
-        target = std::max(kBlock * 2, 2 * burst);
+        // Keep the prefill a whole number of DSP blocks; producer reserves a full block.
+        target = std::max(kBlock * 2, ((2 * burst + kBlock - 1) / kBlock) * kBlock);
         const int hardwareTarget = std::min(stream->getBufferCapacityInFrames(), 2 * burst);
         if (hardwareTarget > 0) stream->setBufferSizeInFrames(hardwareTarget);
         return true;
@@ -105,6 +109,11 @@ struct Output {
         if (stream->requestStart() != oboe::Result::OK) return false;
         started = true;
         return true;
+    }
+    int writable() const {
+        if (!healthy()) return -1;
+        const auto queued = callback->ring.queued();
+        return queued < static_cast<size_t>(target) ? target - static_cast<int>(queued) : 0;
     }
     int write(const float* pcm, int frames) {
         if (!healthy()) return -1;
@@ -167,7 +176,7 @@ struct Output {
         out[9] = static_cast<int>(stream->getSharingMode());
         out[10] = device;
         const auto stamp = stream->getTimestamp(CLOCK_MONOTONIC);
-        out[11] = stamp ? std::max<int64_t>(0, stream->getFramesWritten() - stamp.value().position) : -1;
+        out[11] = stamp ? std::max<int64_t>(0, static_cast<int64_t>(callback->submittedFrames.load(std::memory_order_acquire)) - stamp.value().position) : -1;
     }
 };
 Output* from(jlong h) { return reinterpret_cast<Output*>(static_cast<intptr_t>(h)); }
@@ -181,6 +190,10 @@ extern "C" JNIEXPORT jlong JNICALL JNI_OUTPUT(nativeOpen)(JNIEnv*, jobject) {
         if (output->open(mode)) return static_cast<jlong>(reinterpret_cast<intptr_t>(output.release()));
     }
     return 0;
+}
+extern "C" JNIEXPORT jint JNICALL JNI_OUTPUT(nativeWritable)(JNIEnv*, jobject, jlong h) {
+    auto* output = from(h);
+    return output ? output->writable() : -1;
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OUTPUT(nativeWrite)(JNIEnv* env, jobject, jlong h, jfloatArray pcm, jint offset, jint frames) {
     auto* output = from(h);

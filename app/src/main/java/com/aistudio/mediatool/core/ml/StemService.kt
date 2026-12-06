@@ -11,6 +11,8 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
@@ -27,6 +29,7 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -39,7 +42,10 @@ import kotlinx.coroutines.launch
 class StemService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var processingJob: Job? = null
-    private var separator: StemEngineRouter? = null
+    @Volatile private var separator: StemEngineRouter? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var workerLease: AiWorkerGate.Lease? = null
+    private var destroyed = false
     private var currentTaskId: String? = null
     private var processingWakeLock: PowerManager.WakeLock? = null
     @Volatile private var stopping = false
@@ -61,7 +67,7 @@ class StemService : Service() {
     }
 
     private fun startProcessing(intent: Intent) {
-        if (processingJob?.isActive == true) {
+        if (processingJob != null || workerLease != null) {
             DiagnosticLogger.warn(
                 component = "StemService",
                 event = "duplicate_start_ignored",
@@ -86,6 +92,13 @@ class StemService : Service() {
             return
         }
 
+        val lease = AiWorkerGate.shared.tryAcquire(TASK_TYPE, checkNotNull(currentTaskId))
+        if (lease == null) {
+            if (AiWorkerGate.shared.ownsType(TASK_TYPE)) stopSelf()
+            else failAndStop("Một tác vụ làm sạch giọng đang chạy hoặc đang giải phóng RAM")
+            return
+        }
+        workerLease = lease
         try {
             startAsForeground()
             acquireProcessingWakeLock()
@@ -131,7 +144,7 @@ class StemService : Service() {
 
         // MediaMetadataRetriever, StatFs và SHA-256 model đều có thể chặn lâu.
         // processingJob được gán ngay để chặn ACTION_START trùng trong preflight.
-        processingJob = serviceScope.launch {
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val preflight = runPreflight(uri, modelDescriptor)
                 val validationStartedAt = SystemClock.elapsedRealtime()
@@ -166,6 +179,7 @@ class StemService : Service() {
                 separator = activeSeparator
                 var lastProgressBucket = -1
                 activeSeparator.separate(uri).collect { state ->
+                    if (stopping) return@collect
                     _separationState.value = state
                     when (state) {
                         is SeparationState.Progress -> {
@@ -183,18 +197,14 @@ class StemService : Service() {
                             }
                         }
                         is SeparationState.Success -> {
-                            val outputs = listOfNotNull(
-                                state.vocalsFile,
-                                state.musicFile,
-                                state.drumsFile,
-                                state.bassFile,
-                                state.otherFile,
-                            ).distinctBy { it.absolutePath }
+                            val named = StemResultFiles.paths(state)
+                            val outputs = named.values.map(::File)
                             saveTask(
                                 PersistentTaskStatus.SUCCESS,
                                 1f,
                                 "Tách nhạc hoàn tất",
                                 outputs.map(File::getAbsolutePath),
+                                namedOutputs = named,
                             )
                             DiagnosticLogger.info(
                                 component = "StemService",
@@ -208,7 +218,6 @@ class StemService : Service() {
                                     "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
                                 ),
                             )
-                            finishService()
                         }
                     }
                 }
@@ -222,9 +231,9 @@ class StemService : Service() {
                 if (!stopping) {
                     saveTask(PersistentTaskStatus.CANCELLED, message = "Đã hủy xử lý")
                     _errorMsg.value = "Đã hủy xử lý"
-                    finishService()
                 }
             } catch (error: Throwable) {
+                if (stopping) return@launch
                 val message = error.message ?: "Không thể tách nhạc"
                 DiagnosticLogger.error(
                     component = "StemService",
@@ -242,11 +251,17 @@ class StemService : Service() {
                 )
                 _errorMsg.value = message
                 saveTask(PersistentTaskStatus.FAILED, message = message)
-                finishService()
             } finally {
                 separator = null
             }
         }
+        processingJob = job
+        job.invokeOnCompletion {
+            mainHandler.post {
+                if (workerLease == lease) finishService()
+            }
+        }
+        job.start()
     }
 
     private fun runPreflight(uri: Uri, model: StemModelDescriptor): StemResourceEstimate {
@@ -297,7 +312,7 @@ class StemService : Service() {
     }
 
     private fun stopProcessing(message: String, status: PersistentTaskStatus) {
-        if (stopping) return
+        if (stopping || workerLease == null) return
         stopping = true
         DiagnosticLogger.warn(
             component = "StemService",
@@ -307,11 +322,11 @@ class StemService : Service() {
             fields = mapOf("status" to status),
         )
         separator?.cancel()
-        processingJob?.cancel()
-        processingJob = null
         _errorMsg.value = message
         saveTask(status, message = message)
-        finishService()
+        processingJob?.cancel()
+        // Keep the lease and busy state until native inference and cleanup actually return.
+        if (processingJob == null) finishService()
     }
 
     private fun failAndStop(message: String) {
@@ -362,8 +377,13 @@ class StemService : Service() {
         currentTaskId?.let { taskId -> ProcessExitDiagnostics.finish(this, TASK_TYPE, taskId) }
         _isProcessing.value = false
         processingJob = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        workerLease?.let { AiWorkerGate.shared.release(it) }
+        workerLease = null
+        currentTaskId = null
+        if (!destroyed) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -374,6 +394,10 @@ class StemService : Service() {
             fields = mapOf("start_id" to startId, "fgs_type" to fgsType),
         )
         stopProcessing("Android đã hết thời gian cho phép xử lý media nền", PersistentTaskStatus.INTERRUPTED)
+        // Android requires the foreground service to stop promptly on timeout.
+        // The worker lease remains held until invokeOnCompletion runs.
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun startAsForeground() {
@@ -435,6 +459,7 @@ class StemService : Service() {
         progress: Float = 0f,
         message: String? = null,
         outputs: List<String> = emptyList(),
+        namedOutputs: Map<String, String> = emptyMap(),
     ) {
         TaskStateStore.save(
             this,
@@ -445,6 +470,7 @@ class StemService : Service() {
                 progress = progress,
                 message = message,
                 outputPaths = outputs,
+                namedOutputs = namedOutputs,
             ),
         )
     }
@@ -456,8 +482,10 @@ class StemService : Service() {
             sessionId = currentTaskId,
             fields = mapOf("processing" to (processingJob?.isActive == true), "stopping" to stopping),
         )
+        destroyed = true
         separator?.cancel()
         processingJob?.cancel()
+        if (processingJob == null) workerLease?.let { AiWorkerGate.shared.release(it) }
         releaseProcessingWakeLock("destroy")
         serviceScope.cancel()
         super.onDestroy()
@@ -495,31 +523,30 @@ class StemService : Service() {
         val errorMsg: StateFlow<String?> = _errorMsg.asStateFlow()
 
         fun restorePersistedState(context: android.content.Context) {
+            if (AiWorkerGate.shared.ownsType(TASK_TYPE)) return
             val previous = TaskStateStore.load(context, TASK_TYPE) ?: return
             when (previous.status) {
                 PersistentTaskStatus.INTERRUPTED -> {
                     _isProcessing.value = false
+                    _separationState.value = null
                     _errorMsg.value = previous.message ?: "Tác vụ tách nhạc trước đã bị hệ thống dừng"
                 }
                 PersistentTaskStatus.SUCCESS -> {
-                    val files = previous.outputPaths.map(::File).filter { it.isFile && it.length() > 0L }
-                    if (files.size >= 2) {
-                        _isProcessing.value = false
-                        _errorMsg.value = null
-                        _separationState.value = SeparationState.Success(
-                            vocalsFile = files[0],
-                            musicFile = files[1],
-                            drumsFile = files.getOrNull(2),
-                            bassFile = files.getOrNull(3),
-                            otherFile = files.getOrNull(4),
-                        )
-                    }
+                    val restored = StemResultFiles.restore(
+                        previous.namedOutputs, previous.outputPaths, previous.outputOrderKnown,
+                    )
+                    _isProcessing.value = false
+                    _separationState.value = restored
+                    _errorMsg.value = if (restored == null) {
+                        "Kết quả tách nhạc không còn đầy đủ hoặc không xác định được vai trò stem. Hãy tách lại."
+                    } else null
                 }
                 else -> Unit
             }
         }
 
         fun clearState(context: android.content.Context? = null) {
+            if (AiWorkerGate.shared.ownsType(TASK_TYPE)) return
             _separationState.value = null
             _errorMsg.value = null
             _isProcessing.value = false

@@ -22,6 +22,13 @@ class MixRenderPlanTest {
         assertTrue(preview.contains("pcm_f32le"))
     }
 
+    @Test fun openEndedSourcesAreNeverTruncatedToRoundedMetadata() {
+        val plan = MixRenderPlan.build(track("base.wav", 9999), listOf(track("bg.wav", 1000)),
+            false, false, false, false, 0.0)
+        assertFalse(plan.graph.contains("atrim=end_sample"))
+        assertEquals(9999L, plan.durationMs)
+    }
+
     @Test fun loopIsBoundedAndFadeOutOccursAtProjectEnd() {
         val plan = MixRenderPlan.build(track("base.wav", 10000),
             listOf(track("bg.wav", 2000, 1000)), true, false, true, false, 0.1)

@@ -91,11 +91,14 @@ internal data class MixRenderPlan(
                     val durationFrames = frames(duration)
                     val fade = (AudioMath.clampedFadeDuration(fadeSeconds, duration / 1000.0) * SAMPLE_RATE)
                         .toLong().coerceIn(0L, durationFrames / 2L)
-                    val chain = mutableListOf(
-                        "atrim=end_sample=$durationFrames", "asetpts=N/SR/TB",
-                        "volume=${track.gain.coerceIn(0f, 1.5f)}",
-                        "pan=stereo|c0=${gain.left}*c0|c1=${gain.right}*c1",
-                    )
+                    val chain = mutableListOf<String>()
+                    // Metadata durations may be rounded. Never trim an open-ended
+                    // non-looping source merely because its estimated length is shorter.
+                    if (loop) chain += "atrim=end_sample=$durationFrames"
+                    else segment.endMs?.let { chain += "atrim=end_sample=${frames(it - segment.startMs)}" }
+                    chain += "asetpts=N/SR/TB"
+                    chain += "volume=${track.gain.coerceIn(0f, 1.5f)}"
+                    chain += "pan=stereo|c0=${gain.left}*c0|c1=${gain.right}*c1"
                     if (fade > 0) {
                         chain += "afade=t=in:ss=0:ns=$fade"
                         chain += "afade=t=out:ss=${durationFrames - fade}:ns=$fade"

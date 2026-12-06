@@ -23,6 +23,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** One bounded PCM stream, one hardware audio clock, exactly the export DSP graph. */
 internal object MixPreviewEngine {
@@ -30,37 +32,45 @@ internal object MixPreviewEngine {
     private const val FRAME_BYTES = CHANNELS * Float.SIZE_BYTES
     private const val BLOCK_FRAMES = 1024
     private const val RATE = MixRenderPlan.SAMPLE_RATE
+    private val activePreview = AtomicReference<Any?>(null)
 
     suspend fun play(
         context: Context, plan: MixRenderPlan, startMs: Long,
         onPosition: (Long) -> Unit, onStarted: () -> Unit,
     ) = withContext(Dispatchers.IO) {
         require(startMs in 0 until plan.durationMs)
-        val pipe = checkNotNull(FFmpegKitConfig.registerNewFFmpegPipe(context.applicationContext)) {
-            "Không tạo được luồng nghe thử đồng bộ"
-        }
+        val lease = Any()
+        check(activePreview.compareAndSet(null, lease)) { "Mixer trước vẫn đang giải phóng tài nguyên" }
+        var pipe: String? = null
         var fd: java.io.FileDescriptor? = null
         var audio: AudioTrack? = null
         var sessionId = -1L
         val completed = CompletableDeferred<Boolean>()
+        val cleanupDone = AtomicBoolean(false)
         var writtenSamples = 0L
         var playing = false
         var lastPositionUpdate = 0L
         try {
+            val pipePath = checkNotNull(FFmpegKitConfig.registerNewFFmpegPipe(context.applicationContext)) {
+                "Không tạo được luồng nghe thử đồng bộ"
+            }
+            pipe = pipePath
             // Open before starting FFmpeg; a nonblocking reader also handles a
             // failed producer without hanging on a FIFO open or read.
-            val reader = Os.open(pipe, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK, 0)
+            val reader = Os.open(pipePath, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK, 0)
             fd = reader
             val track = createTrack()
             audio = track
-            val session = FFmpegKit.executeAsync(plan.previewCommand(pipe, startMs)) { result ->
+            val session = FFmpegKit.executeAsync(plan.previewCommand(pipePath, startMs)) { result ->
                 completed.complete(ReturnCode.isSuccess(result.returnCode))
+                if (cleanupDone.get()) activePreview.compareAndSet(lease, null)
             }
             sessionId = session.sessionId
             val bytes = ByteArray(BLOCK_FRAMES * FRAME_BYTES)
             val floatView = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
             val samples = FloatArray(BLOCK_FRAMES * CHANNELS)
             var pendingBytes = 0
+            var completionObserved = false
             var lastReadAt = SystemClock.elapsedRealtime()
 
             suspend fun updatePosition(force: Boolean = false) {
@@ -83,7 +93,11 @@ internal object MixPreviewEngine {
                 if (read <= 0) {
                     if (completed.isCompleted) {
                         require(completed.await()) { "FFmpeg không tạo được luồng nghe thử" }
-                        break
+                        // A read could have returned EAGAIN just before the producer's
+                        // final write and callback. Confirm EOF after observing completion.
+                        if (completionObserved) break
+                        completionObserved = true
+                        continue
                     }
                     require(SystemClock.elapsedRealtime() - lastReadAt < 120_000L) {
                         "Không nhận được PCM nghe thử trong thời gian cho phép"
@@ -148,7 +162,10 @@ internal object MixPreviewEngine {
             if (sessionId >= 0L && !completed.isCompleted) withContext(NonCancellable) {
                 withTimeoutOrNull(5_000L) { completed.await() }
             }
-            runCatching { FFmpegKitConfig.closeFFmpegPipe(pipe) }
+            pipe?.let { runCatching { FFmpegKitConfig.closeFFmpegPipe(it) } }
+            cleanupDone.set(true)
+            if (sessionId < 0L || completed.isCompleted) activePreview.compareAndSet(lease, null)
+            // A late native completion releases only its own lease, never a newer preview.
         }
     }
 

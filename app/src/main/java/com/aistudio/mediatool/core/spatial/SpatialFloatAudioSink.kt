@@ -18,13 +18,15 @@ import com.google.common.collect.ImmutableList
 import java.nio.ByteBuffer
 
 /**
- * Experimental Float32 preview path for modes 1/2. Media3 1.8's DefaultAudioSink
+ * Default Float32 playback path for modes 1/2. Media3 1.8's DefaultAudioSink
  * skips custom processors for high-resolution output. Process mapped/trimmed
  * PCM here, then delegate Float32 stereo, position tracking and nonblocking
  * AudioTrack writes to the unmodified Media3 sink. No passthrough/offload.
  *
- * Not enabled in ordinary builds until Android routing, A/V sync and codec
- * output have been validated. One processor owner, all methods on renderer thread.
+ * Enabled by default at the owner's request. Device routing, A/V sync and
+ * codec output still require physical-device validation. A PCM16 compatibility
+ * build is available with -PspatialFloatPreview=false; no silent fallback.
+ * One processor owner, all methods on renderer thread.
  */
 @OptIn(UnstableApi::class)
 internal class SpatialFloatAudioSink(

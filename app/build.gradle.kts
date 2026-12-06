@@ -25,9 +25,10 @@ android {
         targetSdk = 36
         versionCode = 8
         versionName = "1.3.3"
-        // Explicit build-time opt-in; ordinary APKs keep the verified Media3 path.
+        // Float32 spatial preview is now the default playback path for modes 1/2.
+        // Retain the existing build property for an explicit compatibility build.
         buildConfigField("boolean", "SPATIAL_FLOAT_PREVIEW",
-            providers.gradleProperty("spatialFloatPreview").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
+            providers.gradleProperty("spatialFloatPreview").orNull?.toBooleanStrictOrNull()?.toString() ?: "true")
 
         // FFmpegKit maintained chỉ phát hành binary Maven cho arm64-v8a.
         // Giới hạn cả APK và App Bundle để không tạo artifact cài được nhưng

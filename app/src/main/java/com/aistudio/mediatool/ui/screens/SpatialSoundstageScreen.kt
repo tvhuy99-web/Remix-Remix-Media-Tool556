@@ -950,7 +950,7 @@ fun SpatialSoundstageScreen(
                     )
 
                     if (!isEnvironmentMode) {
-                        AccessibleSwitchRow(
+                        if (!isBrirActive) AccessibleSwitchRow(
                             checked = config.preserveBass,
                             onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
                             label = "Giữ Bass gốc",
@@ -1089,6 +1089,19 @@ fun SpatialSoundstageScreen(
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
                     Text("Giữ toàn bộ phản xạ và đuôi vang đo được khi nghe và xuất.", style = MaterialTheme.typography.bodySmall)
+                    CompactDropdown(
+                        label = "Cách tái tạo âm phòng",
+                        values = listOf("BRIR nguyên bản (toàn dải)", "BRIR giữ bass gốc"),
+                        selectedIndex = if (config.effectivePreserveBass()) 1 else 0,
+                        onSelected = { idx -> updateConfig(config.copy(brirPreserveBass = idx == 1)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        if (config.effectivePreserveBass())
+                            "Giữ một phần âm trầm ngoài đáp ứng phòng."
+                        else "Toàn bộ dải tần của các kênh loa đi qua BRIR; không tách bass. Kênh LFE riêng của nguồn đa kênh vẫn được xử lý riêng. Mức độ phòng, EQ và bảo vệ đỉnh âm vẫn theo cài đặt.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     val selectedBrirChannels = remember(activeBrirRoom?.id, activeBrirRoom?.filePath) {
                         BrirRoomStore.getChannelCount(context, activeBrirRoom)
                     }

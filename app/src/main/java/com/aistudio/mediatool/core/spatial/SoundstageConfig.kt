@@ -380,6 +380,8 @@ data class SoundstageConfig(
     val selectedEnvironmentPresetId: String? = null,
     val brirSurroundUpmix: Boolean = true,
     val brirWet: Float = 1.0f,
+    // Null preserves the legacy shared preference for older saved settings.
+    val brirPreserveBass: Boolean? = null,
     val preferredStemModelId: String? = null,
     val exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
     val autoPlayOnSelect: Boolean = false,
@@ -436,6 +438,9 @@ data class SoundstageConfig(
     fun withLayerPose(layer: SoundstageLayer, pose: LayerSpatialPose): SoundstageConfig =
         copy(layerPoses = layerPoses + (layer to pose.normalized())).normalized()
 
+    fun effectivePreserveBass(): Boolean =
+        if (mode == SoundstageMode.BRIR_ROOM) brirPreserveBass ?: preserveBass else preserveBass
+
     fun virtualSpeakerHalfAngleDeg(): Float = (48f * (normalized().widthPercent / 100f)).coerceAtMost(85f)
 
     fun pitchFactor(): Float = 2.0.pow(normalized().pitchSemitones.toDouble() / 12.0).toFloat()
@@ -450,7 +455,8 @@ data class SoundstageConfig(
             "distance_m" to v.distanceM,
             "room_preset" to v.roomPreset.name,
             "room_wet" to v.roomWet,
-            "preserve_bass" to v.preserveBass,
+            "preserve_bass" to v.effectivePreserveBass(),
+            "brir_preserve_bass" to v.brirPreserveBass,
             "hrtf_type" to when (v.customSofaPath) {
                 null -> "engine_default"
                 HrtfSelection.STEAM_DEFAULT -> "steam_default"
@@ -584,6 +590,7 @@ object SoundstagePreferences {
             selectedEnvironmentPresetId = prefs.getString("selected_environment_preset_id", null),
             brirSurroundUpmix = prefs.getBoolean("brir_surround_upmix", true),
             brirWet = prefs.getFloat("brir_wet", 1.0f),
+            brirPreserveBass = prefs.getBoolean("brir_preserve_bass", prefs.getBoolean("preserve_bass", true)),
             preferredStemModelId = prefs.getString("preferred_stem_model_id", null),
             exportFormat = SoundstageExportFormat.fromName(prefs.getString("export_format", null)),
             autoPlayOnSelect = prefs.getBoolean("auto_play_on_select", false),
@@ -668,6 +675,7 @@ object SoundstagePreferences {
             .putString("brir_preset", v.brirPreset.name)
             .putBoolean("brir_surround_upmix", v.brirSurroundUpmix)
             .putFloat("brir_wet", v.brirWet)
+            .putBoolean("brir_preserve_bass", v.brirPreserveBass ?: v.preserveBass)
             .putString("export_format", v.exportFormat.name)
             .putBoolean("auto_play_on_select", v.autoPlayOnSelect)
             .putString("headphone_eq_preset", v.headphoneEqPreset.name)

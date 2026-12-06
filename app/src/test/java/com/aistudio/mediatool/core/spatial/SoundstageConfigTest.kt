@@ -6,6 +6,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SoundstageConfigTest {
+    @Test fun brirFullBandChoiceIsIndependentOfOtherModes() {
+        val legacy = SoundstageConfig(mode = SoundstageMode.BRIR_ROOM, preserveBass = true)
+        assertTrue(legacy.effectivePreserveBass())
+        val original = legacy.copy(brirPreserveBass = false).normalized()
+        assertFalse(original.effectivePreserveBass())
+        assertTrue(original.copy(mode = SoundstageMode.FULL_MIX).effectivePreserveBass())
+        assertFalse(original.copy(mode = SoundstageMode.FULL_MIX, preserveBass = false).effectivePreserveBass())
+        assertTrue(original.copy(brirPreserveBass = true, preserveBass = false).effectivePreserveBass())
+        assertFalse(legacy.copy(preserveBass = false).effectivePreserveBass())
+    }
+
     @Test
     fun normalizedClampsAllRangesAndReplacesNonFiniteValues() {
         val raw = SoundstageConfig(

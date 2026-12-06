@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aistudio.mediatool.core.media.AudioOutputFormat
 
 object SettingsManager {
     private const val PREFS_NAME = "app_settings"
@@ -87,35 +88,27 @@ object SettingsManager {
     fun setAudBitrateIndex(context: Context, value: Int) = prefs(context).edit().putInt(KEY_AUD_B_INDEX, value.coerceIn(0, 4)).apply()
     fun getAudioBitrateInt(context: Context): Int = intArrayOf(128_000, 192_000, 256_000, 320_000, 320_000)[getAudBitrateIndex(context)]
 
-    fun getAudFormatIndex(context: Context): Int = prefs(context).getInt(KEY_AUD_FMT_INDEX, 0).coerceIn(0, 3)
-    fun setAudFormatIndex(context: Context, value: Int) = prefs(context).edit().putInt(KEY_AUD_FMT_INDEX, value.coerceIn(0, 3)).apply()
+    fun getAudFormatIndex(context: Context): Int =
+        prefs(context).getInt(KEY_AUD_FMT_INDEX, 0).coerceIn(0, AudioOutputFormat.entries.lastIndex)
+    fun setAudFormatIndex(context: Context, value: Int) =
+        prefs(context).edit().putInt(KEY_AUD_FMT_INDEX, value.coerceIn(0, AudioOutputFormat.entries.lastIndex)).apply()
+
+    fun getAudioOutputFormat(context: Context): AudioOutputFormat =
+        AudioOutputFormat.fromSettings(getAudFormatIndex(context), getAudBitrateIndex(context) == 4)
 
     /**
      * "Lossless" không thể đạt được bằng `-c:a copy` khi lệnh có filter, trộn hoặc đổi
      * container. Khi người dùng chọn lossless với AAC/MP3, ứng dụng chuyển sang FLAC.
      */
-    fun getAudioFormatExt(context: Context): String {
-        val selected = arrayOf("m4a", "mp3", "wav", "flac")[getAudFormatIndex(context)]
-        return if (getAudBitrateIndex(context) == 4 && selected in setOf("m4a", "mp3")) "flac" else selected
-    }
+    fun getAudioFormatExt(context: Context): String = getAudioOutputFormat(context).extension
 
-    fun getAudioCodecArg(context: Context): String = when (getAudioFormatExt(context)) {
-        "m4a" -> "-c:a aac"
-        "mp3" -> "-c:a libmp3lame"
-        "wav" -> "-c:a pcm_s16le"
-        "flac" -> "-c:a flac"
-        else -> "-c:a aac"
-    }
+    fun getAudioCodecArg(context: Context): String = getAudioOutputFormat(context).codecArgs
 
-    fun getAudioBitrateArg(context: Context): String = when (getAudioFormatExt(context)) {
-        "wav", "flac" -> ""
-        else -> "-b:a ${getAudioBitrateInt(context) / 1000}k"
-    }
+    fun getAudioBitrateArg(context: Context): String =
+        getAudioOutputFormat(context).bitrateArgs(getAudioBitrateInt(context))
 
     fun getAudioEncodingArgs(context: Context): String =
-        listOf(getAudioCodecArg(context), getAudioBitrateArg(context))
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
+        getAudioOutputFormat(context).encodingArgs(getAudioBitrateInt(context))
 
-    fun isAudioLossless(context: Context): Boolean = getAudioFormatExt(context) in setOf("wav", "flac")
+    fun isAudioLossless(context: Context): Boolean = getAudioOutputFormat(context).lossless
 }

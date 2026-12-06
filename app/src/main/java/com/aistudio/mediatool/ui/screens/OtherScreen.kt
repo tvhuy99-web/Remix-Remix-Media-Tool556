@@ -29,6 +29,7 @@ import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.AudioMath
+import com.aistudio.mediatool.core.media.AudioOutputFormat
 import com.aistudio.mediatool.core.media.TimelineSegments
 import com.aistudio.mediatool.core.media.MediaEffectPolicy
 import com.aistudio.mediatool.core.media.VideoCompressionPolicy
@@ -351,15 +352,10 @@ fun OtherScreen(navController: NavController) {
                     return@launch
                 }
 
-                val extension = when {
-                    isVideoMode && modeIndex != 1 -> "mp4"
-                    modeIndex == 1 -> when (extIndex) {
-                        0 -> "m4a"
-                        1 -> "wav"
-                        else -> "mp3"
-                    }
-                    else -> SettingsManager.getAudioFormatExt(context)
-                }
+                val outputAudioFormat = if (modeIndex == 1) {
+                    AudioOutputFormat.conversionOptions.getOrElse(extIndex) { AudioOutputFormat.M4A }
+                } else SettingsManager.getAudioOutputFormat(context)
+                val extension = if (isVideoMode && modeIndex != 1) "mp4" else outputAudioFormat.extension
                 val output = FileExportManager.resultFile(
                     context,
                     if (isPreview) "mau_10_giay" else "ket_qua_xu_ly",
@@ -571,14 +567,7 @@ fun OtherScreen(navController: NavController) {
                         }
                         isVideoMode && modeIndex == 1 -> {
                             append("-vn ")
-                            append(
-                                when (extension) {
-                                    "m4a" -> "-c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k "
-                                    "mp3" -> "-c:a libmp3lame -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k "
-                                    "wav" -> "-c:a pcm_s16le "
-                                    else -> "-c:a flac "
-                                },
-                            )
+                            append(outputAudioFormat.encodingArgs(SettingsManager.getAudioBitrateInt(context)) + " ")
                         }
                         isVideoMode && modeIndex == 2 -> append("-an -c:v copy -movflags +faststart ")
                         isVideoMode && modeIndex == 4 -> {
@@ -592,15 +581,7 @@ fun OtherScreen(navController: NavController) {
                         }
                         else -> {
                             append("-vn ")
-                            append(
-                                when (extension) {
-                                    "m4a" -> "-c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k "
-                                    "mp3" -> "-c:a libmp3lame -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k "
-                                    "wav" -> "-c:a pcm_s16le "
-                                    "flac" -> "-c:a flac "
-                                    else -> SettingsManager.getAudioEncodingArgs(context) + " "
-                                },
-                            )
+                            append(outputAudioFormat.encodingArgs(SettingsManager.getAudioBitrateInt(context)) + " ")
                         }
                     }
                     append("\"${output.absolutePath}\"")
@@ -727,7 +708,7 @@ fun OtherScreen(navController: NavController) {
             }
 
             if ((!isVideoMode && modeIndex == 1) || (isVideoMode && modeIndex == 1)) {
-                val exts = listOf("M4A (Nhẹ)", "WAV (Chất lượng cao)", "MP3 (Giả lập đuôi)")
+                val exts = AudioOutputFormat.conversionOptions.map { it.label }
                 var expandedExt by remember { mutableStateOf(false) }
                 ExposedDropdownMenuBox(
                     expanded = expandedExt,
@@ -735,7 +716,7 @@ fun OtherScreen(navController: NavController) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     OutlinedTextField(
-                        value = exts[extIndex],
+                        value = exts.getOrElse(extIndex) { exts.first() },
                         onValueChange = {},
                         readOnly = true,
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expandedExt) },

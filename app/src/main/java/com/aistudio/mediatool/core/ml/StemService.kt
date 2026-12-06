@@ -278,11 +278,7 @@ class StemService : Service() {
         } ?: error("Không đọc được thời lượng tệp đầu vào")
         require(durationMs > 0L) { "Tệp đầu vào không có thời lượng hợp lệ" }
         require(durationMs <= MAX_DURATION_MS) { "Tệp dài quá 3 giờ; hãy cắt nhỏ trước khi tách stem" }
-        val estimate = StemPreflight.estimate(
-            durationMs = durationMs,
-            stemCount = model.mode.stemCount,
-            modelMinimumAvailableRamBytes = model.deviceRequirements.minimumAvailableRamBytes,
-        )
+        val estimate = StemPreflight.estimate(durationMs, model)
         val freeBytes = StatFs(cacheDir.absolutePath).availableBytes
         val memoryInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java).getMemoryInfo(memoryInfo)
@@ -303,15 +299,11 @@ class StemService : Service() {
                 "low_memory" to memoryInfo.lowMemory,
             ),
         )
-        require(freeBytes >= estimate.recommendedFreeBytes) {
-            "Không đủ dung lượng tạm. Cần khoảng ${formatMb(estimate.recommendedFreeBytes)}, còn ${formatMb(freeBytes)}"
-        }
-        require(memoryInfo.totalMem >= model.deviceRequirements.minimumTotalRamBytes) {
-            "Thiết bị không đủ RAM cho ${model.displayName}. ${model.deviceRequirements.userFacingSummary}"
-        }
-        require(!memoryInfo.lowMemory && memoryInfo.availMem >= estimate.recommendedRamBytes) {
-            "Không đủ RAM trống cho model này (cần khoảng ${formatMb(estimate.recommendedRamBytes)}). Hãy đóng ứng dụng khác rồi thử lại."
-        }
+        AiPreflightPolicy.requireResources(
+            model.displayName, estimate.recommendedFreeBytes, estimate.recommendedRamBytes,
+            model.deviceRequirements.minimumTotalRamBytes,
+            AiResourceSnapshot(freeBytes, memoryInfo.totalMem, memoryInfo.availMem, memoryInfo.lowMemory),
+        )
         return estimate
     }
 

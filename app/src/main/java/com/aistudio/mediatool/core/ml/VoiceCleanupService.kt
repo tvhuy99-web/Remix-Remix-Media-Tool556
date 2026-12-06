@@ -265,8 +265,7 @@ class VoiceCleanupService : Service() {
         require(durationMs > 0L) { "Tệp đầu vào không có thời lượng hợp lệ" }
         require(durationMs <= MAX_DURATION_MS) { "Tệp dài quá 3 giờ; hãy cắt nhỏ trước khi xử lý" }
 
-        val samples = durationMs * MossFormer2Dsp.SAMPLE_RATE / 1_000L
-        val recommendedStorage = samples * Float.SIZE_BYTES * 2L + STORAGE_RESERVE_BYTES
+        val recommendedStorage = AiPreflightPolicy.voiceStorageBytes(durationMs, MossFormer2Dsp.SAMPLE_RATE)
         val freeBytes = StatFs(cacheDir.absolutePath).availableBytes
         val memoryInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java).getMemoryInfo(memoryInfo)
@@ -286,13 +285,10 @@ class VoiceCleanupService : Service() {
                 "feature_frames" to windowMode.frames,
             ),
         )
-        require(freeBytes >= recommendedStorage) {
-            "Không đủ dung lượng tạm. Cần khoảng ${formatMb(recommendedStorage)}, còn ${formatMb(freeBytes)}"
-        }
-        require(!memoryInfo.lowMemory && memoryInfo.availMem >= windowMode.minimumAvailableRamBytes) {
-            "Chế độ ${windowMode.seconds} giây cần khoảng ${formatMb(windowMode.minimumAvailableRamBytes)} RAM trống. " +
-                "Hãy chọn chế độ ngắn hơn hoặc đóng ứng dụng khác."
-        }
+        AiPreflightPolicy.requireResources(
+            "MossFormer2 ${windowMode.seconds} giây", recommendedStorage, windowMode.minimumAvailableRamBytes, 0L,
+            AiResourceSnapshot(freeBytes, memoryInfo.totalMem, memoryInfo.availMem, memoryInfo.lowMemory),
+        )
         return durationMs
     }
 

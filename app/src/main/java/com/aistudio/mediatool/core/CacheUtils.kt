@@ -24,7 +24,7 @@ object CacheUtils {
     ): CleanupResult = withContext(Dispatchers.IO) {
         // Activity recreation is not a cold process start. Never run a second sweep
         // while a screen/worker may be consuming previously imported files.
-        if (AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0 ||
+        if (MediaResourceManager.hasActiveOffline() || AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0 ||
             !startupCleanupStarted.compareAndSet(false, true)) return@withContext CleanupResult(0, 0, 0)
         val now = System.currentTimeMillis()
         val persisted = TaskStateStore.outputFiles(context)
@@ -39,7 +39,7 @@ object CacheUtils {
             scanned++
             runCatching {
                 if (file == context.cacheDir) return@runCatching
-                if (AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0) return@runCatching
+                if (MediaResourceManager.hasActiveOffline() || AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0) return@runCatching
                 if (file.toRelativeString(context.cacheDir).substringBefore(File.separator) == "recordings") return@runCatching
                 if (file.isFile) {
                     val canonical = file.canonicalPath

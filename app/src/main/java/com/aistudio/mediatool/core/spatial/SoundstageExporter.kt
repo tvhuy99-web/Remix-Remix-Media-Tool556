@@ -25,7 +25,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -364,39 +363,7 @@ class SoundstageExporter(
     }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
     private suspend fun runFfmpeg(command: String): ReturnCode =
-        suspendCancellableCoroutine { continuation ->
-            val terminal = AtomicBoolean(false)
-            val idHolder = AtomicLong(-1L)
-            continuation.invokeOnCancellation {
-                if (terminal.compareAndSet(false, true)) {
-                    val id = idHolder.get()
-                    if (id >= 0L) {
-                        activeSessionId.compareAndSet(id, -1L)
-                        FFmpegKit.cancel(id)
-                    }
-                }
-            }
-            val session = FFmpegKit.executeAsync(
-                command,
-                { completed ->
-                    activeSessionId.compareAndSet(completed.sessionId, -1L)
-                    if (terminal.compareAndSet(false, true)) {
-                        continuation.resumeWith(Result.success(completed.returnCode))
-                    }
-                },
-                null,
-                null,
-            )
-            idHolder.set(session.sessionId)
-            activeSessionId.set(session.sessionId)
-            if (terminal.get()) {
-                activeSessionId.compareAndSet(session.sessionId, -1L)
-                FFmpegKit.cancel(session.sessionId)
-            }
-        }
-
-
-
+        com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeSessionId).returnCode
 
     private fun probeAudioChannels(file: File): Int {
         val extractor = MediaExtractor()

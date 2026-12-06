@@ -23,7 +23,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -73,111 +72,38 @@ class AudioSeparator(
         runCatching { activeRunOptions?.setTerminate(true) }
     }
 
-    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession = suspendCancellableCoroutine { continuation ->
-        val terminal = AtomicBoolean(false)
-        val cancelled = AtomicBoolean(false)
-        val sessionId = AtomicLong(-1L)
+    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession {
         val startedAt = SystemClock.elapsedRealtime()
         val commandId = DiagnosticRedactor.stableId(command)
-        DiagnosticLogger.info(
-            component = TAG,
-            event = "ffmpeg_start",
-            sessionId = taskId,
-            fields = mapOf(
-                "phase" to phase,
-                "command_id" to commandId,
+        DiagnosticLogger.info(component = TAG, event = "ffmpeg_start", sessionId = taskId,
+            fields = mapOf("phase" to phase, "command_id" to commandId,
                 "has_audio_filter" to command.contains("-af "),
                 "has_video_filter" to command.contains("-vf "),
-                "has_filter_complex" to command.contains("-filter_complex"),
-            ),
-        )
-
-        continuation.invokeOnCancellation {
-            cancelled.set(true)
-            if (terminal.compareAndSet(false, true)) {
-                DiagnosticLogger.info(
-                    component = TAG,
-                    event = "ffmpeg_cancelled",
-                    sessionId = taskId,
-                    fields = mapOf(
-                        "phase" to phase,
-                        "command_id" to commandId,
-                        "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
-                    ),
-                )
-            }
-            val id = sessionId.get()
-            if (id >= 0L) {
-                activeFfmpegSessionId.compareAndSet(id, -1L)
-                FFmpegKit.cancel(id)
-            }
-        }
-
-        val session = try {
-            FFmpegKit.executeAsync(
-                command,
-                { completed ->
-                    activeFfmpegSessionId.compareAndSet(completed.sessionId, -1L)
-                    if (terminal.compareAndSet(false, true)) {
-                        val success = ReturnCode.isSuccess(completed.returnCode)
-                        val fields = mutableMapOf<String, Any?>(
-                            "phase" to phase,
-                            "command_id" to commandId,
-                            "return_code" to completed.returnCode.toString(),
-                            "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
-                        )
-                        if (!success) {
-                            fields["ffmpeg_tail"] = DiagnosticRedactor.sanitizeFfmpegLogs(
-                                completed.allLogsAsString,
-                                maxChars = 8_000,
-                            )
-                            DiagnosticLogger.error(
-                                component = TAG,
-                                event = "ffmpeg_failed",
-                                sessionId = taskId,
-                                fields = fields,
-                            )
-                        } else {
-                            DiagnosticLogger.info(
-                                component = TAG,
-                                event = "ffmpeg_success",
-                                sessionId = taskId,
-                                fields = fields,
-                            )
-                        }
-                        continuation.resumeWith(Result.success(completed))
-                    }
-                },
-                null,
-                null,
-            )
+                "has_filter_complex" to command.contains("-filter_complex ")))
+        val completed = try {
+            com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeFfmpegSessionId)
+        } catch (error: CancellationException) {
+            DiagnosticLogger.info(component = TAG, event = "ffmpeg_cancelled", sessionId = taskId,
+                fields = mapOf("phase" to phase, "command_id" to commandId,
+                    "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt))
+            throw error
         } catch (error: Exception) {
-            terminal.set(true)
-            DiagnosticLogger.error(
-                component = TAG,
-                event = "ffmpeg_start_failed",
-                sessionId = taskId,
-                message = error.message,
-                fields = mapOf(
-                    "phase" to phase,
-                    "command_id" to commandId,
-                    "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
-                ),
-                error = error,
-            )
-            continuation.resumeWith(Result.failure(error))
-            return@suspendCancellableCoroutine
+            DiagnosticLogger.error(component = TAG, event = "ffmpeg_start_failed", sessionId = taskId,
+                message = error.message, error = error,
+                fields = mapOf("phase" to phase, "command_id" to commandId))
+            throw error
         }
-        sessionId.set(session.sessionId)
-        activeFfmpegSessionId.set(session.sessionId)
-
-        when {
-            cancelled.get() -> {
-                activeFfmpegSessionId.compareAndSet(session.sessionId, -1L)
-                FFmpegKit.cancel(session.sessionId)
-            }
-            terminal.get() -> activeFfmpegSessionId.compareAndSet(session.sessionId, -1L)
+        val fields = mutableMapOf<String, Any?>(
+            "phase" to phase, "command_id" to commandId,
+            "return_code" to completed.returnCode.toString(),
+            "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt)
+        if (ReturnCode.isSuccess(completed.returnCode)) {
+            DiagnosticLogger.info(component = TAG, event = "ffmpeg_success", sessionId = taskId, fields = fields)
+        } else {
+            fields["ffmpeg_tail"] = DiagnosticRedactor.sanitizeFfmpegLogs(completed.allLogsAsString, maxChars = 8_000)
+            DiagnosticLogger.error(component = TAG, event = "ffmpeg_failed", sessionId = taskId, fields = fields)
         }
+        return completed
     }
 
     companion object {

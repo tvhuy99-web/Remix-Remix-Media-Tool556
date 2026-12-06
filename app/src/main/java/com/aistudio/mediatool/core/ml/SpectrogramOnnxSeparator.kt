@@ -37,7 +37,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Streaming ONNX Runtime separator for host-STFT spectrogram models:
@@ -606,43 +605,10 @@ class SpectrogramOnnxSeparator(
         }
     }
 
-    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession =
-        suspendCancellableCoroutine { continuation ->
-            val terminal = AtomicBoolean(false)
-            val sessionId = AtomicLong(-1L)
-            continuation.invokeOnCancellation {
-                if (terminal.compareAndSet(false, true)) {
-                    val id = sessionId.get()
-                    if (id >= 0L) {
-                        activeFfmpegSessionId.compareAndSet(id, -1L)
-                        FFmpegKit.cancel(id)
-                    }
-                }
-            }
-            val session = try {
-                FFmpegKit.executeAsync(
-                    command,
-                    { completed ->
-                        activeFfmpegSessionId.compareAndSet(completed.sessionId, -1L)
-                        if (terminal.compareAndSet(false, true)) {
-                            continuation.resumeWith(Result.success(completed))
-                        }
-                    },
-                    null,
-                    null,
-                )
-            } catch (error: Exception) {
-                terminal.set(true)
-                continuation.resumeWith(Result.failure(error))
-                return@suspendCancellableCoroutine
-            }
-            sessionId.set(session.sessionId)
-            activeFfmpegSessionId.set(session.sessionId)
-            if (terminal.get()) {
-                activeFfmpegSessionId.compareAndSet(session.sessionId, -1L)
-                FFmpegKit.cancel(session.sessionId)
-            }
-        }
+    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession {
+        logInfo("ffmpeg_start", mapOf("phase" to phase))
+        return com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeFfmpegSessionId)
+    }
 
     private fun checkpoint(phase: String, progress: Float) {
         ProcessExitDiagnostics.checkpoint(

@@ -40,7 +40,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.suspendCancellableCoroutine
 
 class VoiceCleanupProcessor(
     private val context: Context,
@@ -626,56 +625,22 @@ class VoiceCleanupProcessor(
         return filters.joinToString(",")
     }
 
-    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession =
-        suspendCancellableCoroutine { continuation ->
-            val terminal = AtomicBoolean(false)
-            val sessionId = AtomicLong(-1L)
-            val startedAt = SystemClock.elapsedRealtime()
-            val commandId = DiagnosticRedactor.stableId(command)
-            continuation.invokeOnCancellation {
-                if (terminal.compareAndSet(false, true)) {
-                    val id = sessionId.get()
-                    if (id >= 0L) {
-                        activeFfmpegSessionId.compareAndSet(id, -1L)
-                        FFmpegKit.cancel(id)
-                    }
-                }
-            }
-            val session = try {
-                FFmpegKit.executeAsync(command, { completed ->
-                    activeFfmpegSessionId.compareAndSet(completed.sessionId, -1L)
-                    if (terminal.compareAndSet(false, true)) {
-                        val success = ReturnCode.isSuccess(completed.returnCode)
-                        val fields = mutableMapOf<String, Any?>(
-                            "phase" to phase,
-                            "command_id" to commandId,
-                            "return_code" to completed.returnCode.toString(),
-                            "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
-                        )
-                        if (!success) {
-                            fields["ffmpeg_tail"] = DiagnosticRedactor.sanitizeFfmpegLogs(
-                                completed.allLogsAsString,
-                                maxChars = 8_000,
-                            )
-                            DiagnosticLogger.error(TAG, "ffmpeg_failed", taskId, fields = fields)
-                        } else {
-                            DiagnosticLogger.info(TAG, "ffmpeg_success", taskId, fields = fields)
-                        }
-                        continuation.resumeWith(Result.success(completed))
-                    }
-                }, null, null)
-            } catch (error: Exception) {
-                terminal.set(true)
-                continuation.resumeWith(Result.failure(error))
-                return@suspendCancellableCoroutine
-            }
-            sessionId.set(session.sessionId)
-            activeFfmpegSessionId.set(session.sessionId)
-            if (terminal.get()) {
-                activeFfmpegSessionId.compareAndSet(session.sessionId, -1L)
-                FFmpegKit.cancel(session.sessionId)
-            }
+    private suspend fun executeFfmpeg(command: String, phase: String): FFmpegSession {
+        val startedAt = SystemClock.elapsedRealtime()
+        val commandId = DiagnosticRedactor.stableId(command)
+        val completed = com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeFfmpegSessionId)
+        val fields = mutableMapOf<String, Any?>(
+            "phase" to phase, "command_id" to commandId,
+            "return_code" to completed.returnCode.toString(),
+            "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt)
+        if (ReturnCode.isSuccess(completed.returnCode)) {
+            DiagnosticLogger.info(TAG, "ffmpeg_success", taskId, fields = fields)
+        } else {
+            fields["ffmpeg_tail"] = DiagnosticRedactor.sanitizeFfmpegLogs(completed.allLogsAsString, maxChars = 8_000)
+            DiagnosticLogger.error(TAG, "ffmpeg_failed", taskId, fields = fields)
         }
+        return completed
+    }
 
     private fun checkpoint(phase: String, progress: Float) {
         ProcessExitDiagnostics.checkpoint(

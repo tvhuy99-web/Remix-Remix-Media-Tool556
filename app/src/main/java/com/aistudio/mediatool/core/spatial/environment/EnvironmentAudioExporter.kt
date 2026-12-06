@@ -9,7 +9,6 @@ import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialExportFilters
 import com.aistudio.mediatool.core.spatial.SoundstageExportFormat
 import com.aistudio.mediatool.core.SettingsManager
-import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.BufferedOutputStream
 import java.io.File
@@ -244,7 +243,7 @@ object EnvironmentAudioExporter {
                 val codec = SpatialExportFilters.codecArgs(exportFormat, audioFormat, bitrate)
                 val finalFilter = SpatialExportFilters.finalChain(null, audioFormat)
                 val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" -af \"$finalFilter\" $codec \"${encodedFile.absolutePath}\""
-                val session = FFmpegKit.execute(cmd)
+                val session = com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(cmd)
                 check(ReturnCode.isSuccess(session.returnCode) && encodedFile.isFile && encodedFile.length() > 0L) {
                     "Không mã hóa được tệp âm thanh xuất ra."
                 }

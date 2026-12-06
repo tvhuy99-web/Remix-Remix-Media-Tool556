@@ -50,6 +50,9 @@ internal object MediaResourceManager {
 
     fun onMemoryPressure() { lastPressureAt = SystemClock.elapsedRealtime() }
 
+    /** Cache cleanup must also respect offline jobs entered outside AI services. */
+    fun hasActiveOffline(): Boolean = activeOffline.get() > 0
+
     fun canOverlapNative(context: Context): Boolean {
         val info = memory(context)
         val recentPressure = SystemClock.elapsedRealtime() - lastPressureAt < 15_000L

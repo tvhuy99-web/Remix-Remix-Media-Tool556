@@ -10,7 +10,7 @@ class SoundstageConfigTest {
     fun normalizedClampsAllRangesAndReplacesNonFiniteValues() {
         val raw = SoundstageConfig(
             widthPercent = Float.NaN,
-            elevationDeg = 90f,
+            elevationDeg = 120f,
             azimuthDeg = -250f,
             distanceM = 0.1f,
             roomWet = 2.5f,
@@ -19,7 +19,7 @@ class SoundstageConfigTest {
         ).normalized()
 
         assertEquals(100f, raw.widthPercent, 0f)
-        assertEquals(45f, raw.elevationDeg, 0f)
+        assertEquals(90f, raw.elevationDeg, 0f)
         assertEquals(-180f, raw.azimuthDeg, 0f)
         assertEquals(0.8f, raw.distanceM, 0f)
         assertEquals(1f, raw.roomWet, 0f)

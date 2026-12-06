@@ -398,7 +398,7 @@ data class SoundstageConfig(
         fun finite(v: Float, fallback: Float): Float = if (v.isFinite()) v else fallback
         return copy(
             widthPercent = finite(widthPercent, 100f).coerceIn(0f, 150f),
-            elevationDeg = finite(elevationDeg, 0f).coerceIn(-45f, 45f),
+            elevationDeg = finite(elevationDeg, 0f).coerceIn(-60f, 90f),
             azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-180f, 180f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),

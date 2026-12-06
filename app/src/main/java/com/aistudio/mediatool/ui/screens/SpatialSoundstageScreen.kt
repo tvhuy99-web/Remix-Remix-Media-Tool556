@@ -1209,7 +1209,7 @@ fun SpatialSoundstageScreen(
                             valueDescription = "${formatSignedDeg(pose.elevationDeg)}",
                             value = pose.elevationDeg,
                             onValueChange = { updateConfig(config.withLayerPose(activeLayer, pose.copy(elevationDeg = it))) },
-                            valueRange = -45f..45f,
+                            valueRange = -60f..90f,
                         )
                         AccessibleValueSlider(
                             label = "Trái / Phải",
@@ -1272,7 +1272,7 @@ fun SpatialSoundstageScreen(
                         valueDescription = "${formatSignedDeg(config.elevationDeg)}",
                         value = config.elevationDeg,
                         onValueChange = { updateConfig(config.copy(elevationDeg = it)) },
-                        valueRange = -45f..45f,
+                        valueRange = -60f..90f,
                     )
                     AccessibleValueSlider(
                         label = "Trái / Phải",

@@ -1703,7 +1703,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeUpdateParam
     SoundstageParams next{};
     next.enabled = (enabled == JNI_TRUE);
     next.widthPercent = clampFinite(widthPercent, 0.0f, 150.0f, 100.0f);
-    next.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
+    next.elevationDeg = clampFinite(elevationDeg, -60.0f, 90.0f, 0.0f);
     next.azimuthDeg = clampFinite(azimuthDeg, -180.0f, 180.0f, 0.0f);
     next.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
     next.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));
@@ -1838,7 +1838,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     SoundstageParams params{};
     params.enabled = (enabled == JNI_TRUE);
     params.widthPercent = clampFinite(widthPercent, 0.0f, 150.0f, 100.0f);
-    params.elevationDeg = clampFinite(elevationDeg, -45.0f, 45.0f, 0.0f);
+    params.elevationDeg = clampFinite(elevationDeg, -60.0f, 90.0f, 0.0f);
     params.azimuthDeg = clampFinite(azimuthDeg, -180.0f, 180.0f, 0.0f);
     params.distanceM = clampFinite(distanceM, 0.8f, 5.0f, 1.5f);
     params.roomPreset = std::max(0, std::min(5, static_cast<int>(roomPreset)));

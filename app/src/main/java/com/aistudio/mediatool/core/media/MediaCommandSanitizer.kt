@@ -229,7 +229,13 @@ object MediaCommandSanitizer {
 
         val limiterIndex = filters.indexOfFirst { it.startsWith("alimiter=") }
             .let { if (it < 0) filters.size else it }
-        filters.addAll(limiterIndex, loudness)
+        // Loudness normalization must run BEFORE the oversampling stage, not
+        // between the oversampler and the limiter (which would undo oversampling).
+        val insertionIndex = if (limiterIndex > 0 &&
+            filters[limiterIndex - 1].startsWith("aresample=") &&
+            filters[limiterIndex - 1].contains(TruePeakLimiter.RESAMPLER_QUALITY)) limiterIndex - 1
+            else limiterIndex
+        filters.addAll(insertionIndex, loudness)
         adjustments += "loudness_moved_to_final_stage"
     }
 

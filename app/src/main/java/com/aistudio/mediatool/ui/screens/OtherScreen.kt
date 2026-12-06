@@ -30,6 +30,10 @@ import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.AudioMath
 import com.aistudio.mediatool.core.media.AudioOutputFormat
+import com.aistudio.mediatool.core.media.ParametricEqBand
+import com.aistudio.mediatool.core.media.TruePeakLimiter
+import com.aistudio.mediatool.core.media.TruePeakAnalyzer
+import com.aistudio.mediatool.ui.components.ParametricEqEditor
 import com.aistudio.mediatool.core.media.TimelineSegments
 import com.aistudio.mediatool.core.media.MediaEffectPolicy
 import com.aistudio.mediatool.core.media.VideoCompressionPolicy
@@ -241,6 +245,10 @@ fun OtherScreen(navController: NavController) {
     val eqPresets = listOf("Tùy chỉnh", "Phẳng (Nguyên bản)", "Siêu trầm (Bass Boost)", "Sáng giọng (Vocal Boost)", "Sắc nét (Treble Boost)", "Nhạc sôi động (V-Shape)")
     var expandedEqPreset by rememberSaveable { mutableStateOf(false) }
     var eqBands by rememberSaveable { mutableStateOf(listOf(0f, 0f, 0f, 0f, 0f)) }
+    var advancedEq by rememberSaveable { mutableStateOf(false) }
+    var advancedEqEncoded by rememberSaveable { mutableStateOf(ArrayList(ParametricEqBand.defaults().map { it.encode() })) }
+    var truePeakEnabled by rememberSaveable { mutableStateOf(false) }
+    var truePeakCeiling by rememberSaveable { mutableFloatStateOf(-1f) }
     
     var channelModeIndex by rememberSaveable { mutableIntStateOf(0) }
     val channelModes = listOf("Chế độ kênh: Giữ nguyên", "Chế độ kênh: Xuất mono", "Chế độ kênh: Xuất stereo")
@@ -402,6 +410,16 @@ fun OtherScreen(navController: NavController) {
                 }
 
                 val supportsAudioFilters = showAudioEffects
+                val applyTruePeak = supportsAudioFilters && truePeakEnabled && !enableSpatialAudio
+                val useAdvancedEq = supportsAudioFilters && enableEq && advancedEq && !enableSpatialAudio
+                val peakCeiling = truePeakCeiling.toDouble()
+                val sourceRate = if (supportsAudioFilters && (enableSpeedPitch || applyTruePeak || useAdvancedEq)) {
+                    runCatching {
+                        FFprobeKit.getMediaInformation(inputSaf)?.mediaInformation?.streams
+                            ?.firstOrNull { it.type == "audio" }?.sampleRate?.toIntOrNull()
+                    }.getOrNull()?.takeIf { it in 8_000..192_000 }
+                } else null
+                if (applyTruePeak || useAdvancedEq) requireNotNull(sourceRate) { "Không đọc được sample rate nguồn" }
                 val audioFilters = mutableListOf<String>()
                 if (supportsAudioFilters) {
                 if (enableNorm) {
@@ -467,19 +485,19 @@ fun OtherScreen(navController: NavController) {
                     audioFilters += "acompressor=threshold=$threshold:ratio=$ratio:attack=$compAttackMs:release=$compReleaseMs:makeup=$makeup${enableExpression(compStartMs, compEndMs)}"
                 }
                 if (enableEq) {
-                    listOf(60, 230, 910, 3600, 14000).forEachIndexed { index, frequency ->
-                        audioFilters += "equalizer=f=$frequency:width_type=q:width=1:g=${eqBands[index]}${enableExpression(eqStartMs, eqEndMs)}"
+                    val timeline = enableExpression(eqStartMs, eqEndMs)
+                    if (useAdvancedEq) {
+                        advancedEqEncoded.map(ParametricEqBand::decode).mapNotNull {
+                            it.filter(checkNotNull(sourceRate), timeline)
+                        }.forEach(audioFilters::add)
+                    } else {
+                        listOf(60, 230, 910, 3600, 14000).forEachIndexed { index, frequency ->
+                            audioFilters += "equalizer=f=$frequency:width_type=q:width=1:g=${eqBands[index]}$timeline"
+                        }
                     }
                 }
                 if (enableSpeedPitch) {
-                    val baseSampleRate = runCatching {
-                        FFprobeKit.getMediaInformation(inputSaf)
-                            ?.mediaInformation
-                            ?.streams
-                            ?.firstOrNull { it.type == "audio" }
-                            ?.sampleRate
-                            ?.toIntOrNull()
-                    }.getOrNull()?.takeIf { it in 8_000..192_000 } ?: 44_100
+                    val baseSampleRate = sourceRate ?: 44_100
                     val pitchedRate = (baseSampleRate * pitchFactor).roundToInt().coerceAtLeast(8_000)
                     audioFilters += "asetrate=$pitchedRate"
                     audioFilters += "aresample=$baseSampleRate"
@@ -492,7 +510,11 @@ fun OtherScreen(navController: NavController) {
                 }
                 }
 
-                if (audioFilters.isNotEmpty()) {
+                val peakRate = if (enableNorm && supportsAudioFilters) 48_000 else sourceRate ?: 44_100
+                val peakStart = audioFilters.size
+                if (applyTruePeak) {
+                    audioFilters += TruePeakLimiter.filters(peakRate, peakCeiling)
+                } else if (audioFilters.isNotEmpty()) {
                     audioFilters += "alimiter=limit=0.9886:level=0:latency=1"
                 }
 
@@ -548,7 +570,7 @@ fun OtherScreen(navController: NavController) {
                             needed + 128L * 1024L * 1024L) { "Không đủ dung lượng tạm để nén video" }
                     }
                 } else null
-                val command = buildString {
+                fun buildCommand(): String = buildString {
                     append("-y -i \"$inputSaf\" ")
                     if (isPreview) append("-t 10 ")
                     if (audioFilters.isNotEmpty()) {
@@ -587,41 +609,57 @@ fun OtherScreen(navController: NavController) {
                     append("\"${output.absolutePath}\"")
                 }
 
-                mediaEngine.executeFFmpegCommand(
-                    command,
-                    diagnosticPhase = if (isVideoMode) "other_video_mode_$modeIndex" else "other_audio_mode_$modeIndex",
-                ).collect { state ->
-                    when (state) {
-                        is MediaEngine.ExecutionState.Connecting -> withContext(Dispatchers.Main) {
-                            statusText = "Khởi tạo bộ xử lý..."
-                            progress = 10f
-                        }
-                        is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
-                            statusText = "Đang xử lý: ${state.timeInMilliseconds} ms"
-                            progress = if (sourceDurationMs > 0L) {
-                                (10f + 85f * state.timeInMilliseconds.toFloat() / sourceDurationMs).coerceIn(10f, 95f)
-                            } else 50f
-                        }
-                        is MediaEngine.ExecutionState.Success -> {
-                            require(output.isFile && output.length() > 0L) { "FFmpeg không tạo được tệp kết quả" }
-                            withContext(Dispatchers.Main) {
-                                resultPath = output.absolutePath
-                                pendingOutput = null
-                                statusText = if (isPreview) "Đã tạo mẫu 10 giây"
-                                else compressionPlan?.let { VideoCompressionPolicy.resultMessage(it.sourceBytes, output.length(), it.targetBytes) }
-                                    ?: "Xử lý thành công"
-                                progress = 100f
-                                isProcessing = false
-                                if (isPreview) playAudio(Uri.fromFile(output), true)
+                var measuredPeak: Double? = null
+                var attempt = 0
+                while (true) {
+                    var succeeded = false
+                    mediaEngine.executeFFmpegCommand(
+                        buildCommand(),
+                        diagnosticPhase = if (isVideoMode) "other_video_mode_$modeIndex" else "other_audio_mode_$modeIndex",
+                    ).collect { state ->
+                        when (state) {
+                            is MediaEngine.ExecutionState.Connecting -> withContext(Dispatchers.Main) {
+                                statusText = "Khởi tạo bộ xử lý..."
+                                progress = 10f
                             }
-                        }
-                        is MediaEngine.ExecutionState.Error -> withContext(Dispatchers.Main) {
-                            output.delete()
-                            statusText = "Lỗi xử lý: ${state.failStackTrace}"
-                            progress = 0f
-                            isProcessing = false
+                            is MediaEngine.ExecutionState.Progress -> withContext(Dispatchers.Main) {
+                                statusText = "Đang xử lý: ${state.timeInMilliseconds} ms"
+                                progress = if (sourceDurationMs > 0L) {
+                                    (10f + 85f * state.timeInMilliseconds.toFloat() / sourceDurationMs).coerceIn(10f, 95f)
+                                } else 50f
+                            }
+                            is MediaEngine.ExecutionState.Success -> succeeded = true
+                            is MediaEngine.ExecutionState.Error -> error(state.failStackTrace ?: "FFmpeg xử lý thất bại")
                         }
                     }
+                    require(succeeded && output.isFile && output.length() > 0L) { "FFmpeg không tạo được tệp kết quả" }
+                    if (!applyTruePeak) break
+                    withContext(Dispatchers.Main) { statusText = "Đang đo true peak sau mã hóa..." }
+                    val peak = TruePeakAnalyzer.measure(output)
+                    measuredPeak = peak
+                    if (!TruePeakLimiter.exceedsCeiling(peak, peakCeiling)) break
+                    require(attempt == 0) { "Đầu ra vẫn vượt trần true peak. Hãy giảm gain hoặc chọn codec lossless." }
+                    attempt++
+                    // Re-render from the original, never transcode a lossy candidate.
+                    while (audioFilters.size > peakStart) audioFilters.removeAt(audioFilters.lastIndex)
+                    audioFilters += TruePeakLimiter.filters(peakRate, peakCeiling,
+                        TruePeakLimiter.correctionMargin(peak, peakCeiling))
+                    output.delete()
+                    withContext(Dispatchers.Main) { statusText = "Đang hiệu chỉnh trần true peak..." }
+                }
+                withContext(Dispatchers.Main) {
+                    resultPath = output.absolutePath
+                    pendingOutput = null
+                    statusText = if (isPreview) "Đã tạo mẫu 10 giây"
+                    else compressionPlan?.let { VideoCompressionPolicy.resultMessage(it.sourceBytes, output.length(), it.targetBytes) }
+                        ?: "Xử lý thành công"
+                    measuredPeak?.let { peak ->
+                        statusText += if (peak.isFinite()) " • True peak ${"%.2f".format(java.util.Locale.US, peak)} dBTP"
+                            else " • Tín hiệu im lặng"
+                    }
+                    progress = 100f
+                    isProcessing = false
+                    if (isPreview) playAudio(Uri.fromFile(output), true)
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 pendingOutput?.delete()
@@ -1028,6 +1066,14 @@ fun OtherScreen(navController: NavController) {
                         AccessibleCheckboxRow(checked = enableEq, onCheckedChange = { enableEq = it }, text = "EQ")
                         if (enableEq) {
                             TimeBlock(eqStartMs, { eqStartMs = it }, eqEndMs, { eqEndMs = it }, "Equalizer")
+                            if (!enableSpatialAudio) {
+                                AccessibleCheckboxRow(checked = advancedEq, onCheckedChange = { advancedEq = it }, text = "Parametric EQ (10 band)")
+                            }
+                            if (advancedEq && !enableSpatialAudio) {
+                                ParametricEqEditor(advancedEqEncoded.map(ParametricEqBand::decode)) { next ->
+                                    advancedEqEncoded = ArrayList(next.map { it.encode() })
+                                }
+                            } else {
                             ExposedDropdownMenuBox(
                                 expanded = expandedEqPreset,
                                 onExpandedChange = { expandedEqPreset = it },
@@ -1071,6 +1117,23 @@ fun OtherScreen(navController: NavController) {
                                     },
                                     valueRange = -15f..15f
                                 )
+                            }
+                            }
+                        }
+                    }
+                }
+
+                if (!enableSpatialAudio) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AccessibleCheckboxRow(checked = truePeakEnabled, onCheckedChange = { truePeakEnabled = it },
+                                text = "True-Peak Limiter (4×, kiểm tra đầu ra)")
+                            if (truePeakEnabled) {
+                                AccessibleSliderColumn(label = "Trần true peak: ${"%.1f".format(java.util.Locale.US, truePeakCeiling)} dBTP",
+                                    value = truePeakCeiling, valueRange = -6f..-0.1f,
+                                    onValueChange = { truePeakCeiling = (it*10).roundToInt()/10f })
+                                Text("Có thể cần xử lý lại từ bản gốc nếu codec tạo đỉnh vượt trần.", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }

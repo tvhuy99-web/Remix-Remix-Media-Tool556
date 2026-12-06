@@ -430,14 +430,19 @@ public:
 
         if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
-        if (buffersAllocated_ && context_) {
-            iplAudioBufferFree(context_, &monoInBuf_);
-            iplAudioBufferFree(context_, &directOutBuf_);
-            iplAudioBufferFree(context_, &binauralTempBuf_);
-            iplAudioBufferFree(context_, &directMixBuf_);
-            iplAudioBufferFree(context_, &ambiTempBuf_);
-            iplAudioBufferFree(context_, &ambiMixBuf_);
-            iplAudioBufferFree(context_, &reflStereoBuf_);
+        if (context_) {
+            // Some earlier allocations may have succeeded even if a later one failed.
+            auto freeBuffer = [this](IPLAudioBuffer& buffer) {
+                if (buffer.data) iplAudioBufferFree(context_, &buffer);
+                buffer = IPLAudioBuffer{};
+            };
+            freeBuffer(monoInBuf_);
+            freeBuffer(directOutBuf_);
+            freeBuffer(binauralTempBuf_);
+            freeBuffer(directMixBuf_);
+            freeBuffer(ambiTempBuf_);
+            freeBuffer(ambiMixBuf_);
+            freeBuffer(reflStereoBuf_);
             buffersAllocated_ = false;
         }
 
@@ -551,14 +556,18 @@ public:
                 clamped.directivityPower == prev.directivityPower &&
                 clamped.yawDeg == prev.yawDeg && clamped.pitchDeg == prev.pitchDeg &&
                 clamped.active == prev.active) return;
-            const float dx = clamped.x - prev.x;
-            const float dy = clamped.y - prev.y;
-            const float dz = clamped.z - prev.z;
-            if (dx * dx + dy * dy + dz * dz >= 0.0025f || clamped.active != prev.active) {
-                reflectionsDirty_ = true;
-            }
+            const bool acousticChanged = clamped.x != prev.x || clamped.y != prev.y || clamped.z != prev.z ||
+                clamped.radiusM != prev.radiusM || clamped.directivityWeight != prev.directivityWeight ||
+                clamped.directivityPower != prev.directivityPower || clamped.yawDeg != prev.yawDeg ||
+                clamped.pitchDeg != prev.pitchDeg || clamped.active != prev.active;
+            const bool needsSimulation = acousticChanged && (clamped.active || prev.active);
             sourceSpecs_[static_cast<size_t>(index)] = clamped;
+            // Gain is applied by the audio mixer, not the propagation simulator.
+            // Accumulate even small source motion/orientation edits until the next existing
+            // 50 ms reflection deadline rather than silently ignoring incremental movement.
+            if (!needsSimulation) return;
             directDirty_ = true;
+            reflectionsDirty_ = true;
         }
         workerCv_.notify_one();
     }
@@ -566,6 +575,7 @@ public:
     void setQualitySettings(const QualitySettings& q) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            const QualitySettings previous = quality_;
             const int nextOrder = std::max(1, std::min(maxOrder_, q.ambisonicsOrder));
             if (nextOrder != quality_.ambisonicsOrder) {
                 reflectionResetPending_.store(true, std::memory_order_release);
@@ -584,8 +594,21 @@ public:
             quality_.enableTransmission = q.enableTransmission;
             quality_.enableAirAbsorption = q.enableAirAbsorption;
             quality_.enableReflections = q.enableReflections;
-            directDirty_ = true;
-            reflectionsDirty_ = true;
+            const bool directChanged = quality_.occlusionSamples != previous.occlusionSamples ||
+                quality_.numTransmissionRays != previous.numTransmissionRays ||
+                quality_.enableOcclusion != previous.enableOcclusion ||
+                quality_.enableTransmission != previous.enableTransmission ||
+                quality_.enableAirAbsorption != previous.enableAirAbsorption;
+            const bool reflectionChanged = quality_.numRays != previous.numRays ||
+                quality_.numBounces != previous.numBounces || quality_.durationSec != previous.durationSec ||
+                quality_.ambisonicsOrder != previous.ambisonicsOrder ||
+                quality_.hybridTransitionSec != previous.hybridTransitionSec ||
+                quality_.hybridOverlap != previous.hybridOverlap ||
+                quality_.enableReflections != previous.enableReflections;
+            // Changing wet/dry mix alone leaves the same complete acoustic response.
+            if (!directChanged && !reflectionChanged) return;
+            directDirty_ = directDirty_ || directChanged;
+            reflectionsDirty_ = reflectionsDirty_ || reflectionChanged;
         }
         workerCv_.notify_one();
     }

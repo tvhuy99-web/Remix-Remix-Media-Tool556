@@ -226,6 +226,7 @@ public:
         maxDurationSec_ = maxDurationSec;
         maxAmbisonicChannels_ = ambisonicChannels(allocatedOrder_);
         maxIrSamples_ = irSamples(maxDurationSec_);
+        quality_.durationSec = std::min(quality_.durationSec, maxDurationSec_);
 
         // ~10 ms 1-pole smoothing coefficient for click-free gain & mix transitions
         gainSmoothCoeff_ = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.010f * static_cast<float>(sampleRate_)));

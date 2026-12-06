@@ -7,7 +7,7 @@ import kotlin.math.ceil
 /** Conservative admission guard, not an SDK memory measurement or quality selector. */
 internal object EnvironmentQualityAdmission {
     fun estimatedHeadroomBytes(tier: EnvironmentQualityTier, sources: Int, durationSec: Float = maxOf(tier.durationSec, 2.5f)): Long {
-        require(sources in 1..8)
+        require(sources in 1..8 && durationSec.isFinite() && durationSec >= tier.durationSec)
         // Estimate the candidate capacity, not just active channels.
         // The old engine remains allocated until the native transaction commits.
         val raw = sources * tier.reflectionCapacityChannels * ceil(durationSec * 48000.0).toLong() * 4L

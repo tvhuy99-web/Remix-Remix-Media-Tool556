@@ -109,6 +109,52 @@ class UltraConvolutionIntegrationTest {
         }
     }
 
+    @Test fun adaptiveIrCanExceedOldFourSecondLimitAndResizeTransactionally() {
+        val plan = EnvironmentReflectionPlan(durationSec = 5f, numBounces = 128)
+        val room = RoomDimensions(widthX = 30f, lengthY = 36f, heightZ = 14f)
+        val material = AcousticMaterialPreset.CONCRETE.toMaterial()
+        val surfaces = RoomSurfaceMaterials(material,material,material,material,material,material)
+        val roomConfig = AcousticEnvironmentConfig(room=room,surfaces=surfaces,
+            sources=listOf(source),options=high)
+        checkNotNull(SteamAudioEnvironmentBridge.create(maxSources=1,
+            qualityTier=high.qualityTier)).use { bridge ->
+            assertTrue(bridge.applyConfig(roomConfig,runSync=true))
+            assertTrue(bridge.updateSimulationOptions(ultra,plan))
+            assertTrue(bridge.isFullConvolution())
+            val field = checkNotNull(bridge.readAmbisonicsDiagnostics())
+            assertEquals(16,field.capacityChannels)
+            assertEquals(16,field.simulatedChannels)
+            assertEquals(240000,field.irFrames)
+            val input=FloatArray(512)
+            val output=FloatArray(1024)
+            repeat(16) { assertTrue(bridge.processMultiSourcePlanar(input,1,output,512)) }
+            input[511]=.15f
+            assertTrue(bridge.processMultiSourcePlanar(input,1,output,512))
+            assertTrue(bridge.hasPendingTail())
+            // Reject a resize while any old convolution samples remain.
+            assertFalse(bridge.updateSimulationOptions(ultra,plan.copy(durationSec=6f)))
+            assertEquals(240000,checkNotNull(bridge.readAmbisonicsDiagnostics()).irFrames)
+            var blocks=0
+            var energy=0.0
+            while(bridge.hasPendingTail() && blocks < plan.drainWatchdogSec*48000/512) {
+                assertTrue(bridge.processTail(output,512))
+                output.forEach { value ->
+                    assertTrue(value.isFinite() && abs(value)<=1.000001f)
+                    energy+=value.toDouble()*value
+                }
+                blocks++
+            }
+            assertFalse(bridge.hasPendingTail())
+            assertTrue(energy>1e-12)
+            assertTrue(bridge.updateSimulationOptions(high,EnvironmentReflectionPlan(2f,8)))
+            assertFalse(bridge.isFullConvolution())
+            assertField(bridge,high.qualityTier)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2,Bundle().apply {
+                putString("spatial_quality","adaptive_ir_frames=${field.irFrames};drained_blocks=$blocks;energy=$energy")
+            })
+        }
+    }
+
     @Test fun ultraCapacityCannotSilentlyClamp() {
         assertNull(SteamAudioEnvironmentBridge.create(maxSources = 1, maxOrder = 1,
             qualityTier = ultra.qualityTier))

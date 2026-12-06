@@ -489,7 +489,8 @@ class SteamAudioEnvironmentBridge private constructor(
             qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
         ): SteamAudioEnvironmentBridge? {
             if (maxOrder !in 1..EnvironmentQualityTier.MAX_AMBISONICS_ORDER ||
-                qualityTier.ambisonicsOrder > maxOrder || qualityTier.durationSec > maxDurationSec) return null
+                qualityTier.ambisonicsOrder > maxOrder || !maxDurationSec.isFinite() ||
+                qualityTier.durationSec > maxDurationSec) return null
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = HrtfSelection.withPinned(sofaPath) {

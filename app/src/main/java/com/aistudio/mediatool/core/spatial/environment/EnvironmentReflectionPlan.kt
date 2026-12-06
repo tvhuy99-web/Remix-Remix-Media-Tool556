@@ -42,12 +42,13 @@ internal data class EnvironmentReflectionPlan(val durationSec: Float, val numBou
             val loss = -ln(1-alpha)
             val rt60 = 0.161*volume/(surface*loss)
             val diagonal = sqrt(x*x+y*y+z*z)
-            val duration = maxOf(tier.durationSec.toDouble(), ceil(rt60*4.0/3.0 + diagonal/340.0))
+            val naturalDuration = rt60*4.0/3.0 + diagonal/340.0
+            val duration = maxOf(tier.durationSec.toDouble(), ceil(naturalDuration))
             val meanFreePath = 4*volume/surface
             // Do not leave the old 12/16 bounce cap to truncate the longer IR.
             // A margin on the diffuse-field mean is not a guarantee of ray convergence.
             val bounces = maxOf(tier.numBounces.toDouble(),
-                ceil(maxOf(8*ln(10.0)/loss, 340.0*duration/meanFreePath)*1.25))
+                ceil(maxOf(8*ln(10.0)/loss, 340.0*naturalDuration/meanFreePath)*1.25))
             require(duration.isFinite() && duration*48000 <= Int.MAX_VALUE/32.0 &&
                 bounces.isFinite() && bounces <= Int.MAX_VALUE.toDouble()) {
                 "Phòng yêu cầu đáp ứng xung vượt khả năng biểu diễn của engine."

@@ -157,6 +157,7 @@ class EnvironmentAudioPlayer(
     private val deviceLock = Any()
     private val importMutex = Mutex()
     private val retiringSlots = mutableSetOf<Int>()
+    private val retirementReadySlots = mutableSetOf<Int>() // reader closed; wait for audio thread to drain
     private val slotOwners = arrayOfNulls<String>(MAX_DEVICES)
     private val slotIoLocks = Array(MAX_DEVICES) { Any() }
     private val sfxLock = Any()
@@ -474,8 +475,12 @@ class EnvironmentAudioPlayer(
         ).clampedTo(roomDims())
         scope.launch {
             try {
-                if (released.get() || seqCounter.get() != seq) return@launch
-                bridge?.updateSource(src)
+                synchronized(sfxLock) {
+                    if (released.get() || seqCounter.get() != seq || hardStopRequested.get()) return@launch
+                    // A superseded trigger must never overwrite the newest source position.
+                    bridge?.updateSource(src)
+                    if (isFootstep) footstepSlotActive = true else worldSlotActive = true
+                }
                 bridge?.runDirectSimulationSync()
                 synchronized(sfxLock) {
                     if (released.get() || seqCounter.get() != seq || hardStopRequested.get()) return@synchronized
@@ -694,7 +699,7 @@ class EnvironmentAudioPlayer(
             val slotIndex = synchronized(deviceLock) {
                 if (devices.size >= MAX_DEVICES) error("Đã đạt tối đa $MAX_DEVICES loa")
                 (0 until MAX_DEVICES).firstOrNull { idx -> idx !in retiringSlots && devices.none { it.slotIndex == idx } }
-                    ?: error("Không còn vị trí loa trống")
+                    ?: error("Không còn vị trí loa trống; nếu vừa xóa loa, hãy để đuôi vang kết thúc rồi thử lại")
             }
 
             val id = "dev_${UUID.randomUUID().toString().take(8)}"
@@ -793,7 +798,7 @@ class EnvironmentAudioPlayer(
         runCatching {
             val freeSlots = synchronized(deviceLock) {
                 val avail = (0 until MAX_DEVICES).filter { idx -> idx !in retiringSlots && devices.none { it.slotIndex == idx } }
-                if (avail.size < 2) error("Cần ít nhất 2 vị trí loa trống để đặt cặp Stereo")
+                if (avail.size < 2) error("Cần 2 vị trí loa trống; nếu vừa xóa loa, hãy để đuôi vang kết thúc rồi thử lại")
                 avail.take(2)
             }
             val slotL = freeSlots[0]
@@ -1032,17 +1037,37 @@ class EnvironmentAudioPlayer(
             bridge?.updateSource(
                 EnvironmentSource(
                     index = removed.slotIndex,
-                    label = "Loa ${removed.slotIndex + 1}",
-                    x = 0f,
-                    y = 0f,
-                    z = 1.4f,
+                    label = removed.displayName,
+                    x = removed.x,
+                    y = removed.y,
+                    z = removed.z,
+                    radiusM = removed.radiusM,
+                    directivityWeight = removed.directivityWeight,
+                    directivityPower = 1.5f,
+                    yawDeg = removed.yawDeg,
                     gain = 0f,
                     active = false,
                 ),
             )
         }
-        synchronized(deviceLock) { retiringSlots.removeAll(removedList.map { it.slotIndex }.toSet()) }
+        synchronized(deviceLock) { retirementReadySlots.addAll(removedList.map { it.slotIndex }) }
         return removedList.firstOrNull { it.id == deviceId } ?: removedList.firstOrNull()
+    }
+
+    // Only the audio thread can retire a slot: a removed source's last PCM block
+    // may already have been copied into the render input when its reader closes.
+    private fun releaseDrainedSlots(engine: SteamAudioEnvironmentBridge) {
+        synchronized(deviceLock) {
+            if (retirementReadySlots.isEmpty()) return
+            val iterator = retirementReadySlots.iterator()
+            while (iterator.hasNext()) {
+                val slot = iterator.next()
+                if (!engine.hasSourceTail(slot)) {
+                    retiringSlots.remove(slot)
+                    iterator.remove()
+                }
+            }
+        }
     }
 
     private fun updateDevice(
@@ -1275,6 +1300,7 @@ class EnvironmentAudioPlayer(
                 }
                 val sfxActive = synchronized(sfxLock) { sfxFootstepState.isActive || sfxWorldState.isActive }
                 if (!musicActive && !sfxActive && !b.hasPendingTail()) {
+                    releaseDrainedSlots(b)
                     if (trackPlaying) {
                         updateHead()
                         if (played < queued) {
@@ -1309,7 +1335,7 @@ class EnvironmentAudioPlayer(
                             val pendingSeek = pendingSeekFrames[slot].getAndSet(-1L)
                             if (pendingSeek >= 0L) {
                                 val clampedSeek = pendingSeek.coerceIn(0L, dev.totalFrames - 1L)
-                                runCatching { reader.seekFrame(clampedSeek) }
+                                reader.seekFrame(clampedSeek)
                                 deviceCursorFrames[slot].set(clampedSeek)
                             }
                             var written = 0
@@ -1320,23 +1346,15 @@ class EnvironmentAudioPlayer(
                                 if (remainInFile <= 0) {
                                     if (dev.looping) {
                                         deviceCursorFrames[slot].set(0L)
-                                        runCatching { reader.seekFrame(0L) }
+                                        reader.seekFrame(0L)
                                         continue
                                     } else {
                                         break
                                     }
                                 }
                                 val toRead = minOf((BLOCK_FRAMES - written).toLong(), remainInFile).toInt()
-                                val readFrames = runCatching {
-                                    reader.readFrames(planarIn, baseOffset + written, toRead)
-                                }.getOrDefault(0)
-                                if (readFrames <= 0) {
-                                    if (dev.looping) {
-                                        deviceCursorFrames[slot].set(0L)
-                                        runCatching { reader.seekFrame(0L) }
-                                    }
-                                    break
-                                }
+                                val readFrames = reader.readFrames(planarIn, baseOffset + written, toRead)
+                                check(readFrames == toRead) { "Dữ liệu PCM của loa bị thiếu: ${dev.displayName}" }
                                 deviceCursorFrames[slot].addAndGet(readFrames.toLong())
                                 written += readFrames
                             }
@@ -1371,6 +1389,7 @@ class EnvironmentAudioPlayer(
                     }
                     updateHead()
                     bufferController.observe(performance.sampleTrack(track))
+                    releaseDrainedSlots(b)
                     // Finish a device only after its final PCM block has been rendered.
                     if (finished.any { it }) synchronized(deviceLock) {
                         var changed = false
@@ -1417,6 +1436,9 @@ class EnvironmentAudioPlayer(
                     message = t.message,
                     error = t,
                 )
+                globalPlaying.set(false)
+                _isPlaying.value = false
+                abandonPlaybackAudioFocus()
             }
         } finally {
             runCatching { track.pause() }

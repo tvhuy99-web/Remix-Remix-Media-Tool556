@@ -617,8 +617,10 @@ public:
                 if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &nextBin) == IPL_STATUS_SUCCESS && nextBin) {
                     if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
                     slot.binauralEffect = nextBin;
+                    slot.binauralTail = false;
                 } else if (slot.binauralEffect) {
                     iplBinauralEffectReset(slot.binauralEffect);
+                    slot.binauralTail = false;
                 }
             }
             IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
@@ -629,8 +631,10 @@ public:
             if (iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &nextAmbi) == IPL_STATUS_SUCCESS && nextAmbi) {
                 if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
                 ambiDecodeEffect_ = nextAmbi;
+                decodeTail_ = false;
             } else if (ambiDecodeEffect_) {
                 iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+                decodeTail_ = false;
             }
         }
         return ok;

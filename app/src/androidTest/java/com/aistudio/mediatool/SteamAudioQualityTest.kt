@@ -66,6 +66,71 @@ class SteamAudioQualityTest {
         }
     }
 
+    private data class Drained(val blocks: Int, val energy: Double, val lateEnergy: Double)
+
+    private fun drainImpulse(reflections: Boolean, tier: EnvironmentQualityTier, remove: Boolean): Drained {
+        val bridge = checkNotNull(SteamAudioEnvironmentBridge.create(
+            sampleRate = 48_000, frameSize = 512, maxSources = 1,
+            maxOrder = 2, maxDurationSec = 2.5f, lazyMusicSlots = 1,
+        ))
+        bridge.use {
+            assertTrue(bridge.prepareSourceReflection(0))
+            val source = EnvironmentSource(index = 0, label = "EOF impulse", x = 1.2f, y = 1.8f)
+            assertTrue(bridge.applyConfig(AcousticEnvironmentConfig(
+                sources = listOf(source),
+                options = EnvironmentSimulationOptions(qualityTier = tier, enableReflections = reflections),
+            ), runSync = true))
+            bridge.resetAudioState()
+            assertFalse(bridge.hasPendingTail())
+            assertTrue(bridge.limiterLatencyFrames() in 1 until 512)
+            val input = FloatArray(512)
+            val output = FloatArray(1024)
+            repeat(16) { assertTrue(bridge.processMultiSourcePlanar(input, 1, output, 512)) }
+            // The impulse occurs on the very last input frame, after which no
+            // source data may be submitted. Limiter/HRTF output must survive EOF.
+            input[511] = 0.2f
+            assertTrue(bridge.processMultiSourcePlanar(input, 1, output, 512))
+            assertTrue("Last input frame must schedule a drain", bridge.hasPendingTail())
+            if (remove) {
+                bridge.updateSource(source.copy(active = false, gain = 0f))
+                bridge.runSimulationSync()
+            }
+            var blocks = 0
+            var energy = 0.0
+            var late = 0.0
+            val maxBlocks = 30 * 48000 / 512
+            while (bridge.hasPendingTail() && blocks < maxBlocks) {
+                assertTrue(bridge.processTail(output, 512))
+                for (sample in output) {
+                    assertTrue(sample.isFinite() && abs(sample) <= 1f)
+                    val e = sample.toDouble() * sample
+                    energy += e
+                    if (blocks >= 10) late += e
+                }
+                blocks++
+            }
+            assertFalse("Native drain did not settle", bridge.hasPendingTail())
+            assertTrue("Last-sample energy was lost", energy > 1e-12)
+            assertFalse(bridge.hasSourceTail(0))
+            bridge.resetAudioState()
+            assertFalse(bridge.hasPendingTail())
+            return Drained(blocks, energy, late)
+        }
+    }
+
+    @Test fun directOnlyPreservesFinalSampleWithoutArtificialRoomTail() {
+        val drained = drainImpulse(false, EnvironmentQualityTier.HIGH_FIDELITY, true)
+        assertTrue("Direct-only stream must settle promptly", drained.blocks < 100)
+    }
+
+    @Test fun allQualityTiersPreserveReflectionsAfterSourceRemoval() {
+        for (tier in EnvironmentQualityTier.entries) {
+            val drained = drainImpulse(true, tier, true)
+            assertTrue("Late reflections missing in ${tier.name}", drained.lateEnergy > 1e-14)
+            assertTrue("Reflection tail too short in ${tier.name}", drained.blocks > 10)
+        }
+    }
+
     @Test fun deferredReflectionKeepsHighFidelityImpulseAndTail() {
         val eager = measure(false)
         val deferred = measure(true)

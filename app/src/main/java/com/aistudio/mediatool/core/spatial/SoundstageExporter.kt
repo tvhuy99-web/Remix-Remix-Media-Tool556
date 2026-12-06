@@ -108,11 +108,14 @@ class SoundstageExporter(
             val sourceFormat = probeSpatialInput(localSource)
             val decodeChannels = sourceFormat.engineChannels
             val renderRate = sourceFormat.sampleRate
+            val fullBrir = brirPath?.let { BrirRoomStore.readWavInfo(File(it)) }
+            fullBrir?.requireAdmission(context, renderRate, RealtimeSpatialBridge.DEFAULT_FRAME_SIZE)
+            val tailSeconds = maxOf(31, fullBrir?.let { ((it.frames + it.sampleRate - 1) / it.sampleRate).toInt() + 2 } ?: 0)
             // Keep the source PCM unchanged for spatialization, as in the current live pipeline.
             // Tempo/pitch is applied to the final stereo mix at encoding time.
             val sourceDuration = SpatialStorageBudget.durationMs(localSource)
             val estimatedFrames = sourceDuration?.let { Math.addExact(Math.multiplyExact(it, renderRate.toLong()), 999L) / 1_000L } ?: 0L
-            val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed, sampleRate = renderRate)
+            val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed, tailSeconds = tailSeconds, sampleRate = renderRate)
             val videoBytes = if (hasVideo) localSource.length() * 2L else 0L
             SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes, "xuất Không gian 3D")
             // A FIFO writer can block forever if HRTF/BRIR native initialization
@@ -135,7 +138,7 @@ class SoundstageExporter(
             // Recheck with measured frame count (metadata can be absent or wrong).
             val actualFrames = decodedPcm.length() / frameBytes
             SpatialStorageBudget.requireFree(workDir, Math.addExact(
-                SpatialStorageBudget.exportBytes(actualFrames, config.normalized().playbackSpeed, sampleRate = renderRate), videoBytes),
+                SpatialStorageBudget.exportBytes(actualFrames, config.normalized().playbackSpeed, tailSeconds = tailSeconds, sampleRate = renderRate), videoBytes),
                 "render Không gian 3D")
             emit(ExportState.Progress(0.45f))
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
@@ -149,7 +152,7 @@ class SoundstageExporter(
                         inputChannels = decodeChannels,
                         sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                        flushTail = !hasVideo,
+                        flushTail = !hasVideo || fullBrir != null,
                     )
                 }
             } catch (err: IllegalStateException) {
@@ -161,7 +164,13 @@ class SoundstageExporter(
             emit(ExportState.Progress(0.80f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Không gian 3D")
             val speedChanged = kotlin.math.abs(config.normalized().playbackSpeed - 1.0f) > 0.005f
-            val videoCodecArg = if (speedChanged) {
+            // BRIR video keeps the real decay after picture EOF. Clone the final
+            // frame until the rendered audio stream ends, rather than truncate it.
+            val videoCodecArg = if (hasVideo && fullBrir != null) {
+                val invSpeed = String.format(java.util.Locale.US, "%.5f", 1.0 / config.normalized().playbackSpeed.toDouble())
+                val filter = (if (speedChanged) "setpts=$invSpeed*PTS," else "") + "tpad=stop_mode=clone:stop=-1"
+                "-vf \"$filter\" -c:v mpeg4 -q:v 4 -pix_fmt yuv420p"
+            } else if (speedChanged) {
                 val invSpeed = String.format(java.util.Locale.US, "%.5f", 1.0 / config.normalized().playbackSpeed.toDouble())
                 "-vf \"setpts=$invSpeed*PTS\" -c:v mpeg4 -q:v 4 -pix_fmt yuv420p"
             } else {

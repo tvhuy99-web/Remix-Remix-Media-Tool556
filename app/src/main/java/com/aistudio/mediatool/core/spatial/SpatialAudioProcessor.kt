@@ -7,6 +7,7 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicReference
@@ -59,6 +60,7 @@ class SpatialAudioProcessor(
     private val blockOutput = FloatArray(blockFrames * 2)
     private val previousOutput = FloatArray(blockFrames * 2)
     private var pendingFrames = 0
+    private var eosFramesRemaining = 0
     private var hasInput = false
     private var isPcmFloat = false
 
@@ -97,6 +99,7 @@ class SpatialAudioProcessor(
         val sofa = if (brir == null) cfg.customSofaPath else null
         if (cfg.mode == SoundstageMode.BRIR_ROOM) check(brir != null) { "Không tìm thấy dữ liệu phòng BRIR" }
         val eq = resolveEq(cfg)
+        if (brir != null) BrirRoomStore.readWavInfo(File(brir)).requireAdmission(appContext, rate, blockFrames)
         val created = RealtimeSpatialBridge.createSession(rate, blockFrames, brir, sofa)
         try {
             check(brir == null || created.isBrirLoaded()) { "Không thể nạp tệp phòng BRIR" }
@@ -182,6 +185,7 @@ class SpatialAudioProcessor(
             pendingInput = FloatArray(blockFrames * bufferedChannels)
         }
         pendingFrames = 0
+        eosFramesRemaining = 0
         hasInput = false
         finishTransition()
         preparation.invalidate()
@@ -198,6 +202,7 @@ class SpatialAudioProcessor(
     }
 
     override fun onReset() {
+        eosFramesRemaining = 0
         pendingFrames = 0
         hasInput = false
         releaseSession()
@@ -221,23 +226,29 @@ class SpatialAudioProcessor(
             if (drainFullRoomTail) handle?.drainFrames() ?: 0
             else handle?.let { it.latencyFrames() + blockFrames } ?: 0
         val drain = maxOf(drainFor(session), drainFor(previousSession))
-        val total = remaining + drain
+        eosFramesRemaining = Math.addExact(remaining, drain)
         pendingFrames = 0
         hasInput = false
-        if (total <= 0) return
-        val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
-        val out = replaceOutputBuffer(total * 2 * bytesPerSample)
         Arrays.fill(pendingInput, remaining * bufferedChannels, pendingInput.size, 0f)
-        var written = 0
-        while (written < total) {
-            renderBlock()
-            val count = min(blockFrames, total - written)
-            writeFramesToBuffer(blockOutput, count, out)
-            written += count
-            Arrays.fill(pendingInput, 0f)
-        }
-        out.flip()
     }
+
+    // Produce bounded chunks on demand. A long room response must not allocate
+    // its complete PCM tail or render many seconds in one EOS callback.
+    override fun getOutput(): ByteBuffer {
+        val existing = super.getOutput()
+        if (existing.hasRemaining() || eosFramesRemaining <= 0) return existing
+        val count = min(blockFrames, eosFramesRemaining)
+        val bytesPerSample = if (isPcmFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
+        val out = replaceOutputBuffer(count * 2 * bytesPerSample)
+        renderBlock()
+        writeFramesToBuffer(blockOutput, count, out)
+        Arrays.fill(pendingInput, 0f)
+        eosFramesRemaining -= count
+        out.flip()
+        return super.getOutput()
+    }
+
+    override fun isEnded(): Boolean = eosFramesRemaining == 0 && super.isEnded()
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()

@@ -231,8 +231,11 @@ object BrirRoomStore {
         }
     }
 
-    internal fun validateWavFile(file: File) {
-        RandomAccessFile(file, "r").use { raf ->
+    internal fun validateWavFile(file: File) { readWavInfo(file) }
+
+    internal fun readWavInfo(file: File): BrirWavInfo {
+        require(file.isFile && file.length() in 44L..MAX_BRIR_FILE_BYTES) { "Tệp BRIR không hợp lệ hoặc vượt giới hạn 16 MB; không cắt bớt dữ liệu." }
+        return RandomAccessFile(file, "r").use { raf ->
             val riff = ByteArray(12)
             raf.readFully(riff)
             val riffId = String(riff, 0, 4, Charsets.US_ASCII)
@@ -289,6 +292,7 @@ object BrirRoomStore {
             }
             val frameBytes = numChannels * (bitsPerSample / 8)
             require(dataBytes % frameBytes.toLong() == 0L) { "Dữ liệu BRIR không đủ frame PCM" }
+            BrirWavInfo(sampleRate, numChannels, dataBytes / frameBytes, dataBytes)
         }
     }
 

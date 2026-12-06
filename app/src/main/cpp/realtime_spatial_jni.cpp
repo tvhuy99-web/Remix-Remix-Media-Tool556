@@ -4,6 +4,7 @@
 #include "steam_sofa_binaural.h"
 
 #include "headphone_eq.h"
+#include <new>
 #include "pffft.h"
 
 #include <algorithm>
@@ -198,7 +199,7 @@ private:
 
 // 2-Stage Non-Uniform Partitioned Real-FFT + NEON True-Stereo / 7.1 (14-filter) BRIR Convolver.
 // Short stage (blockSize_) covers the first 4 blocks (~42.7 ms @ 48 kHz) at zero extra latency;
-// Long stage (4 * blockSize_) covers the reverb tail up to 4.0 s at ~4x lower CPU cost.
+// Long stage (4 * blockSize_) covers the complete admitted measured IR.
 class TrueStereoBrirConvolver {
 public:
     static constexpr int kShortPartitionsMax = 4;
@@ -226,7 +227,6 @@ public:
         uint32_t sampleRate = 0;
         uint16_t bitsPerSample = 0;
         std::vector<uint8_t> pcmData;
-        bool irTruncated = false;
 
         while (file.good()) {
             char chunkId[4];
@@ -262,15 +262,21 @@ public:
                     (numChannels != 2 && numChannels != 4 && numChannels != 14 && numChannels != 16)) return false;
                 const uint32_t stride = numChannels * (bitsPerSample / 8u);
                 if (chunkSize == 0 || chunkSize % stride != 0) return false;
-                // Bound decode and resample work before allocating channel vectors.
-                const uint64_t neededBytes = (static_cast<uint64_t>(sampleRate) * 4u + 16u) * stride;
-                const uint64_t boundedBytes = std::min<uint64_t>(chunkSize,
-                    std::min<uint64_t>(neededBytes, 16u * 1024u * 1024u));
-                const uint32_t safeBytes = static_cast<uint32_t>(boundedBytes - boundedBytes % stride);
-                if (safeBytes == 0) return false;
-                irTruncated = safeBytes < chunkSize;
-                pcmData.resize(safeBytes);
-                file.read(reinterpret_cast<char*>(pcmData.data()), static_cast<std::streamsize>(safeBytes));
+                // All-or-nothing admission. Never shorten the measured response.
+                if (chunkSize > 16u * 1024u * 1024u) return false;
+                const uint64_t rawFrames = chunkSize / stride;
+                const uint64_t targetFrames = std::max<uint64_t>(1,
+                    (rawFrames * static_cast<uint64_t>(targetSampleRate) + sampleRate - 1) / sampleRate);
+                const uint64_t speakers = (numChannels >= 14) ? 7u : 2u;
+                const uint64_t filters = speakers * 2u;
+                // Conservative bound: decoded/resampled IR plus both FFT banks and
+                // input spectra, rounding overhead and working space. Mirrored in BrirWavInfo.
+                const uint64_t peakBytes = 32ull * 1024u * 1024u + chunkSize
+                    + 4u * filters * (rawFrames + targetFrames)
+                    + 16u * (filters + speakers) * (targetFrames + 8u * static_cast<uint64_t>(blockSize));
+                if (peakBytes > 256ull * 1024u * 1024u) return false;
+                pcmData.resize(chunkSize);
+                file.read(reinterpret_cast<char*>(pcmData.data()), static_cast<std::streamsize>(chunkSize));
                 if (!file) return false;
                 break;
             } else {
@@ -395,21 +401,9 @@ public:
             }
         }
 
-        const size_t maxFrames = static_cast<size_t>(targetSampleRate) * 4u;
-        const size_t irFrames = std::min(ch[0].size(), maxFrames);
+        // Preserve every resampled frame, including late reflections and trailing zeros.
+        const size_t irFrames = ch[0].size();
         if (irFrames == 0) return false;
-        // Fade only an artificially shortened IR, preserving measured tails otherwise.
-        if (irTruncated || ch[0].size() > maxFrames) {
-            const size_t fade = std::min(irFrames / 4u, static_cast<size_t>(targetSampleRate / 50));
-            if (fade > 1u) {
-                for (int c = 0; c < numIr; ++c) {
-                    for (size_t i = 0; i < fade; ++i) {
-                        const float gain = 0.5f + 0.5f * std::cos(kPi * static_cast<float>(i) / static_cast<float>(fade - 1u));
-                        ch[c][irFrames - fade + i] *= gain;
-                    }
-                }
-            }
-        }
 
         // Energy normalization across front AND surround speakers for 7.1 BRIR headroom safety.
         double frontEnergyL = 0.0;
@@ -1134,7 +1128,10 @@ public:
 
         bool brirLoaded = false;
         if (!brirPath_.empty()) {
-            if (brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_)) {
+            bool loaded = false;
+            try { loaded = brirConvolver_.loadWav(brirPath_, sampleRate_, frameSize_); }
+            catch (const std::bad_alloc&) { errorOut = "Insufficient memory for full BRIR"; return false; }
+            if (loaded) {
                 bassDelayL_.configure(brirConvolver_.directDelaySamples());
                 bassDelayR_.configure(brirConvolver_.directDelaySamples());
                 dryDelayL_.configure(brirConvolver_.directDelaySamples());
@@ -1142,7 +1139,7 @@ public:
                 lfeDelay_.configure(brirConvolver_.directDelaySamples());
                 brirLoaded = true;
             } else {
-                errorOut = "BRIR load failed";
+                errorOut = "Full-length BRIR admission or load failed";
                 return false;
             }
         }
@@ -1426,11 +1423,13 @@ public:
         if (params_.enabled && hasTail()) {
             const float sec = mediatool_openal::estimateEfxTailSeconds(
                 params_.roomPreset, params_.roomWet, params_.reverbDecayScale, params_.auxEffect, params_.auxEffectMix);
-            acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
-            if (brirConvolver_.isLoaded() && params_.brirWet > 0.001f) acoustic = std::max(acoustic, brirTailFrames());
+            acoustic = brirConvolver_.isLoaded()
+                ? ((params_.brirWet > 0.0f || wetMixEnvelope_ > 0.0f) ? brirTailFrames() : 0)
+                : std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds,
+                    static_cast<int>(std::ceil(sec * sampleRate_)));
         }
         const int hrtfBudget = std::max(hrtfTailFrames(), sofaBank_.tailCapacityFrames());
-        return latencyFrames() + frameSize_ + std::max(hrtfBudget, std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
+        return latencyFrames() + frameSize_ + std::max(hrtfBudget, acoustic);
     }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
@@ -2125,8 +2124,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     if (flushTail == JNI_TRUE && params.enabled && session.hasTail()) {
         const float efxTailSec = mediatool_openal::estimateEfxTailSeconds(
             params.roomPreset, params.roomWet, params.reverbDecayScale, params.auxEffect, params.auxEffectMix);
-        acousticTail = std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds, std::max(session.brirTailFrames(),
-            static_cast<int>(std::ceil(efxTailSec * session.sampleRate()))));
+        // Measured BRIR is self-contained; neither cap it at the synthetic EFX
+        // maximum nor extend it with an unrelated estimated reverb.
+        acousticTail = session.isBrirLoaded()
+            ? (params.brirWet > 0.0f ? session.brirTailFrames() : 0)
+            : std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds,
+                static_cast<int>(std::ceil(efxTailSec * session.sampleRate())));
     }
     const int hrtfTail = flushTail == JNI_TRUE ? session.hrtfTailFrames() : 0;
     const bool hrtfDominates = hrtfTail >= acousticTail;

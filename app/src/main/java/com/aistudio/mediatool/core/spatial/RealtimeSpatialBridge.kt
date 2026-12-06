@@ -30,7 +30,10 @@ object RealtimeSpatialBridge {
             brirPath = brirPath.orEmpty(),
             sofaPath = selected.orEmpty(),
         ) } }
-        check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
+        check(handle != 0L) {
+            if (!brirPath.isNullOrEmpty()) "Không thể nạp toàn bộ BRIR (tệp không hợp lệ hoặc thiếu tài nguyên). Không cắt đuôi vang."
+            else "Không khởi tạo được phiên Không gian 3D OpenAL Soft"
+        }
         val session = RealtimeSpatialSessionHandle(handle)
         if (!brirPath.isNullOrEmpty() && !session.isBrirLoaded()) {
             session.close()
@@ -129,7 +132,7 @@ object RealtimeSpatialBridge {
         ) }
         if (!ok || !outputPcm.isFile || outputPcm.length() == 0L || outputPcm.length() % 8L != 0L) {
             outputPcm.delete()
-            error("Không thể render Không gian 3D ra tệp")
+            error(if (!brirPath.isNullOrEmpty()) "Không thể render toàn bộ BRIR; không xuất bản bị cắt hoặc thay thế." else "Không thể render Không gian 3D ra tệp")
         }
     }
 

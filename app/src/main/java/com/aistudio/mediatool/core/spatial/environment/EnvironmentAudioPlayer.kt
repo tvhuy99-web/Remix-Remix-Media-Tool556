@@ -207,8 +207,6 @@ class EnvironmentAudioPlayer(
         sofaPath = sofaHrtfPath,
     )
 
-    val isNativeReady: Boolean get() = bridge?.isOpen == true
-
     private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
     @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions()
     private val devices = mutableListOf<PlacedAudioDevice>()

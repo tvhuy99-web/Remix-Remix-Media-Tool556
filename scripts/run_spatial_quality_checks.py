@@ -21,6 +21,7 @@ CLASSES = {
     "HrtfLibraryDeletionTest": 2,
     "SteamAudioQualityTest": 3,
     "UltraConvolutionIntegrationTest": 3,
+    "EnvironmentPropagationTest": 3,
     "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,
     "EnvironmentRealtimeOutputTest": 2,

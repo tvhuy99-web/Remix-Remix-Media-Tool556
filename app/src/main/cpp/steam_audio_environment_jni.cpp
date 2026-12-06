@@ -113,6 +113,12 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     return session ? session->engine.limiterLatencyFrames() : 0;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeResetSourcePropagation(JNIEnv*, jobject, jlong handle, jint index) {
+    auto* session = fromHandle(handle);
+    return session && session->engine.resetSourcePropagation(index) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeProcessingLatencyFrames(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);

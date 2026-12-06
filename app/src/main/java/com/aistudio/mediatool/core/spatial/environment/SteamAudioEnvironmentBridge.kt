@@ -304,6 +304,13 @@ class SteamAudioEnvironmentBridge private constructor(
     private external fun nativeHasSourceTail(handle: Long, index: Int): Boolean
     private external fun nativeLimiterLatencyFrames(handle: Long): Int
     private external fun nativeProcessingLatencyFrames(handle: Long): Int
+    private external fun nativeResetSourcePropagation(handle: Long, index: Int): Boolean
+
+    /** A deliberate seek invalidates only this source's in-flight input, not room reverb. */
+    fun resetSourcePropagation(index: Int): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && nativeResetSourcePropagation(h, index)
+    }
 
     /** Remove only fixed DSP latency from export, never the physical distance delay. */
     fun processingLatencyFrames(): Int = lifetime.read {

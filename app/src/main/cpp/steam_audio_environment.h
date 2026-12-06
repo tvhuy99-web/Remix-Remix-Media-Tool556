@@ -950,6 +950,13 @@ public:
             std::fabs(slot.nearBassStateL) > kTailSilence || std::fabs(slot.nearBassStateR) > kTailSilence;
     }
 
+    bool resetSourcePropagation(int index) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        if (!initialized_ || index < 0 || index >= numSources_) return false;
+        sources_[static_cast<size_t>(index)].propagation.reset();
+        return true;
+    }
+
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int processingLatencyFrames() const { return limiter_.latencySamples() + kPropagationKernelLatency; }
 

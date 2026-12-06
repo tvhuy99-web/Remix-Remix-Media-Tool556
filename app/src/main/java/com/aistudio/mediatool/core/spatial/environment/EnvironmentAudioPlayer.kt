@@ -1399,6 +1399,7 @@ class EnvironmentAudioPlayer(
                             if (pendingSeek >= 0L) {
                                 val clampedSeek = pendingSeek.coerceIn(0L, dev.totalFrames - 1L)
                                 reader.seekFrame(clampedSeek)
+                                check(b.resetSourcePropagation(slot)) { "Không thể đặt lại thời gian truyền của loa." }
                                 deviceCursorFrames[slot].set(clampedSeek)
                             }
                             var written = 0

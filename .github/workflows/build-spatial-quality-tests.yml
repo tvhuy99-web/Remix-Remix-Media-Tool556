@@ -58,6 +58,8 @@ jobs:
             scripts/run_spatial_quality_checks.py
             docs/HRTF_QUALITY_ACCEPTANCE.md
             docs/ENVIRONMENT_REALTIME_OUTPUT.md
+            docs/ENVIRONMENT_ULTRA_CONVOLUTION.md
+            docs/ENVIRONMENT_PROPAGATION.md
             spatial-quality-commit.txt
           if-no-files-found: error
           compression-level: 0

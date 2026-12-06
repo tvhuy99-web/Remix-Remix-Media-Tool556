@@ -9,3 +9,7 @@ flags=(-std=c++17 -Wall -Wextra -Werror -pthread -I"$src")
 timeout 60s "$tmp/ring-test"
 "${CXX:-c++}" "${flags[@]}" -O1 -g -fsanitize=undefined -fno-omit-frame-pointer "$src/tests/stereo_pcm_ring_test.cpp" -o "$tmp/ring-sanitized"
 timeout 60s "$tmp/ring-sanitized"
+"${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/propagation_delay_test.cpp" -o "$tmp/propagation-test"
+timeout 60s "$tmp/propagation-test"
+"${CXX:-c++}" "${flags[@]}" -O1 -g -fsanitize=undefined -fno-omit-frame-pointer "$src/tests/propagation_delay_test.cpp" -o "$tmp/propagation-sanitized"
+timeout 60s "$tmp/propagation-sanitized"

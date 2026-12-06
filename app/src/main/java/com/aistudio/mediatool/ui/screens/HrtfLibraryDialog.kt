@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import com.aistudio.mediatool.core.spatial.HrtfCatalog
 import com.aistudio.mediatool.core.spatial.HrtfLibrary
 import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import com.aistudio.mediatool.core.spatial.HrtfDirection
 import com.aistudio.mediatool.core.spatial.HrtfStimulus
 import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
@@ -233,7 +234,11 @@ internal fun HrtfLibraryDialog(
                 ) {
                     Text(if (currentPath == null) "HRTF mặc định của engine (đang dùng)" else "Dùng HRTF mặc định của engine")
                 }
-                if (currentPath != null && entries.none { it.path == currentPath }) {
+                OutlinedButton(onClick = { perform("Đang áp dụng…") { onSelect(HrtfSelection.STEAM_DEFAULT) } },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (currentPath == HrtfSelection.STEAM_DEFAULT) "Steam Audio Default (đang chọn)" else "Steam Audio Default")
+                }
+                if (currentPath != null && HrtfSelection.isFile(currentPath) && entries.none { it.path == currentPath }) {
                     Text("HRTF hiện tại ngoài thư viện: ${File(currentPath).name}")
                     OutlinedButton(
                         enabled = !busy,

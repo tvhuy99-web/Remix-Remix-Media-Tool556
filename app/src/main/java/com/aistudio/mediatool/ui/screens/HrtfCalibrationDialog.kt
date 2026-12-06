@@ -43,6 +43,7 @@ import com.aistudio.mediatool.core.spatial.HrtfCalibrationScoring
 import com.aistudio.mediatool.core.spatial.HrtfCalibrationSession
 import com.aistudio.mediatool.core.spatial.HrtfDirection
 import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import com.aistudio.mediatool.core.spatial.HrtfTrialEngine
 import com.aistudio.mediatool.core.spatial.HrtfTrialPlayer
 import com.aistudio.mediatool.core.spatial.HrtfTrialSignals
@@ -69,7 +70,7 @@ internal fun HrtfCalibrationDialog(
     val engine = remember(context.applicationContext) { HrtfTrialEngine(context.applicationContext) }
     val player = remember(context.applicationContext) { HrtfTrialPlayer(context.applicationContext) }
     val currentEntry = entries.firstOrNull { it.path == currentPath }
-    val legacy = currentPath != null && currentEntry == null
+    val legacy = HrtfSelection.isFile(currentPath) && currentEntry == null
     val reference = currentEntry?.id
     var selected by remember(entries, reference) {
         mutableStateOf((listOfNotNull(reference) + entries.map { it.id }).distinct().take(8).toSet())
@@ -337,8 +338,7 @@ internal fun HrtfCalibrationDialog(
                     Text(if (result.decision.recommend) "HRTF được đề xuất" else "Giữ HRTF tham chiếu",
                         style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                     Text(name(chosen), style = MaterialTheme.typography.headlineSmall)
-                    if (chosen == null) Text("Mốc nghe thử là Steam Audio Default; OpenAL dùng bộ mặc định riêng.",
-                        style = MaterialTheme.typography.bodySmall)
+                    if (chosen == null) Text("Hồ sơ dùng Steam Audio Default.", style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("Tham chiếu")

@@ -50,10 +50,12 @@ public:
         audioSettings_.frameSize = frameSize_;
 
         IPLHRTFSettings hrtfSettings{};
-        hrtfSettings.type = IPL_HRTFTYPE_SOFA;
-        hrtfSettings.sofaFileName = sofaPath.c_str();
+        // Explicit Steam default is a different choice from OpenAL's default.
+        const bool steamDefault = sofaPath == "@steam-audio-default";
+        hrtfSettings.type = steamDefault ? IPL_HRTFTYPE_DEFAULT : IPL_HRTFTYPE_SOFA;
+        hrtfSettings.sofaFileName = steamDefault ? nullptr : sofaPath.c_str();
         hrtfSettings.volume = 1.0f;
-        hrtfSettings.normType = IPL_HRTFNORMTYPE_RMS;
+        hrtfSettings.normType = steamDefault ? IPL_HRTFNORMTYPE_NONE : IPL_HRTFNORMTYPE_RMS;
         if (iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &hrtf_) != IPL_STATUS_SUCCESS || !hrtf_) {
             clear();
             return false;
@@ -101,10 +103,14 @@ public:
         }
         effects_.clear();
         rearLpState_.clear();
-        if (buffersAllocated_ && context_) {
-            iplAudioBufferFree(context_, &monoInBuf_);
-            iplAudioBufferFree(context_, &binTempBuf_);
-            iplAudioBufferFree(context_, &binMixBuf_);
+        if (context_) {
+            auto releaseBuffer = [this](IPLAudioBuffer& buffer) {
+                if (buffer.data) iplAudioBufferFree(context_, &buffer);
+                buffer = IPLAudioBuffer{};
+            };
+            releaseBuffer(monoInBuf_);
+            releaseBuffer(binTempBuf_);
+            releaseBuffer(binMixBuf_);
             buffersAllocated_ = false;
         }
         if (hrtf_) iplHRTFRelease(&hrtf_);

@@ -63,7 +63,7 @@ class SpatialAudioProcessor(
 
     private fun sessionKey(cfg: SoundstageConfig, rate: Int): String =
         if (cfg.mode == SoundstageMode.BRIR_ROOM) {
-            "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}|${cfg.customSofaPath}"
+            "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}"
         } else {
             "$rate|SOFA|${cfg.customSofaPath}"
         }
@@ -78,7 +78,8 @@ class SpatialAudioProcessor(
         return try {
             prepareRequestedSession(cfg, rate)
         } catch (error: Throwable) {
-            if (!allowFallback || error is OutOfMemoryError) throw error
+            if (!allowFallback || error is OutOfMemoryError ||
+                cfg.customSofaPath != null || cfg.mode == SoundstageMode.BRIR_ROOM) throw error
             val fallback = cfg.copy(mode = SoundstageMode.FULL_MIX, customSofaPath = null)
             prepareRequestedSession(fallback, rate).copy(warning = (error.message ?: "Không nạp được dữ liệu 3D") + "; dùng HRTF mặc định.")
         }

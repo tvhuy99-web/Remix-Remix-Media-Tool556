@@ -49,6 +49,7 @@ import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
 import com.aistudio.mediatool.core.spatial.HrtfProfile
 import com.aistudio.mediatool.core.spatial.HrtfProfileSnapshot
 import com.aistudio.mediatool.core.spatial.HrtfProfileStore
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import com.aistudio.mediatool.core.spatial.HrtfTrialEngine
 import com.aistudio.mediatool.core.spatial.HrtfTrialPlayer
 import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
@@ -148,15 +149,15 @@ internal fun HrtfProfilesDialog(
         }
     }
 
-    fun hrtfName(id: String?): String = if (id == null) "HRTF mặc định"
+    fun hrtfName(id: String?): String = if (id == null) "Steam Audio Default"
         else entries.firstOrNull { it.id == id }?.name ?: "SOFA không còn khả dụng"
 
     fun isSelected(profile: HrtfProfile): Boolean {
         if (snapshot.selectedId != profile.id) return false
-        if (profile.sofaId == null) return currentPath == null
+        if (profile.sofaId == null) return currentPath == HrtfSelection.STEAM_DEFAULT
         return entries.any { it.id == profile.sofaId && it.path == currentPath }
     }
-    suspend fun verifiedPath(id: String?): String? = id?.let { library.verifyForUse(it).path }
+    suspend fun verifiedPath(id: String?): String = id?.let { library.verifyForUse(it).path } ?: HrtfSelection.STEAM_DEFAULT
 
     fun apply(profile: HrtfProfile) {
         perform("Đang kiểm tra HRTF…") {
@@ -175,7 +176,7 @@ internal fun HrtfProfilesDialog(
         }
         perform("Đang chuẩn bị…") {
             val path = if (previous == null) currentPath else verifiedPath(previous.sofaId)
-            if (path != null && entries.none { it.path == path }) {
+            if (HrtfSelection.isFile(path) && entries.none { it.path == path }) {
                 status = "Lưu HRTF hiện tại vào thư viện trước khi hiệu chuẩn."
                 showLibrary = true
                 return@perform

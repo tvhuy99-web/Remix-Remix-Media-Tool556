@@ -587,9 +587,7 @@ class MultiLayerAudioPlayer(
                     sofaPath = activeSofaPath,
                 )
                 nativeSession = activeSession
-                if (activeSofaPath != null && !activeSession.isSofaLoaded()) {
-                    onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
-                }
+                check(activeSofaPath == null || activeSession.isSofaLoaded()) { "Không nạp được HRTF đã chọn." }
 
                 fun currentPoseFor(idx: Int, cfg: SoundstageConfig, custom: List<LayerSpatialPose>?): LayerSpatialPose {
                     if (custom != null && idx in custom.indices) return custom[idx]

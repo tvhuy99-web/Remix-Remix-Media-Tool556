@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial.environment
 
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.MediaResourceManager
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -135,7 +136,7 @@ class SteamAudioEnvironmentBridge private constructor(
         return lifetime.read {
             val h = handleRef.get()
             if (h == 0L) return false
-            return nativeSetSofaHrtf(h, sofaFilePath)
+            return nativeSetSofaHrtf(h, HrtfSelection.environmentPath(sofaFilePath))
         }
     }
 
@@ -437,7 +438,7 @@ class SteamAudioEnvironmentBridge private constructor(
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = MediaResourceManager.createNativeSession {
-                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath, lazyMusicSlots)
+                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, HrtfSelection.environmentPath(sofaPath), lazyMusicSlots)
             }
             if (handle == 0L) return null
             bridge.handleRef.set(handle)

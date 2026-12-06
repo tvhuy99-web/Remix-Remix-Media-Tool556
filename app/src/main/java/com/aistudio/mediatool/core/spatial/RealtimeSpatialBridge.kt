@@ -22,14 +22,21 @@ object RealtimeSpatialBridge {
         sofaPath: String? = null,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
+        val selected = if (brirPath.isNullOrEmpty()) sofaPath else null
+        HrtfSelection.requireUsable(selected)
         val handle = MediaResourceManager.createNativeSession { nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             brirPath = brirPath.orEmpty(),
-            sofaPath = sofaPath.orEmpty(),
+            sofaPath = selected.orEmpty(),
         ) }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
-        return RealtimeSpatialSessionHandle(handle)
+        val session = RealtimeSpatialSessionHandle(handle)
+        if (selected != null && !session.isSofaLoaded()) {
+            session.close()
+            error("Không nạp được HRTF đã chọn.")
+        }
+        return session
     }
 
     fun createMultiSession(
@@ -39,6 +46,7 @@ object RealtimeSpatialBridge {
         sofaPath: String? = null,
     ): MultiSpatialSessionHandle {
         loadResult.getOrThrow()
+        HrtfSelection.requireUsable(sofaPath)
         val handle = MediaResourceManager.createNativeSession { nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
@@ -46,7 +54,12 @@ object RealtimeSpatialBridge {
             sofaPath = sofaPath.orEmpty(),
         ) }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
-        return MultiSpatialSessionHandle(handle)
+        val session = MultiSpatialSessionHandle(handle)
+        if (sofaPath != null && !session.isSofaLoaded()) {
+            session.close()
+            error("Không nạp được HRTF đã chọn.")
+        }
+        return session
     }
 
     fun cancelActiveRender() {
@@ -75,6 +88,7 @@ object RealtimeSpatialBridge {
         outputPcm.delete()
         val v = config.normalized()
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
+        HrtfSelection.requireUsable(if (brirPath.isNullOrEmpty()) v.customSofaPath else null)
         val ok = nativeRenderFile(
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
@@ -153,6 +167,7 @@ object RealtimeSpatialBridge {
         val v = config.normalized()
         val normPoses = poses.map { it.normalized() }
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
+        HrtfSelection.requireUsable(v.customSofaPath)
         val ok = nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
             outputPath = outputPcm.absolutePath,

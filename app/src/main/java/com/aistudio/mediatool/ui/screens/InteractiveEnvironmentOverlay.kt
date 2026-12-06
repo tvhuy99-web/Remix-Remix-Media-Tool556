@@ -82,6 +82,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioPlayer
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGesture
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureBindingsStore
@@ -181,6 +182,7 @@ fun InteractiveEnvironmentOverlay(
     headphoneEq: HeadphoneEqProfile? = null,
     exportFormat: com.aistudio.mediatool.core.spatial.SoundstageExportFormat = com.aistudio.mediatool.core.spatial.SoundstageExportFormat.DEFAULT,
     onExit: () -> Unit,
+    hrtfLabel: String? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -244,6 +246,9 @@ fun InteractiveEnvironmentOverlay(
         }
         return
     }
+    // The overlay is reached only after Steam Audio successfully creates its HRTF.
+    val loadedHrtfLabel = if (!HrtfSelection.isFile(sofaHrtfPath)) "Steam Audio mặc định"
+        else hrtfLabel ?: "SOFA cá nhân"
     val sfx = remember { EnvironmentSoundEffects(context) }
     val hostView = LocalView.current
     val floorMat = safePreset.floorMaterial ?: safePreset.defaultMaterial
@@ -1443,7 +1448,7 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(25L, 120)
                 val rt60 = player.readAverageRt60Seconds()
                 val rt60Text = if (rt60 != null) " Độ vang trung bình ${formatCoord(rt60)} giây." else ""
-                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa.$rt60Text")
+                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa. HRTF đã nạp: $loadedHrtfLabel.$rt60Text")
             }
 
             EnvironmentRoomAction.TOGGLE_STEP_SIZE -> {
@@ -1839,6 +1844,7 @@ fun InteractiveEnvironmentOverlay(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF58A6FF),
                             )
+                            Text("HRTF đã nạp: $loadedHrtfLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
                         }
 
                         if (menuState == EnvironmentMenuState.ROOM) {

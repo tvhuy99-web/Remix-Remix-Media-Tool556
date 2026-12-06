@@ -106,6 +106,23 @@ public:
             return false;
         }
 
+        // A context handle alone does not prove that the requested sample rate
+        // and binaural renderer were admitted. Reject silent native substitutions.
+        ALCint actualRate = 0;
+        alcGetIntegerv(device_, ALC_FREQUENCY, 1, &actualRate);
+        if (alcGetError(device_) != ALC_NO_ERROR || actualRate != sampleRate_) {
+            errorOut = "OpenAL loopback sample rate mismatch";
+            return false;
+        }
+        {
+            ALCint hrtfEnabled = ALC_FALSE;
+            alcGetIntegerv(device_, ALC_HRTF_SOFT, 1, &hrtfEnabled);
+            if (alcGetError(device_) != ALC_NO_ERROR || hrtfEnabled != ALC_TRUE) {
+                errorOut = "OpenAL HRTF was not enabled";
+                return false;
+            }
+        }
+
         mediatool_openal::ScopedThreadContext ctxGuard(context_);
         alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
         alDopplerFactor(0.22f);

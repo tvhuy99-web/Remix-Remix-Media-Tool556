@@ -1479,6 +1479,7 @@ fun SpatialSoundstageScreen(
         InteractiveEnvironmentOverlay(
             preset = envPreset,
             sofaHrtfPath = config.customSofaPath,
+            hrtfLabel = selectedHrtfLabel,
             headphoneEq = resolvedEq,
             exportFormat = config.exportFormat,
             onExit = { activeEnvironmentPreset = null },

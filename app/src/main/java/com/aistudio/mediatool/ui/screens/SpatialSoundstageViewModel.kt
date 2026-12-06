@@ -29,6 +29,8 @@ import com.aistudio.mediatool.core.spatial.SoundstagePreferences
 import com.aistudio.mediatool.core.spatial.SoundstagePresetStore
 import com.aistudio.mediatool.core.spatial.SoundstageSpeakerSlot
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
+import com.aistudio.mediatool.core.spatial.SpatialFloatAudioSink
+import com.aistudio.mediatool.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -90,11 +92,21 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
                 context: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(false) // Keep the custom spatial AudioProcessor in the Media3 chain.
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(spatialProcessor))
-                .build()
+            ): AudioSink {
+                if (BuildConfig.SPATIAL_FLOAT_PREVIEW) {
+                    val floatSink = DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(true)
+                        // Float32 cannot use Media3's 16-bit Sonic processor.
+                        .setEnableAudioTrackPlaybackParams(true)
+                        .build()
+                    return SpatialFloatAudioSink(floatSink, spatialProcessor) { spatialProcessor.drainFullRoomTail = it }
+                }
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false) // Compatibility path retains the spatial processor.
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(spatialProcessor))
+                    .build()
+            }
         }
         val mediaAudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)

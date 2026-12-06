@@ -1,0 +1,231 @@
+package com.aistudio.mediatool.core.spatial
+
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessingPipeline
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ChannelMappingAudioProcessor
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.audio.ToFloatPcmAudioProcessor
+import androidx.media3.exoplayer.audio.TrimmingAudioProcessor
+import com.google.common.collect.ImmutableList
+import java.nio.ByteBuffer
+
+/**
+ * Experimental Float32 preview path for modes 1/2. Media3 1.8's DefaultAudioSink
+ * skips custom processors for high-resolution output. Process mapped/trimmed
+ * PCM here, then delegate Float32 stereo, position tracking and nonblocking
+ * AudioTrack writes to the unmodified Media3 sink. No passthrough/offload.
+ *
+ * Not enabled in ordinary builds until Android routing, A/V sync and codec
+ * output have been validated. One processor owner, all methods on renderer thread.
+ */
+@OptIn(UnstableApi::class)
+internal class SpatialFloatAudioSink(
+    private val downstream: AudioSink,
+    private val spatial: AudioProcessor,
+    private val setFullTail: (Boolean) -> Unit = {},
+) : ForwardingAudioSink(downstream) {
+
+    private data class Configuration(val format: Format, val bufferBytes: Int, val map: IntArray?)
+    private var pending: Configuration? = null
+    private var active: Configuration? = null
+    private var pipeline: AudioProcessingPipeline? = null
+    private var timeline: SpatialFloatTimeline? = null
+    private var retainedInput: ByteBuffer? = null
+    private var retainedOutput: ByteBuffer? = null
+    private var retainedOutputFrames = 0
+    private var retainedOutputPts = 0L
+    private var discontinuity = false
+    private var eosQueued = false
+    private var ended = false
+
+    private fun supportedChannels(ch: Int) = ch == 1 || ch == 2 || ch == 6 || ch == 8
+
+    private fun outputFormat(input: Format) = input.buildUpon()
+        .setSampleMimeType(MimeTypes.AUDIO_RAW)
+        .setPcmEncoding(C.ENCODING_PCM_FLOAT)
+        .setChannelCount(2)
+        .setEncoderDelay(0)
+        .setEncoderPadding(0)
+        .build()
+
+    override fun getFormatSupport(format: Format): Int {
+        if (format.sampleMimeType != MimeTypes.AUDIO_RAW ||
+            !Util.isEncodingLinearPcm(format.pcmEncoding) || format.sampleRate <= 0 ||
+            !supportedChannels(format.channelCount)) return AudioSink.SINK_FORMAT_UNSUPPORTED
+        return if (downstream.getFormatSupport(outputFormat(format)) == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
+            // Advertise Float32 to MediaCodec; 16-bit-only decoders may still output int16.
+            if (format.pcmEncoding == C.ENCODING_PCM_FLOAT) AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+            else AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING
+        } else AudioSink.SINK_FORMAT_UNSUPPORTED
+    }
+
+    override fun supportsFormat(format: Format) = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
+    override fun getFormatOffloadSupport(format: Format) = AudioOffloadSupport.DEFAULT_UNSUPPORTED
+    override fun setOffloadMode(offloadMode: Int) { downstream.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED) }
+    override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) { downstream.setSkipSilenceEnabled(false) }
+    override fun enableTunnelingV21() { throw IllegalStateException("Spatial Float32 does not support tunneling") }
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        val mappedCount = outputChannels?.size ?: inputFormat.channelCount
+        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW || inputFormat.sampleRate <= 0 ||
+            !Util.isEncodingLinearPcm(inputFormat.pcmEncoding) || !supportedChannels(mappedCount) ||
+            inputFormat.channelCount <= 0 || inputFormat.encoderDelay < 0 || inputFormat.encoderPadding < 0 ||
+            outputChannels?.any { it !in 0 until inputFormat.channelCount } == true ||
+            downstream.getFormatSupport(outputFormat(inputFormat)) != AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
+            throw AudioSink.ConfigurationException("Unsupported Float32 spatial input", inputFormat)
+        }
+        pending = Configuration(inputFormat, specifiedBufferSize, outputChannels?.clone())
+    }
+
+    private fun clearPipeline() {
+        pipeline?.reset()
+        pipeline = null
+        timeline = null
+        retainedInput = null
+        retainedOutput = null
+        eosQueued = false
+        ended = false
+    }
+
+    private fun activate(config: Configuration, trimStart: Boolean, configureOutput: Boolean) {
+        clearPipeline()
+        val input = config.format
+        val mapping = ChannelMappingAudioProcessor().apply { setChannelMap(config.map) }
+        val trimming = TrimmingAudioProcessor().apply {
+            setTrimFrameCount(if (trimStart) input.encoderDelay else 0, input.encoderPadding)
+        }
+        val converter = if (Util.isEncodingHighResolutionPcm(input.pcmEncoding)) ToFloatPcmAudioProcessor()
+            else LowResolutionFloatProcessor()
+        val next = AudioProcessingPipeline(ImmutableList.of<AudioProcessor>(mapping, trimming, converter, spatial))
+        val output = next.configure(AudioProcessor.AudioFormat(input))
+        check(output.encoding == C.ENCODING_PCM_FLOAT && output.channelCount == 2 &&
+            output.sampleRate == input.sampleRate) { "Spatial processor cannot be bypassed or change Float32 contract" }
+        next.flush()
+        check(next.isOperational)
+        pipeline = next
+        if (configureOutput) downstream.configure(outputFormat(input), 0, null)
+        active = config
+        timeline = SpatialFloatTimeline(input.sampleRate)
+    }
+
+    private fun activateChecked(config: Configuration, trimStart: Boolean, configureOutput: Boolean) {
+        try {
+            activate(config, trimStart, configureOutput)
+        } catch (failure: Exception) {
+            throw AudioSink.InitializationException("Cannot configure spatial Float32", 0, config.format, false, failure)
+        }
+    }
+
+    private fun pumpOutput(): Boolean {
+        val current = pipeline ?: return true
+        while (true) {
+            var output = retainedOutput
+            if (output == null) {
+                output = current.getOutput()
+                if (!output.hasRemaining()) return true
+                check(output.remaining() % 8 == 0)
+                retainedOutput = output
+                retainedOutputFrames = output.remaining() / 8
+                retainedOutputPts = checkNotNull(timeline).nextOutputTimeUs()
+            }
+            // The delegate requires the same buffer and timestamp across partial writes.
+            if (!downstream.handleBuffer(output, retainedOutputPts, 1)) return false
+            check(!output.hasRemaining())
+            checkNotNull(timeline).acceptOutput(retainedOutputFrames)
+            retainedOutput = null
+        }
+    }
+
+    private fun drain(fullTail: Boolean): Boolean {
+        val current = pipeline ?: return true
+        if (!pumpOutput()) return false
+        if (!eosQueued) {
+            setFullTail(fullTail)
+            current.queueEndOfStream()
+            eosQueued = true
+        }
+        return pumpOutput() && current.isEnded
+    }
+
+    override fun handleDiscontinuity() { discontinuity = true }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        pending?.let { config ->
+            if (!drain(false)) return false
+            activateChecked(config, trimStart = true, configureOutput = true)
+            pending = null
+            discontinuity = false
+        }
+        val config = checkNotNull(active)
+        if (pipeline == null) activateChecked(config, trimStart = false, configureOutput = false)
+        if (!pumpOutput()) return false
+        if (retainedInput == null) {
+            var clock = checkNotNull(timeline)
+            if (clock.hasAnchor() && (discontinuity || clock.isDiscontinuous(presentationTimeUs))) {
+                if (!drain(false)) return false
+                activateChecked(config, trimStart = false, configureOutput = false)
+                downstream.handleDiscontinuity()
+                clock = checkNotNull(timeline)
+            }
+            discontinuity = false
+            if (!clock.hasAnchor()) clock.start(presentationTimeUs)
+            val bytesPerFrame = Util.getPcmFrameSize(config.format.pcmEncoding, config.format.channelCount)
+            check(buffer.remaining() % bytesPerFrame == 0) { "Incomplete PCM frame" }
+            retainedInput = buffer
+            clock.acceptInput(buffer.remaining() / bytesPerFrame)
+        } else {
+            check(retainedInput === buffer) { "Renderer replaced a partially consumed PCM buffer" }
+        }
+        if (buffer.hasRemaining()) checkNotNull(pipeline).queueInput(buffer)
+        if (!pumpOutput() || buffer.hasRemaining()) return false
+        retainedInput = null
+        return true
+    }
+
+    override fun playToEndOfStream() {
+        if (ended) {
+            downstream.playToEndOfStream()
+            return
+        }
+        try {
+            if (!drain(true)) return
+        } catch (failure: AudioSink.InitializationException) {
+            throw AudioSink.WriteException(-1, failure.format, false).apply { initCause(failure) }
+        }
+        ended = true
+        downstream.playToEndOfStream()
+    }
+
+    override fun isEnded(): Boolean = (ended || pipeline == null && pending == null) && downstream.isEnded
+    override fun hasPendingData(): Boolean = retainedOutput != null || retainedInput != null || downstream.hasPendingData()
+
+    override fun flush() {
+        // A seek discards old DSP and output, rather than playing a stale room tail.
+        clearPipeline()
+        discontinuity = false
+        downstream.flush()
+    }
+
+    override fun reset() {
+        clearPipeline()
+        pending = null
+        active = null
+        discontinuity = false
+        downstream.reset()
+    }
+
+    override fun release() {
+        clearPipeline()
+        pending = null
+        active = null
+        downstream.release()
+    }
+}

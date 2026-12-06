@@ -25,6 +25,9 @@ android {
         targetSdk = 36
         versionCode = 8
         versionName = "1.3.3"
+        // Explicit build-time opt-in; ordinary APKs keep the verified Media3 path.
+        buildConfigField("boolean", "SPATIAL_FLOAT_PREVIEW",
+            providers.gradleProperty("spatialFloatPreview").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
 
         // FFmpegKit maintained chỉ phát hành binary Maven cho arm64-v8a.
         // Giới hạn cả APK và App Bundle để không tạo artifact cài được nhưng

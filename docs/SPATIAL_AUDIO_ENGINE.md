@@ -176,3 +176,7 @@ Không hợp nhất chỉ vì build xanh. Cần xác nhận trên thiết bị r
 ## HOA settings ownership
 
 OpenAL object HRTF and measured BRIR rendering do not expose an application-controlled Ambisonics order. The legacy `SoundstageConfig.hoaOrder` field is retained only for source compatibility, ignored on preference load, canonicalized on normalization, removed on preference save, and excluded from diagnostic reports. Existing preset imports remain compatible. Steam Audio alone uses `EnvironmentQualityTier` to select the actual reflection/decoder order; this migration does not modify that engine or its Ultra configuration.
+
+## Experimental Float32 Media3 preview
+
+Media3 1.8.0 skips custom processors in its high-resolution output pipeline. Build with `-PspatialFloatPreview=true` to exercise the separate `SpatialFloatAudioSink`, which maps and trims decoded PCM with Media3 processors, converts integer PCM to Float32, runs the existing spatial processor, and delegates Float32 stereo output/clock to DefaultAudioSink. Compressed offload and tunneling are not allowed in this path. Android's AudioTrack playback parameters provide speed/pitch; platform codec precision and playback parameter support remain device-dependent. Ordinary APK builds keep the existing compatibility path. Do not enable by default until codec formats, gapless/seek, A/V sync, route changes, EOF and speed/pitch have passed Android testing.

@@ -156,11 +156,6 @@ class SpatialAudioProcessor(
         if (!supportedEncoding || (ch != 1 && ch != 2 && ch != 6 && ch != 8) || inputAudioFormat.sampleRate <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
-        isPcmFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
-        bufferedChannels = if (ch == 1) 2 else ch
-        if (pendingInput.size != blockFrames * bufferedChannels) {
-            pendingInput = FloatArray(blockFrames * bufferedChannels)
-        }
         return AudioProcessor.AudioFormat(
             inputAudioFormat.sampleRate,
             2,
@@ -169,6 +164,14 @@ class SpatialAudioProcessor(
     }
 
     override fun onFlush() {
+        drainFullRoomTail = true
+        // Media3 may configure the next stream before the previous one has drained.
+        // Apply format-specific buffer changes only when BaseAudioProcessor activates it.
+        isPcmFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        bufferedChannels = if (inputAudioFormat.channelCount == 1) 2 else inputAudioFormat.channelCount.coerceAtLeast(2)
+        if (pendingInput.size != blockFrames * bufferedChannels) {
+            pendingInput = FloatArray(blockFrames * bufferedChannels)
+        }
         pendingFrames = 0
         hasInput = false
         finishTransition()
@@ -198,10 +201,17 @@ class SpatialAudioProcessor(
         eqPreparation.close()
     }
 
+    // The Float32 sink drains the buffered direct path at format/discontinuity
+    // boundaries, reserving full room-tail drain for the real end of a stream.
+    internal var drainFullRoomTail = true
+
     override fun onQueueEndOfStream() {
         if (!hasInput) return
         val remaining = pendingFrames
-        val drain = maxOf(session?.drainFrames() ?: 0, previousSession?.drainFrames() ?: 0)
+        fun drainFor(handle: RealtimeSpatialSessionHandle?): Int =
+            if (drainFullRoomTail) handle?.drainFrames() ?: 0
+            else handle?.let { it.latencyFrames() + blockFrames } ?: 0
+        val drain = maxOf(drainFor(session), drainFor(previousSession))
         val total = remaining + drain
         pendingFrames = 0
         hasInput = false

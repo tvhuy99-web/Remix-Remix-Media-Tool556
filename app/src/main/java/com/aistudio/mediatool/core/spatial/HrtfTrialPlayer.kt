@@ -32,11 +32,40 @@ internal class HrtfTrialPlayer(context: Context) {
     private val app = context.applicationContext
     private companion object { val playbackMutex = Mutex() }
 
+    private fun mediaAttributes(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .apply {
+            if (Build.VERSION.SDK_INT >= 32) {
+                setIsContentSpatialized(true)
+                setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+            }
+        }.build()
+
     private fun isHeadphone(device: AudioDeviceInfo): Boolean {
         return when (device.type) {
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> true
+            AudioDeviceInfo.TYPE_USB_DEVICE ->
+                device.isSink && (device.channelCounts.isEmpty() || device.channelCounts.any { it >= 2 })
             else -> Build.VERSION.SDK_INT >= 31 && device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        }
+    }
+
+    /** Deduplicate dual-profile Bluetooth headsets exposing both A2DP and BLE Audio. */
+    private fun deduplicateHeadphones(devices: List<AudioDeviceInfo>): List<AudioDeviceInfo> {
+        if (devices.size <= 1 || Build.VERSION.SDK_INT < 31) return devices
+        val a2dpKeys = devices.filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }.mapNotNull { device ->
+            val addr = if (Build.VERSION.SDK_INT >= 28) device.address.takeIf { it.isNotBlank() } else null
+            val name = device.productName.toString().trim().takeIf { it.isNotBlank() }?.lowercase()
+            addr ?: name
+        }.toSet()
+        if (a2dpKeys.isEmpty()) return devices
+        return devices.filterNot { device ->
+            if (device.type != AudioDeviceInfo.TYPE_BLE_HEADSET) return@filterNot false
+            val addr = if (Build.VERSION.SDK_INT >= 28) device.address.takeIf { it.isNotBlank() } else null
+            val name = device.productName.toString().trim().takeIf { it.isNotBlank() }?.lowercase()
+            (addr != null && addr in a2dpKeys) || (name != null && name in a2dpKeys)
         }
     }
 
@@ -44,9 +73,17 @@ internal class HrtfTrialPlayer(context: Context) {
     data class RouteSnapshot(val id: Int, val type: Int, val mediaVolume: Int, val productName: String = "")
 
     private fun route(manager: AudioManager): Pair<AudioDeviceInfo, RouteSnapshot> {
-        val headphones = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isHeadphone)
+        val active = if (Build.VERSION.SDK_INT >= 33) {
+            runCatching { deduplicateHeadphones(manager.getAudioDevicesForAttributes(mediaAttributes()).filter(::isHeadphone)) }
+                .getOrDefault(emptyList())
+        } else emptyList()
+        val headphones = if (active.size == 1) active
+            else deduplicateHeadphones(manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isHeadphone))
+        require(headphones.isNotEmpty()) {
+            "Hãy kết nối tai nghe stereo để kiểm tra."
+        }
         require(headphones.size == 1) {
-            "Hãy kết nối đúng một tai nghe stereo để kiểm tra."
+            "Đang có nhiều tai nghe kết nối; hãy chỉ kết nối một tai nghe stereo để kiểm tra."
         }
         val device = headphones.single()
         return device to RouteSnapshot(device.id, device.type, manager.getStreamVolume(AudioManager.STREAM_MUSIC), device.productName.toString().trim().take(100))
@@ -68,22 +105,17 @@ internal class HrtfTrialPlayer(context: Context) {
             check(expectedRoute == null || expectedRoute == initialRoute) {
                 "Tai nghe hoặc âm lượng đã thay đổi. Hãy khởi động lại hiệu chuẩn."
             }
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .apply {
-                    if (Build.VERSION.SDK_INT >= 32) {
-                        setIsContentSpatialized(true)
-                        setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
-                    }
-                }.build()
+            val attrs = mediaAttributes()
             val focusLost = AtomicBoolean(false)
+            // Ignore AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK (-3) so TalkBack speech
+            // announcements do not falsely abort short listening trials.
             val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-                if (change < 0) focusLost.set(true)
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    focusLost.set(true)
+                }
             }
             val request = if (Build.VERSION.SDK_INT >= 26) AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(attrs)
-                .setWillPauseWhenDucked(true)
                 .setOnAudioFocusChangeListener(focusListener, Handler(Looper.getMainLooper()))
                 .build() else null
             var focused = false

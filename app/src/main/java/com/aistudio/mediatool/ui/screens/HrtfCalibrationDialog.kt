@@ -72,14 +72,17 @@ internal fun HrtfCalibrationDialog(
     val currentEntry = entries.firstOrNull { it.path == currentPath }
     val legacy = HrtfSelection.isFile(currentPath) && currentEntry == null
     val reference = currentEntry?.id
+    // Default to at most 4 SOFA candidates (+ default) to keep session length manageable
+    // while still allowing the user to expand up to 8 SOFAs explicitly.
     var selected by remember(entries, reference) {
-        mutableStateOf((listOfNotNull(reference) + entries.map { it.id }).distinct().take(8).toSet())
+        mutableStateOf((listOfNotNull(reference) + entries.map { it.id }).distinct().take(4).toSet())
     }
     var route by remember { mutableStateOf<HrtfTrialPlayer.RouteSnapshot?>(null) }
     var checkedLeft by remember { mutableStateOf(false) }
     var checkedRight by remember { mutableStateOf(false) }
     var channelsConfirmed by remember { mutableStateOf(false) }
     var session by remember { mutableStateOf<HrtfCalibrationSession?>(null) }
+    var sessionTotal by remember { mutableStateOf(0) }
     // Session is mutable, so publish a revision after every transition.
     var revision by remember { mutableStateOf(0) }
     var loadedGroup by remember { mutableStateOf(-1) }
@@ -100,6 +103,7 @@ internal fun HrtfCalibrationDialog(
     fun resetAnswers() { answerIndex = -1; outside = 0; naturalness = 0 }
     fun reset() {
         session = null
+        sessionTotal = 0
         revision++
         route = null
         checkedLeft = false
@@ -154,7 +158,7 @@ internal fun HrtfCalibrationDialog(
     fun checkChannel(left: Boolean) {
         channelsConfirmed = false
         if (left) checkedLeft = false else checkedRight = false
-        perform("Đang chuẩn bị kiểm tra kênh…") {
+        perform("") {
             onPreviewStart()
             val snapshot = player.captureRoute()
             if (route != snapshot) {
@@ -162,6 +166,7 @@ internal fun HrtfCalibrationDialog(
                 checkedRight = false
                 route = snapshot
             }
+            status = ""
             player.play(HrtfTrialSignals.channelCheck(left), snapshot)
             if (left) checkedLeft = true else checkedRight = true
             status = "Đã phát hết mẫu kiểm tra kênh."
@@ -177,6 +182,7 @@ internal fun HrtfCalibrationDialog(
             onPreviewStart()
             if (profileName.isBlank()) profileName = calibratedRoute.productName.ifBlank { "Tai nghe" }.take(80)
             session = HrtfCalibrationSession(ids, reference, Random.nextInt())
+            sessionTotal = ids.size * 4 + minOf(ids.size, 4) * 4 + 12
             clips = emptyList()
             loadedGroup = -1
             resetAnswers()
@@ -202,10 +208,12 @@ internal fun HrtfCalibrationDialog(
         val trialIndex = active.currentIndex
         val calibratedRoute = route ?: return
         if (restartRequired) return
+        val needsRender = loadedGroup != group.number
         active.invalidatePlayback()
         resetAnswers()
         revision++
-        perform("Đang chuẩn bị mẫu ẩn danh…") {
+        // Avoid triggering a TalkBack liveRegion announcement when the clip is already ready to play.
+        perform(if (needsRender) "Đang chuẩn bị mẫu ẩn danh…" else "") {
             requireSameRoute(calibratedRoute)
             onPreviewStart()
             if (loadedGroup != group.number) {
@@ -257,7 +265,9 @@ internal fun HrtfCalibrationDialog(
         if (active != null) confirmExit = true else onDismiss()
     }
 
-    val total = (selected.size + 1) * 4 + minOf(selected.size + 1, 4) * 4 + 12
+    val previewTotal = (selected.size + 1) * 4 + minOf(selected.size + 1, 4) * 4 + 12
+    val total = if (active != null && sessionTotal > 0) sessionTotal else previewTotal
+    val estimatedMinutes = (total * 8 + 59) / 60
     val stageLabel = when (state) {
         HrtfCalibrationSession.Stage.SCREEN -> "1/3 · Sàng lọc"
         HrtfCalibrationSession.Stage.REFINE -> "2/3 · Chọn ứng viên"
@@ -310,7 +320,7 @@ internal fun HrtfCalibrationDialog(
                         Checkbox(checked = channelsConfirmed, onCheckedChange = null, enabled = !busy && checkedLeft && checkedRight)
                         Text("Tôi nghe đúng hai kênh, âm lượng dễ chịu.")
                     }
-                    Text("Ứng viên: ${selected.size + 1} · $total mẫu", style = MaterialTheme.typography.titleMedium)
+                    Text("Ứng viên: ${selected.size + 1} · $total mẫu (~$estimatedMinutes phút)", style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { showCandidates = !showCandidates }, enabled = !busy) {
                         Text(if (showCandidates) "Thu gọn" else "Chọn HRTF tham gia")
                     }

@@ -575,6 +575,25 @@ fun SpatialSoundstageScreen(
     }
 
     var showHrtfLibrary by remember { mutableStateOf(false) }
+    var activeHrtfLabel by remember { mutableStateOf("Mặc định") }
+    LaunchedEffect(config.customSofaPath, showHrtfLibrary) {
+        val currentPath = config.customSofaPath
+        activeHrtfLabel = when {
+            currentPath == null -> "Mặc định"
+            currentPath == HrtfSelection.STEAM_DEFAULT -> {
+                val snap = runCatching { HrtfProfileStore(context).load() }.getOrNull()
+                val selectedProfile = snap?.profiles?.firstOrNull { it.id == snap.selectedId && it.sofaId == null }
+                selectedProfile?.name ?: "Steam Audio Default"
+            }
+            else -> {
+                val entries = runCatching { HrtfLibrary(context).list() }.getOrDefault(emptyList())
+                val entry = entries.firstOrNull { it.path == currentPath }
+                val snap = runCatching { HrtfProfileStore(context).load() }.getOrNull()
+                val selectedProfile = snap?.profiles?.firstOrNull { it.id == snap.selectedId && entry != null && it.sofaId == entry.id }
+                selectedProfile?.name ?: entry?.name ?: File(currentPath).nameWithoutExtension.ifBlank { "SOFA" }
+            }
+        }
+    }
     val exportPresetLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
@@ -772,7 +791,7 @@ fun SpatialSoundstageScreen(
                             enabled = !isSeparating && !isExporting && !isLoadingSpeakers,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("HRTF cá nhân")
+                            Text("HRTF cá nhân · $activeHrtfLabel")
                         }
                     }
 

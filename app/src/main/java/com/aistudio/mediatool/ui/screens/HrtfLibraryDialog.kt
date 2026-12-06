@@ -29,23 +29,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.aistudio.mediatool.core.spatial.HrtfCatalog
-import com.aistudio.mediatool.core.spatial.HrtfLibrary
-import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
-import com.aistudio.mediatool.core.spatial.HrtfSelection
-import com.aistudio.mediatool.core.spatial.HrtfDirection
-import com.aistudio.mediatool.core.spatial.HrtfStimulus
-import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
-import com.aistudio.mediatool.core.spatial.HrtfTrialEngine
-import com.aistudio.mediatool.core.spatial.HrtfTrialPlayer
-import com.aistudio.mediatool.core.spatial.HrtfTrialSignals
-import com.aistudio.mediatool.ui.components.CompactDropdown
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.aistudio.mediatool.core.spatial.HrtfCatalog
+import com.aistudio.mediatool.core.spatial.HrtfDirection
+import com.aistudio.mediatool.core.spatial.HrtfLibrary
+import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
+import com.aistudio.mediatool.core.spatial.HrtfProfileStore
+import com.aistudio.mediatool.core.spatial.HrtfSelection
+import com.aistudio.mediatool.core.spatial.HrtfStimulus
+import com.aistudio.mediatool.core.spatial.HrtfTrialEngine
+import com.aistudio.mediatool.core.spatial.HrtfTrialPlayer
+import com.aistudio.mediatool.core.spatial.HrtfTrialSignals
+import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
+import com.aistudio.mediatool.ui.components.CompactDropdown
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -61,16 +64,20 @@ internal fun HrtfLibraryDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val library = remember(context.applicationContext) { HrtfLibrary(context.applicationContext) }
+    val app = context.applicationContext
+    val library = remember(app) { HrtfLibrary(app) }
+    val profileStore = remember(app) { HrtfProfileStore(app) }
     val scope = rememberCoroutineScope()
-    val trialEngine = remember(context.applicationContext) { HrtfTrialEngine(context.applicationContext) }
-    val trialPlayer = remember(context.applicationContext) { HrtfTrialPlayer(context.applicationContext) }
+    val trialEngine = remember(app) { HrtfTrialEngine(app) }
+    val trialPlayer = remember(app) { HrtfTrialPlayer(app) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var entries by remember { mutableStateOf<List<HrtfLibraryEntry>>(emptyList()) }
+    var referencedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busy by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("Đang đọc thư viện HRTF…") }
     var showCatalog by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<HrtfLibraryEntry?>(null) }
+    var confirmDelete by remember { mutableStateOf<HrtfLibraryEntry?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     val progress = remember { MutableStateFlow(0L) }
     val received by progress.collectAsState()
@@ -80,6 +87,14 @@ internal fun HrtfLibraryDialog(
     var comparisonName by remember { mutableStateOf("") }
     var comparison by remember { mutableStateOf<Pair<HrtfTrialEngine.Clip, HrtfTrialEngine.Clip>?>(null) }
     fun spec() = HrtfTrialSpec(HrtfDirection.standard[directionIndex], HrtfStimulus.entries[stimulusIndex])
+
+    suspend fun refreshState() {
+        entries = library.list()
+        val snap = runCatching { profileStore.load() }.getOrNull()
+        referencedIds = snap?.profiles.orEmpty()
+            .flatMap { listOfNotNull(it.sofaId, it.referenceId, it.finalistId) }
+            .toSet()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -91,7 +106,7 @@ internal fun HrtfLibraryDialog(
 
     LaunchedEffect(library) {
         try {
-            entries = library.list()
+            refreshState()
             status = ""
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -108,7 +123,7 @@ internal fun HrtfLibraryDialog(
         job = scope.launch {
             try {
                 action()
-                entries = library.list()
+                refreshState()
             } catch (cancelled: CancellationException) {
                 status = "Đã hủy. HRTF đang sử dụng không thay đổi."
                 throw cancelled
@@ -124,10 +139,11 @@ internal fun HrtfLibraryDialog(
     }
 
     fun playTrial(label: String, data: suspend () -> FloatArray) {
-        perform("Đang chuẩn bị $label…") {
+        perform("") {
             onPreviewStart()
             val samples = data()
-            status = "Đang phát $label…"
+            // Keep liveRegion silent while audio plays so TalkBack does not talk over the trial.
+            status = ""
             trialPlayer.play(samples)
             status = "Đã phát hết $label. Bạn có thể nghe lại."
         }
@@ -156,198 +172,208 @@ internal fun HrtfLibraryDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("Thư viện HRTF") },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Chọn HRTF đã kiểm tra hoặc nhập dữ liệu SOFA của bạn.")
-                if (busy) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if (received > 0) Text("Đã đọc ${received / 1024} KiB — sau đó kiểm tra bằng Steam Audio.")
+    fun closeLibrary() {
+        if (busy && job?.isActive == true) {
+            job?.cancel()
+            status = "Đang hủy thao tác…"
+        } else if (!busy) {
+            onDismiss()
+        }
+    }
+
+    HrtfFullScreen(
+        title = "Thư viện HRTF",
+        onClose = ::closeLibrary,
+        closeLabel = if (busy && job?.isActive == true) "Hủy" else "Đóng",
+    ) {
+        if (busy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (received > 0) Text("Đã đọc ${received / 1024} KiB — sau đó kiểm tra bằng Steam Audio.")
+        }
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Chọn HRTF đã kiểm tra hoặc nhập dữ liệu SOFA của bạn.")
+            if (status.isNotBlank()) Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            OutlinedButton(
+                onClick = { showPreview = !showPreview; if (!showPreview) comparison = null },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (showPreview) "Thu gọn nghe thử định vị" else "Nghe thử định vị HRTF") }
+            if (showPreview) {
+                Text("Đeo tai nghe stereo, hạ âm lượng hệ thống trước khi phát. Nên dùng tai nghe có dây, tắt EQ và hiệu ứng không gian của thiết bị. Giữ đầu cố định.")
+                Text("Âm thử khô 48 kHz Float32, không vang phòng hoặc EQ của ứng dụng. Đây là nghe thử có chỉ dẫn, chưa phải bài kiểm tra ẩn danh.")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = !busy, modifier = Modifier.weight(1f),
+                        onClick = { playTrial("kênh trái") { HrtfTrialSignals.channelCheck(true) } },
+                    ) { Text("Kênh trái") }
+                    OutlinedButton(
+                        enabled = !busy, modifier = Modifier.weight(1f),
+                        onClick = { playTrial("kênh phải") { HrtfTrialSignals.channelCheck(false) } },
+                    ) { Text("Kênh phải") }
                 }
-                if (status.isNotBlank()) Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                OutlinedButton(
-                    onClick = { showPreview = !showPreview; if (!showPreview) comparison = null },
-                    enabled = !busy,
+                CompactDropdown(
+                    label = "Hướng nghe thử",
+                    values = HrtfDirection.standard.map { it.label },
+                    selectedIndex = directionIndex,
+                    onSelected = { if (!busy) { directionIndex = it; comparison = null } },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (showPreview) "Thu gọn nghe thử định vị" else "Nghe thử định vị HRTF") }
-                if (showPreview) {
-                    Text("Đeo tai nghe stereo, hạ âm lượng hệ thống trước khi phát. Nên dùng tai nghe có dây, tắt EQ và hiệu ứng không gian của thiết bị. Giữ đầu cố định.")
-                    Text("Âm thử khô 48 kHz Float32, không vang phòng hoặc EQ của ứng dụng. Đây là nghe thử có chỉ dẫn, chưa phải bài kiểm tra ẩn danh.")
+                )
+                CompactDropdown(
+                    label = "Tín hiệu nghe thử",
+                    values = HrtfStimulus.entries.map { it.label },
+                    selectedIndex = stimulusIndex,
+                    onSelected = { if (!busy) { stimulusIndex = it; comparison = null } },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        val trial = spec()
+                        playTrial("Steam Audio Default") { trialEngine.prepare(null, listOf(trial)).single().stereo }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Nghe thử Steam Audio Default") }
+                comparison?.let { pair ->
+                    Text("A/B đã cân bằng RMS: A = Steam Audio Default, B = $comparisonName")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             enabled = !busy, modifier = Modifier.weight(1f),
-                            onClick = { playTrial("kênh trái") { HrtfTrialSignals.channelCheck(true) } },
-                        ) { Text("Kênh trái") }
+                            onClick = { playTrial("mẫu A") { pair.first.stereo } },
+                        ) { Text("Phát A") }
                         OutlinedButton(
                             enabled = !busy, modifier = Modifier.weight(1f),
-                            onClick = { playTrial("kênh phải") { HrtfTrialSignals.channelCheck(false) } },
-                        ) { Text("Kênh phải") }
+                            onClick = { playTrial("mẫu B") { pair.second.stereo } },
+                        ) { Text("Phát B") }
                     }
-                    CompactDropdown(
-                        label = "Hướng nghe thử",
-                        values = HrtfDirection.standard.map { it.label },
-                        selectedIndex = directionIndex,
-                        onSelected = { if (!busy) { directionIndex = it; comparison = null } },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    CompactDropdown(
-                        label = "Tín hiệu nghe thử",
-                        values = HrtfStimulus.entries.map { it.label },
-                        selectedIndex = stimulusIndex,
-                        onSelected = { if (!busy) { stimulusIndex = it; comparison = null } },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                }
+                Text("Để so sánh A/B, chọn nút Chuẩn bị A/B bên dưới HRTF đã lưu. Mỗi mẫu chỉ phát khi bạn nhấn nút; không đổi HRTF đang dùng.")
+            }
+
+            Text("Mặc định", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+            OutlinedButton(
+                onClick = { perform("Đang áp dụng…") { onSelect(null) } },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (currentPath == null) "HRTF mặc định của engine (đang dùng)" else "Dùng HRTF mặc định của engine")
+            }
+            OutlinedButton(onClick = { perform("Đang áp dụng…") { onSelect(HrtfSelection.STEAM_DEFAULT) } },
+                enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (currentPath == HrtfSelection.STEAM_DEFAULT) "Steam Audio Default (đang chọn)" else "Steam Audio Default")
+            }
+            if (currentPath != null && HrtfSelection.isFile(currentPath) && entries.none { it.path == currentPath }) {
+                Text("HRTF hiện tại ngoài thư viện: ${File(currentPath).name}")
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        perform("Đang kiểm tra HRTF hiện tại…") {
+                            library.importLegacy(File(currentPath)) { progress.value = it }
+                            status = "Đã lưu bản sao đã kiểm tra. HRTF đang dùng chưa thay đổi."
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Lưu HRTF hiện tại vào thư viện") }
+            }
+
+            Text("HRTF đã lưu (${entries.size})", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+            if (entries.isEmpty()) Text("Chưa có SOFA đã được xác minh.")
+            for (entry in entries) {
+                val activeEntry = entry.path == currentPath
+                Text(entry.name, style = MaterialTheme.typography.bodyLarge)
+                Text("${entry.bytes / 1024} KiB · ${if (entry.validatorVersion == com.aistudio.mediatool.core.spatial.SofaNativeProbe.VERSION) "Đã kiểm tra SDK" else "Cần kiểm tra lại"}")
+                if (entry.license != null) Text(entry.license)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = !busy,
+                        onClick = {
+                            perform("Đang kiểm tra tính toàn vẹn…") {
+                                val verified = library.verifyForUse(entry.id)
+                                onSelect(verified.path)
+                            }
+                        },
+                        modifier = Modifier.weight(1f).semantics {
+                            contentDescription = if (activeEntry) "Đang dùng ${entry.name}" else "Áp dụng ${entry.name}"
+                        },
+                    ) { Text(if (activeEntry) "Đang dùng" else "Áp dụng") }
+                    TextButton(
+                        onClick = { details = entry },
+                        enabled = !busy,
+                        modifier = Modifier.semantics { contentDescription = "Chi tiết ${entry.name}" },
+                    ) { Text("Chi tiết") }
+                }
+                if (showPreview) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             val trial = spec()
-                            playTrial("Steam Audio Default") { trialEngine.prepare(null, listOf(trial)).single().stereo }
+                            playTrial(entry.name) { trialEngine.prepare(entry.id, listOf(trial)).single().stereo }
                         },
+                    ) { Text("Nghe thử ${entry.name}") }
+                    OutlinedButton(
+                        enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Nghe thử Steam Audio Default") }
-                    comparison?.let { pair ->
-                        Text("A/B đã cân bằng RMS: A = Steam Audio Default, B = $comparisonName")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                enabled = !busy, modifier = Modifier.weight(1f),
-                                onClick = { playTrial("mẫu A") { pair.first.stereo } },
-                            ) { Text("Phát A") }
-                            OutlinedButton(
-                                enabled = !busy, modifier = Modifier.weight(1f),
-                                onClick = { playTrial("mẫu B") { pair.second.stereo } },
-                            ) { Text("Phát B") }
-                        }
-                    }
-                    Text("Để so sánh A/B, chọn nút Chuẩn bị A/B bên dưới HRTF đã lưu. Mỗi mẫu chỉ phát khi bạn nhấn nút; không đổi HRTF đang dùng.")
+                        onClick = {
+                            val trial = spec()
+                            comparison = null
+                            perform("Đang chuẩn bị cặp A/B…") {
+                                val pair = trialEngine.preparePair(null, entry.id, trial)
+                                comparisonName = entry.name
+                                comparison = pair
+                                status = "Đã chuẩn bị A/B với cùng hướng và mức RMS. Dùng nút Phát A/B ở phần nghe thử."
+                            }
+                        },
+                    ) { Text("Chuẩn bị A/B — ${entry.name}") }
                 }
+            }
 
-                Text("Mặc định", style = MaterialTheme.typography.titleSmall)
-                OutlinedButton(
-                    onClick = { perform("Đang áp dụng…") { onSelect(null) } },
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(if (currentPath == null) "HRTF mặc định của engine (đang dùng)" else "Dùng HRTF mặc định của engine")
-                }
-                OutlinedButton(onClick = { perform("Đang áp dụng…") { onSelect(HrtfSelection.STEAM_DEFAULT) } },
-                    enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (currentPath == HrtfSelection.STEAM_DEFAULT) "Steam Audio Default (đang chọn)" else "Steam Audio Default")
-                }
-                if (currentPath != null && HrtfSelection.isFile(currentPath) && entries.none { it.path == currentPath }) {
-                    Text("HRTF hiện tại ngoài thư viện: ${File(currentPath).name}")
+            OutlinedButton(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Nhập tệp SOFA (tối đa 16 tệp/lượt)") }
+
+            OutlinedButton(
+                onClick = { showCatalog = !showCatalog },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !busy,
+            ) { Text(if (showCatalog) "Thu gọn danh mục SADIE II" else "Tải HRTF đo thực tế — SADIE II (8 bộ)") }
+
+            if (showCatalog) {
+                Text(HrtfCatalog.CREDIT)
+                Text("Giấy phép Apache 2.0. Dữ liệu 48 kHz, HRIR 256 mẫu theo tên tệp nguồn; mỗi tệp phải được kiểm tra trên thiết bị trước khi sử dụng. Không tự động tải tất cả.")
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.SOURCE_URL))) }
+                }) { Text("Nguồn và giấy phép SADIE II") }
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.LICENSE_URL))) }
+                }) { Text("Đọc Apache License 2.0") }
+                for (candidate in HrtfCatalog.candidates) {
+                    val installed = entries.any { it.catalogId == candidate.id }
                     OutlinedButton(
                         enabled = !busy,
                         onClick = {
-                            perform("Đang kiểm tra HRTF hiện tại…") {
-                                library.importLegacy(File(currentPath)) { progress.value = it }
-                                status = "Đã lưu bản sao đã kiểm tra. HRTF đang dùng chưa thay đổi."
+                            perform("Đang tải và kiểm tra ${candidate.name}…") {
+                                library.download(candidate) { progress.value = it }
+                                status = "Đã xác minh ${candidate.name}. Hãy chọn Áp dụng nếu muốn sử dụng."
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Lưu HRTF hiện tại vào thư viện") }
-                }
-
-                Text("HRTF đã lưu (${entries.size})", style = MaterialTheme.typography.titleSmall)
-                if (entries.isEmpty()) Text("Chưa có SOFA đã được xác minh.")
-                for (entry in entries) {
-                    Text(entry.name, style = MaterialTheme.typography.bodyLarge)
-                    Text("${entry.bytes / 1024} KiB · ${if (entry.validatorVersion == com.aistudio.mediatool.core.spatial.SofaNativeProbe.VERSION) "Đã kiểm tra SDK" else "Cần kiểm tra lại"}")
-                    if (entry.license != null) Text(entry.license)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            enabled = !busy,
-                            onClick = {
-                                perform("Đang kiểm tra tính toàn vẹn…") {
-                                    val verified = library.verifyForUse(entry.id)
-                                    onSelect(verified.path)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) { Text(if (entry.path == currentPath) "Đang dùng" else "Áp dụng") }
-                        TextButton(onClick = { details = entry }, enabled = !busy) { Text("Chi tiết") }
-                    }
-                    if (showPreview) {
-                        OutlinedButton(
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val trial = spec()
-                                playTrial(entry.name) { trialEngine.prepare(entry.id, listOf(trial)).single().stereo }
-                            },
-                        ) { Text("Nghe thử ${entry.name}") }
-                        OutlinedButton(
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val trial = spec()
-                                comparison = null
-                                perform("Đang chuẩn bị cặp A/B…") {
-                                    val pair = trialEngine.preparePair(null, entry.id, trial)
-                                    comparisonName = entry.name
-                                    comparison = pair
-                                    status = "Đã chuẩn bị A/B với cùng hướng và mức RMS. Dùng nút Phát A/B ở phần nghe thử."
-                                }
-                            },
-                        ) { Text("Chuẩn bị A/B — ${entry.name}") }
+                    ) {
+                        Text("${candidate.code} · ${candidate.name} · " +
+                            if (installed) "Kiểm tra lại" else "Tải ~${candidate.approximateMiB} MiB")
                     }
                 }
-
-                OutlinedButton(
-                    onClick = { picker.launch(arrayOf("*/*")) },
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Nhập tệp SOFA (tối đa 16 tệp/lượt)") }
-
-                OutlinedButton(
-                    onClick = { showCatalog = !showCatalog },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy,
-                ) { Text(if (showCatalog) "Thu gọn danh mục SADIE II" else "Tải HRTF đo thực tế — SADIE II (8 bộ)") }
-
-                if (showCatalog) {
-                    Text(HrtfCatalog.CREDIT)
-                    Text("Giấy phép Apache 2.0. Dữ liệu 48 kHz, HRIR 256 mẫu theo tên tệp nguồn; mỗi tệp phải được kiểm tra trên thiết bị trước khi sử dụng. Không tự động tải tất cả.")
-                    TextButton(onClick = {
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.SOURCE_URL))) }
-                    }) { Text("Nguồn và giấy phép SADIE II") }
-                    TextButton(onClick = {
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.LICENSE_URL))) }
-                    }) { Text("Đọc Apache License 2.0") }
-                    for (candidate in HrtfCatalog.candidates) {
-                        val installed = entries.any { it.catalogId == candidate.id }
-                        OutlinedButton(
-                            enabled = !busy,
-                            onClick = {
-                                perform("Đang tải và kiểm tra ${candidate.name}…") {
-                                    library.download(candidate) { progress.value = it }
-                                    status = "Đã xác minh ${candidate.name}. Hãy chọn Áp dụng nếu muốn sử dụng."
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("${candidate.code} · ${candidate.name} · " +
-                                if (installed) "Kiểm tra lại" else "Tải ~${candidate.approximateMiB} MiB")
-                        }
-                    }
-                }
-                Text("BRIR đo thực tế không được chồng thêm HRTF. Các bộ SOFA cũ vẫn được giữ để tránh làm mất tài nguyên của phiên phát và preset.")
             }
-        },
-        confirmButton = {
-            if (busy && job?.isActive == true) {
-                TextButton(onClick = { job?.cancel(); status = "Đang hủy thao tác…" }) { Text("Hủy thao tác") }
-            } else {
-                TextButton(onClick = onDismiss, enabled = !busy) { Text("Đóng") }
-            }
-        },
-    )
+            Text("BRIR đo thực tế không được chồng thêm HRTF. Các bộ SOFA đang dùng hoặc có hồ sơ tham chiếu được bảo vệ khỏi xóa.")
+        }
+    }
 
     details?.let { entry ->
+        val inUse = entry.path == currentPath || entry.id in referencedIds
         AlertDialog(
             onDismissRequest = { details = null },
             title = { Text(entry.name) },
@@ -364,9 +390,45 @@ internal fun HrtfLibraryDialog(
                     entry.license?.let { Text("Giấy phép: $it") }
                     entry.sourceUrl?.let { Text("Nguồn: $it") }
                     Text("Đạt kiểm tra tương thích SDK không có nghĩa đây là HRTF phù hợp nhất với đôi tai của bạn.")
+                    if (inUse) {
+                        Text(
+                            "Tệp này đang được áp dụng hoặc có hồ sơ HRTF tham chiếu nên không thể xóa.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             },
+            dismissButton = if (!inUse && !busy) {
+                {
+                    TextButton(onClick = { details = null; confirmDelete = entry }) {
+                        Text("Xóa tệp SOFA", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            } else null,
             confirmButton = { TextButton(onClick = { details = null }) { Text("Đóng") } },
+        )
+    }
+
+    confirmDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Xóa tệp SOFA?") },
+            text = { Text("Xóa ${entry.name} khỏi thư viện để giải phóng ${entry.bytes / 1024} KiB. Bạn có thể nhập hoặc tải lại bất cứ lúc nào.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = entry
+                    confirmDelete = null
+                    perform("Đang xóa tệp SOFA…") {
+                        check(target.path != currentPath && target.id !in referencedIds) {
+                            "Không thể xóa HRTF đang dùng hoặc còn hồ sơ tham chiếu."
+                        }
+                        library.delete(target.id)
+                        status = "Đã xóa ${target.name} khỏi thư viện."
+                    }
+                }) { Text("Xóa", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Hủy") } },
         )
     }
 }

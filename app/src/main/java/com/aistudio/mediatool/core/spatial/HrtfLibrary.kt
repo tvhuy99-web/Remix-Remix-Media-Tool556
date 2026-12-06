@@ -46,6 +46,7 @@ internal class HrtfLibrary(context: Context) {
         val mutex = Mutex()
         const val MAX_LIBRARY_BYTES = 512L * 1024 * 1024
         const val MAX_ENTRIES = 64
+        const val MAX_REDIRECTS = 2
     }
 
     private fun dataFile(id: String): File {
@@ -126,6 +127,38 @@ internal class HrtfLibrary(context: Context) {
             }
         }
 
+    /** Open an HTTPS connection following at most MAX_REDIRECTS strictly within the same host. */
+    private fun openSameHostHttps(initialUrl: URL): HttpURLConnection {
+        val allowedHost = initialUrl.host.lowercase()
+        var current = initialUrl
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            require(current.protocol.equals("https", ignoreCase = true) && current.host.lowercase() == allowedHost) {
+                "Chuyển hướng tải HRTF không hợp lệ."
+            }
+            val connection = current.openConnection() as HttpURLConnection
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 20_000
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("Accept-Encoding", "identity")
+            val code = connection.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                require(hop < MAX_REDIRECTS && !location.isNullOrBlank()) {
+                    "Máy chủ HRTF chuyển hướng quá nhiều lần (HTTP $code)."
+                }
+                current = URL(current, location)
+                return@repeat
+            }
+            if (code != 200) {
+                connection.disconnect()
+                throw IllegalArgumentException("Máy chủ HRTF trả HTTP $code.")
+            }
+            return connection
+        }
+        error("Không kết nối được tới máy chủ HRTF.")
+    }
+
     /** HTTPS from the fixed catalog only. No silent replacement or auto-selection. */
     suspend fun download(candidate: HrtfCatalog.Candidate, onProgress: (Long) -> Unit = {}): HrtfLibraryEntry =
         withContext(Dispatchers.IO) {
@@ -134,13 +167,8 @@ internal class HrtfLibrary(context: Context) {
                 prepareDir()
                 listLocked().firstOrNull { it.catalogId == candidate.id && bytesMatch(dataFile(it.id), it.id) }
                     ?.let { return@withLock verifyLocked(it.id) }
-                val connection = URL(candidate.url).openConnection() as HttpURLConnection
+                val connection = openSameHostHttps(URL(candidate.url))
                 try {
-                    connection.connectTimeout = 15_000
-                    connection.readTimeout = 20_000
-                    connection.instanceFollowRedirects = false
-                    connection.setRequestProperty("Accept-Encoding", "identity")
-                    require(connection.responseCode == 200) { "Máy chủ HRTF trả HTTP ${connection.responseCode}." }
                     val size = connection.contentLengthLong.takeIf { it >= 0L }
                     size?.let(SofaFileChecks::requireSize)
                     connection.inputStream.use {
@@ -149,6 +177,21 @@ internal class HrtfLibrary(context: Context) {
                 } finally { connection.disconnect() }
             }
         }
+
+    /**
+     * Explicit manual removal of an unreferenced library entry. Callers must
+     * ensure the entry is neither currently active nor referenced by any profile.
+     */
+    suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            require(SofaFileChecks.isId(id))
+            prepareDir()
+            val data = dataFile(id)
+            val removed = !data.exists() || data.delete()
+            recordFile(id).delete()
+            removed
+        }
+    }
 
     private suspend fun ingest(
         input: InputStream, name: String, expectedBytes: Long?, candidate: HrtfCatalog.Candidate?,
@@ -198,7 +241,7 @@ internal class HrtfLibrary(context: Context) {
             val storedBytes = dir.listFiles().orEmpty().filter { it.name.endsWith(".sofa") }.sumOf { it.length() }
             val destination = dataFile(id)
             require(storedBytes - (if (destination.exists()) destination.length() else 0L) + count <= MAX_LIBRARY_BYTES) {
-                "Thư viện đã đạt ngân sách 512 MiB; không tự xóa HRTF đang dùng."
+                "Thư viện đã đạt ngân sách 512 MiB; hãy xóa bớt HRTF không dùng trong Chi tiết."
             }
             // Validate the staged immutable bytes before publishing the profile.
             SofaNativeProbe.validate(app, part)

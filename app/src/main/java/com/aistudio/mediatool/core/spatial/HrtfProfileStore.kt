@@ -55,8 +55,8 @@ internal data class HrtfProfile(
     companion object {
         fun fromResult(name: String, route: HrtfTrialPlayer.RouteSnapshot,
                        result: HrtfCalibrationSession.Result, previous: HrtfProfile? = null,
-                       now: Long = System.currentTimeMillis()): HrtfProfile = HrtfProfile(
-            id = previous?.id ?: UUID.randomUUID().toString(),
+                       now: Long = System.currentTimeMillis(), newId: String = UUID.randomUUID().toString()): HrtfProfile = HrtfProfile(
+            id = previous?.id ?: newId,
             name = name.trim(),
             headphoneType = route.type,
             headphoneName = route.productName.take(100),
@@ -93,8 +93,12 @@ internal class HrtfProfileStore internal constructor(private val file: File) {
 
     suspend fun save(profile: HrtfProfile, replacing: Boolean = false, select: Boolean = false): HrtfProfileSnapshot =
         change { state ->
-            val exists = state.profiles.any { it.id == profile.id }
-            require(exists == replacing) { "Hồ sơ đã thay đổi. Hãy mở lại danh sách." }
+            val existing = state.profiles.firstOrNull { it.id == profile.id }
+            val exists = existing != null
+            // A cancellation may arrive after AtomicFile committed. Repeating the
+            // same draft is idempotent (name may be corrected), not a duplicate.
+            val sameDraft = existing?.copy(name = profile.name) == profile
+            require(if (replacing) exists else !exists || sameDraft) { "Hồ sơ đã thay đổi. Hãy mở lại danh sách." }
             require(exists || state.profiles.size < MAX_PROFILES) { "Đã đạt giới hạn 64 hồ sơ." }
             // Recalibration does not silently change the current selection.
             state.copy(profiles = (state.profiles.filterNot { it.id == profile.id } + profile)

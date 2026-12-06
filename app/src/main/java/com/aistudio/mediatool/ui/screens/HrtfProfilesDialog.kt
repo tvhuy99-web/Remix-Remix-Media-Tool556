@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -54,11 +55,12 @@ import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private data class CalibrationLaunch(val previous: HrtfProfile?, val path: String?)
+private data class CalibrationLaunch(val previous: HrtfProfile?, val path: String?, val draftId: String = UUID.randomUUID().toString(), val startedAt: Long = System.currentTimeMillis())
 
 /** One entry point for profiles, calibration and the optional technical library. */
 @Composable
@@ -187,12 +189,10 @@ internal fun HrtfProfilesDialog(
         HrtfLibraryDialog(
             currentPath = currentPath,
             onSelect = { path ->
-                // Selecting a raw SOFA is not selection of a calibrated profile.
-                perform("Đang áp dụng…") {
-                    if (loaded) snapshot = store.select(null)
-                    onPreviewStart()
-                    onSelect(path)
-                }
+                // The library owns the busy state and cancellation until selection completes.
+                if (loaded) snapshot = store.select(null)
+                onPreviewStart()
+                onSelect(path)
             },
             onPreviewStart = onPreviewStart,
             onDismiss = { showLibrary = false },
@@ -207,7 +207,8 @@ internal fun HrtfProfilesDialog(
             initialName = launch.previous?.name,
             onPreviewStart = onPreviewStart,
             onSave = { name, calibratedRoute, result, use ->
-                val profile = HrtfProfile.fromResult(name, calibratedRoute, result, launch.previous)
+                val profile = HrtfProfile.fromResult(name, calibratedRoute, result, launch.previous,
+                    now = launch.startedAt, newId = launch.draftId)
                 val path = verifiedPath(profile.sofaId)
                 if (use) {
                     val actual = player.captureRoute()
@@ -271,10 +272,11 @@ internal fun HrtfProfilesDialog(
                                         Text(hrtfName(profile.sofaId), style = MaterialTheme.typography.bodyMedium)
                                         if (isSelected(profile)) Text("Đang chọn", color = MaterialTheme.colorScheme.primary)
                                     }
-                                    TextButton(onClick = { detailId = profile.id; status = "" }, enabled = !busy) { Text("Chi tiết") }
+                                    TextButton(onClick = { detailId = profile.id; status = "" }, enabled = !busy,
+                                        modifier = Modifier.semantics { contentDescription = "Chi tiết hồ sơ ${profile.name}" }) { Text("Chi tiết") }
                                 }
                                 if (!isSelected(profile)) OutlinedButton(onClick = { apply(profile) }, enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth()) { Text("Sử dụng") }
+                                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Sử dụng hồ sơ ${profile.name}" }) { Text("Sử dụng") }
                             }
                         }
                     }

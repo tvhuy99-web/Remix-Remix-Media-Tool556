@@ -55,7 +55,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun HrtfLibraryDialog(
     currentPath: String?,
-    onSelect: (String?) -> Unit,
+    onSelect: suspend (String?) -> Unit,
     onPreviewStart: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -227,7 +227,7 @@ internal fun HrtfLibraryDialog(
 
                 Text("Mặc định", style = MaterialTheme.typography.titleSmall)
                 OutlinedButton(
-                    onClick = { onSelect(null) },
+                    onClick = { perform("Đang áp dụng…") { onSelect(null) } },
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

@@ -36,7 +36,11 @@ class HrtfProfileStoreTest {
             assertFalse(a.matches(route.copy(productName = "Other")))
             val store = HrtfProfileStore(file)
             assertTrue(store.load().profiles.isEmpty())
-            store.save(a); store.save(b); store.select(a.id)
+            store.save(a, select = true)
+            store.save(a, select = true) // same draft retry must not create a duplicate
+            assertEquals(1, store.load().profiles.size)
+            assertEquals(a.id, store.load().selectedId)
+            store.save(b); store.select(a.id)
             val reloaded = HrtfProfileStore(file)
             assertEquals(a.id, reloaded.load().selectedId)
             assertEquals(setOf(a,b), reloaded.load().profiles.toSet())

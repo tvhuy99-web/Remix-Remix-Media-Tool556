@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.ui.screens
 
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -116,7 +118,10 @@ internal fun HrtfCalibrationDialog(
                 // silently resume a previously calibrated session.
                 if (session?.result == null) {
                     session?.invalidatePlayback()
-                    if (session != null) restartRequired = true
+                    if (session != null) {
+                        restartRequired = true
+                        status = "Phiên bị gián đoạn. Hãy kiểm tra lại từ đầu."
+                    }
                     revision++
                 }
             }
@@ -132,7 +137,7 @@ internal fun HrtfCalibrationDialog(
         job = scope.launch {
             try { action() }
             catch (cancelled: CancellationException) {
-                status = "Đã dừng âm thử; kết quả chưa được ghi."
+                status = if (session?.result != null) "Đã dừng thao tác. Kiểm tra hồ sơ đã lưu." else "Đã dừng âm thử."
                 throw cancelled
             } catch (error: LinkageError) {
                 status = "Không nạp được engine kiểm tra HRTF."
@@ -296,9 +301,12 @@ internal fun HrtfCalibrationDialog(
                             Text(if (checkedRight) "Tai phải ✓" else "Tai phải")
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = channelsConfirmed, onCheckedChange = { channelsConfirmed = it },
-                            enabled = !busy && checkedLeft && checkedRight)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                        value = channelsConfirmed, enabled = !busy && checkedLeft && checkedRight,
+                        role = Role.Checkbox, onValueChange = { channelsConfirmed = it }),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Checkbox(checked = channelsConfirmed, onCheckedChange = null, enabled = !busy && checkedLeft && checkedRight)
                         Text("Tôi nghe đúng hai kênh, âm lượng dễ chịu.")
                     }
                     Text("Ứng viên: ${selected.size + 1} · $total mẫu", style = MaterialTheme.typography.titleMedium)
@@ -309,11 +317,15 @@ internal fun HrtfCalibrationDialog(
                         Text("Mốc: ${name(reference)}")
                         Text("Mặc định luôn tham gia. Tối đa 8 SOFA.")
                         for (entry in entries) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(checked = entry.id in selected, onCheckedChange = { checked ->
+                            val enabled = !busy && entry.id != reference && (entry.id in selected || selected.size < 8)
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                                value = entry.id in selected, enabled = enabled, role = Role.Checkbox,
+                                onValueChange = { checked ->
                                     if (checked && selected.size < 8) selected = selected + entry.id
                                     else if (!checked && entry.id != reference) selected = selected - entry.id
-                                }, enabled = !busy && entry.id != reference && (entry.id in selected || selected.size < 8))
+                                }), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Checkbox(checked = entry.id in selected, onCheckedChange = null, enabled = enabled)
                                 Text(entry.name + if (entry.id == reference) " (mốc)" else "")
                             }
                         }
@@ -325,6 +337,8 @@ internal fun HrtfCalibrationDialog(
                     Text(if (result.decision.recommend) "HRTF được đề xuất" else "Giữ HRTF tham chiếu",
                         style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                     Text(name(chosen), style = MaterialTheme.typography.headlineSmall)
+                    if (chosen == null) Text("Mốc nghe thử là Steam Audio Default; OpenAL dùng bộ mặc định riêng.",
+                        style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("Tham chiếu")

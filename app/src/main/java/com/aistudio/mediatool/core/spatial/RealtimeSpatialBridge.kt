@@ -130,8 +130,9 @@ object RealtimeSpatialBridge {
             eqQs = eq.bands.map { it.q }.toFloatArray(),
             flushTail = flushTail,
         )
-        check(ok && outputPcm.isFile && outputPcm.length() > 0L) {
-            "Không thể render Không gian 3D ra tệp"
+        if (!ok || !outputPcm.isFile || outputPcm.length() == 0L || outputPcm.length() % 8L != 0L) {
+            outputPcm.delete()
+            error("Không thể render Không gian 3D ra tệp")
         }
     }
 
@@ -210,8 +211,9 @@ object RealtimeSpatialBridge {
             eqQs = eq.bands.map { it.q }.toFloatArray(),
             flushTail = flushTail,
         )
-        check(ok && outputPcm.isFile && outputPcm.length() > 0L) {
-            "Không thể render Không gian 3D Đa lớp ra tệp"
+        if (!ok || !outputPcm.isFile || outputPcm.length() == 0L || outputPcm.length() % 8L != 0L) {
+            outputPcm.delete()
+            error("Không thể render Không gian 3D Đa lớp ra tệp")
         }
     }
 

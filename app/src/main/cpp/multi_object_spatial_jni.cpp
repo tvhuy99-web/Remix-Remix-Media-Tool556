@@ -194,7 +194,8 @@ public:
                 }
                 sofaLoaded = true;
             } else {
-                __android_log_print(ANDROID_LOG_WARN, kTag, "SOFA HRTF load failed in multi-object mode, falling back to OpenAL Soft HRTF");
+                errorOut = "Requested HRTF load failed";
+                return false;
             }
         }
         if (!sofaLoaded) {
@@ -1144,10 +1145,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         inputs[static_cast<size_t>(i)].open(paths[static_cast<size_t>(i)], std::ios::binary | std::ios::ate);
         if (!inputs[static_cast<size_t>(i)]) return JNI_FALSE;
         const std::streampos sz = inputs[static_cast<size_t>(i)].tellg();
-        const int64_t frames = (sz > 0) ? (static_cast<int64_t>(sz) / kBytesPerStereoFrame) : 0;
+        if (sz <= std::streampos(0) || static_cast<int64_t>(sz) % kBytesPerStereoFrame != 0) return JNI_FALSE;
+        const int64_t frames = static_cast<int64_t>(sz) / kBytesPerStereoFrame;
         objTotalFrames[static_cast<size_t>(i)] = frames;
         if (frames > maxTotalFrames) maxTotalFrames = frames;
         inputs[static_cast<size_t>(i)].seekg(0, std::ios::beg);
+        if (!inputs[static_cast<size_t>(i)]) return JNI_FALSE;
     }
     if (maxTotalFrames <= 0) return JNI_FALSE;
 
@@ -1168,6 +1171,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         count -= skip;
         count = static_cast<int>(std::min<int64_t>(count, std::max<int64_t>(0, limit - writtenFrames)));
         if (count > 0) {
+            for (int i = 0; i < count * 2; ++i) {
+                if (!std::isfinite(samples[i]) || std::fabs(samples[i]) > 1.000001f) return false;
+            }
             outFile.write(reinterpret_cast<const char*>(samples),
                 static_cast<std::streamsize>(count) * 2 * sizeof(float));
             writtenFrames += count;
@@ -1192,6 +1198,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
                     if (!loops[uobj]) break;
                     inputs[uobj].clear();
                     inputs[uobj].seekg(0, std::ios::beg);
+                    if (!inputs[uobj]) return JNI_FALSE;
                     cur = 0;
                     objCursorFrames[uobj] = 0;
                 }
@@ -1200,8 +1207,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
                     reinterpret_cast<char*>(dst + static_cast<size_t>(filled) * 2u),
                     static_cast<std::streamsize>(want) * static_cast<std::streamsize>(kBytesPerStereoFrame)
                 );
-                const int got = static_cast<int>(inputs[uobj].gcount() / static_cast<std::streamsize>(kBytesPerStereoFrame));
-                if (got <= 0) break;
+                const auto bytesRead = inputs[uobj].gcount();
+                if (inputs[uobj].bad() || bytesRead != static_cast<std::streamsize>(want) * kBytesPerStereoFrame) return JNI_FALSE;
+                const int got = want;
+                for (int sample = 0; sample < got * 2; ++sample) {
+                    if (!std::isfinite(dst[filled * 2 + sample])) return JNI_FALSE;
+                }
                 filled += got;
                 objCursorFrames[uobj] = cur + got;
             }

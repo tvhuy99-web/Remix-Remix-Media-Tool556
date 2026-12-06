@@ -470,17 +470,17 @@ object BrirAssetStore {
     fun resolveBrirPath(context: Context, config: SoundstageConfig): String? {
         val v = config.normalized()
         if (v.mode != SoundstageMode.BRIR_ROOM) return null
-        v.selectedBrirRoomId?.let { roomId ->
-            BrirRoomStore.resolveFilePath(context, roomId)?.let { return it }
+        // An explicit room is authoritative. A missing asset must not change the
+        // measured room/HRTF, including when opening an old preset.
+        v.selectedBrirRoomId?.takeIf { it.isNotBlank() }?.let { roomId ->
+            return BrirRoomStore.resolveFilePath(context, roomId)
         }
-        val legacyPath = when (v.brirPreset) {
-            BundledBrirPreset.NONE -> null
+        return when (v.brirPreset) {
+            BundledBrirPreset.NONE -> BrirRoomStore.loadAll(context).firstOrNull()
+                ?.let { BrirRoomStore.resolveFile(context, it)?.absolutePath }
             BundledBrirPreset.CUSTOM -> v.customBrirPath?.takeIf { File(it).isFile }
             else -> v.brirPreset.assetFileName?.let { materializeBundledBrir(context.applicationContext, it)?.absolutePath }
         }
-        if (legacyPath != null) return legacyPath
-        val firstRoom = BrirRoomStore.loadAll(context).firstOrNull() ?: return null
-        return BrirRoomStore.resolveFile(context, firstRoom)?.absolutePath
     }
 
     // Bump when bundled BRIR assets change so upgraded apps refresh materialized WAVs.

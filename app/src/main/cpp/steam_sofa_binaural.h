@@ -16,9 +16,8 @@ namespace mediatool_openal {
  *
  * When a user loads a custom `.sofa` file, this bank renders per-speaker direct
  * binaural audio using Steam Audio's IPLBinauralEffect while OpenAL Soft renders
- * wet EFX EAX Reverb / Echo / Chorus in parallel. If no `.sofa` file is set or
- * loading fails, [isLoaded()] stays false and the caller seamlessly uses OpenAL
- * Soft's built-in HRTF.
+ * wet EFX EAX Reverb / Echo / Chorus in parallel. A requested HRTF must load;
+ * callers reject failure rather than silently substituting another HRTF.
  */
 class SteamSofaBinauralBank {
 public:
@@ -70,7 +69,6 @@ public:
         buffersAllocated_ = true;
 
         effects_.assign(static_cast<size_t>(numSources_), nullptr);
-        rearLpState_.assign(static_cast<size_t>(numSources_), 0.0f);
         IPLBinauralEffectSettings binSettings{};
         binSettings.hrtf = hrtf_;
         for (int i = 0; i < numSources_; ++i) {
@@ -92,7 +90,6 @@ public:
         for (auto& eff : effects_) {
             if (eff) iplBinauralEffectReset(eff);
         }
-        std::fill(rearLpState_.begin(), rearLpState_.end(), 0.0f);
     }
 
     void clear() {
@@ -102,7 +99,6 @@ public:
             if (eff) iplBinauralEffectRelease(&eff);
         }
         effects_.clear();
-        rearLpState_.clear();
         if (context_) {
             auto releaseBuffer = [this](IPLAudioBuffer& buffer) {
                 if (buffer.data) iplAudioBufferFree(context_, &buffer);
@@ -164,9 +160,6 @@ public:
         const IPLVector3 ahead{cosP * sinY, sinP, -cosP * cosY};
         const IPLVector3 up{-sinP * sinY, cosP, sinP * cosY};
 
-        // 1-pole rear-head lowpass (~4.2 kHz) matching OpenAL rear-head direct attenuation cue
-        const float lpAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f * 4200.0f / static_cast<float>(sampleRate_));
-
         for (int s = 0; s < numSources_; ++s) {
             const float* src = monoInputs[s];
             if (!src) continue;
@@ -186,20 +179,15 @@ public:
             const float distAtten = 1.0f / (1.0f + 0.85f * std::max(0.0f, dist - 1.0f));
             const float gain = nominalGain * distAtten;
 
-            // Subtle rear-head HF attenuation when source is behind listener
-            const float dotFwd = dirWorld.x * ahead.x + dirWorld.y * ahead.y + dirWorld.z * ahead.z;
-            const float rearBlend = std::max(0.0f, std::min(1.0f, -dotFwd)) * 0.35f;
-
+            // Measured HRIRs already include pinna/head spectral cues.
+            // Applying a second synthetic rear low-pass would change the
+            // calibrated HRTF's front/back and elevation cues.
             float* dst = monoInBuf_.data[0];
-            float lp = rearLpState_[static_cast<size_t>(s)];
             bool hasInput = false;
             for (int i = 0; i < n; ++i) {
-                const float x = src[i] * gain;
-                lp += (x - lp) * lpAlpha;
-                dst[i] = x * (1.0f - rearBlend) + lp * rearBlend;
+                dst[i] = src[i] * gain;
                 hasInput = hasInput || dst[i] != 0.0f;
             }
-            rearLpState_[static_cast<size_t>(s)] = std::fabs(lp) < 1e-12f ? 0.0f : lp;
             if (n < frameSize_) {
                 std::memset(dst + n, 0, static_cast<size_t>(frameSize_ - n) * sizeof(float));
             }
@@ -213,6 +201,8 @@ public:
             binParams.peakDelays = nullptr;
 
             auto effect = effects_[static_cast<size_t>(s)];
+            std::memset(binTempBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            std::memset(binTempBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
             if (hasInput) {
                 iplBinauralEffectApply(effect, &binParams, &monoInBuf_, &binTempBuf_);
             } else if (iplBinauralEffectGetTailSize(effect) > 0) {
@@ -271,7 +261,6 @@ private:
     IPLAudioBuffer binTempBuf_{};
     IPLAudioBuffer binMixBuf_{};
     std::vector<IPLBinauralEffect> effects_;
-    std::vector<float> rearLpState_;
 };
 
 } // namespace mediatool_openal

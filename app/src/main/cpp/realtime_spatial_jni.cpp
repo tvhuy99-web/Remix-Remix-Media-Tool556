@@ -1125,7 +1125,8 @@ public:
                 lfeDelay_.configure(brirConvolver_.directDelaySamples());
                 brirLoaded = true;
             } else {
-                __android_log_print(ANDROID_LOG_WARN, kTag, "BRIR load failed, falling back to OpenAL Soft 3D");
+                errorOut = "BRIR load failed";
+                return false;
             }
         }
         if (!brirLoaded) {
@@ -1153,7 +1154,8 @@ public:
                     }
                     sofaLoaded = true;
                 } else {
-                    __android_log_print(ANDROID_LOG_WARN, kTag, "SOFA HRTF load failed, falling back to OpenAL Soft HRTF");
+                    errorOut = "Requested HRTF load failed";
+                    return false;
                 }
             }
             if (!sofaLoaded) {
@@ -2072,6 +2074,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
         count -= skip;
         count = static_cast<int>(std::min<int64_t>(count, std::max<int64_t>(0, limit - writtenFrames)));
         if (count > 0) {
+            for (int i = 0; i < count * 2; ++i) {
+                if (!std::isfinite(samples[i]) || std::fabs(samples[i]) > 1.000001f) return false;
+            }
             outFile.write(reinterpret_cast<const char*>(samples),
                 static_cast<std::streamsize>(count) * 2 * sizeof(float));
             writtenFrames += count;
@@ -2088,6 +2093,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
         if (bytesRead % frameBytes != 0 || inFile.bad()) return JNI_FALSE;
         const int framesRead = static_cast<int>(bytesRead / frameBytes);
         if (framesRead <= 0) break;
+        for (int i = 0; i < framesRead * inCh; ++i) {
+            if (!std::isfinite(inBuf[static_cast<size_t>(i)])) return JNI_FALSE;
+        }
         std::fill(inBuf.begin() + static_cast<std::ptrdiff_t>(framesRead * inCh), inBuf.end(), 0.0f);
         session.processInterleavedMultiCh(inBuf.data(), inCh, outBuf.data(), blockFrames);
         inputFrames += framesRead;

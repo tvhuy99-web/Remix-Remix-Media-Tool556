@@ -920,8 +920,8 @@ fun SpatialSoundstageScreen(
                             player.pause()
                             multiPlayer.pause()
                             val nextRoomId = if (nextMode == SoundstageMode.BRIR_ROOM) {
-                                config.selectedBrirRoomId?.takeIf { id -> brirRooms.any { it.id == id } }
-                                    ?: brirRooms.firstOrNull()?.id
+                                config.selectedBrirRoomId
+                                    ?: if (config.brirPreset == BundledBrirPreset.NONE) brirRooms.firstOrNull()?.id else null
                             } else {
                                 config.selectedBrirRoomId
                             }
@@ -952,9 +952,13 @@ fun SpatialSoundstageScreen(
                         },
                     )
                 } else if (isBrirActive) {
-                    val activeBrirRoom = brirRooms.firstOrNull { it.id == config.selectedBrirRoomId }
-                        ?: brirRooms.firstOrNull()
-                    val activeBrirLabel = activeBrirRoom?.name ?: "Chưa có phòng BRIR"
+                    val activeBrirRoom = if (config.selectedBrirRoomId != null)
+                        brirRooms.firstOrNull { it.id == config.selectedBrirRoomId }
+                    else if (config.brirPreset == BundledBrirPreset.NONE) brirRooms.firstOrNull() else null
+                    val activeBrirLabel = activeBrirRoom?.name
+                        ?: if (config.selectedBrirRoomId != null) "Phòng đã chọn không còn khả dụng"
+                        else if (config.brirPreset != BundledBrirPreset.NONE) config.brirPreset.label
+                        else "Chưa có phòng BRIR"
                     OutlinedButton(
                         onClick = { showBrirPickerDialog = true },
                         modifier = Modifier.fillMaxWidth(),

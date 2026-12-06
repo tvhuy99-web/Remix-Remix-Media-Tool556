@@ -159,6 +159,13 @@ internal class HrtfTrialPlayer(context: Context) {
                 }
                 checkRoute()
                 val initialUnderruns = output.underrunCount
+                val audibleEnd = queued + stereo.size / 2
+                fun checkAudioContinuity() {
+                    val consumed = output.playbackHeadPosition.toLong() and 0xffffffffL
+                    if (consumed < audibleEnd) check(output.underrunCount == initialUnderruns) {
+                        "Âm thử bị gián đoạn; hãy phát lại trước khi đánh giá."
+                    }
+                }
                 var offset = 0
                 val deadline = SystemClock.elapsedRealtime() + 10_000L
                 while (offset < stereo.size) {
@@ -168,11 +175,8 @@ internal class HrtfTrialPlayer(context: Context) {
                     check(n >= 0 && n % 2 == 0) { "Lỗi phát âm thử." }
                     offset += n
                     queued += n / 2
-                    // An underrun during delivery invalidates this trial. At EOF
-                    // an idle track may naturally increment its counter.
-                    if (offset < stereo.size) check(output.underrunCount == initialUnderruns) {
-                        "Âm thử bị gián đoạn; hãy phát lại trước khi đánh giá."
-                    }
+                    // Check the audible end, not merely the last successful write.
+                    checkAudioContinuity()
                     if (n == 0) delay(3)
                 }
                 // The playback head reports consumed frames, not physical earbud
@@ -181,6 +185,7 @@ internal class HrtfTrialPlayer(context: Context) {
                 var guardSamples = HrtfTrialSignals.SAMPLE_RATE * 2 * 400 / 1000
                 while (guardSamples > 0) {
                     checkRoute()
+                    checkAudioContinuity()
                     check(SystemClock.elapsedRealtime() < deadline) { "Hết thời gian xả đường phát âm thử." }
                     val n = output.write(silence, 0, minOf(silence.size, guardSamples), AudioTrack.WRITE_NON_BLOCKING)
                     check(n >= 0 && n % 2 == 0)
@@ -190,6 +195,7 @@ internal class HrtfTrialPlayer(context: Context) {
                 }
                 while ((output.playbackHeadPosition.toLong() and 0xffffffffL) < queued) {
                     checkRoute()
+                    checkAudioContinuity()
                     check(SystemClock.elapsedRealtime() < deadline) { "Không xác nhận được âm thử đã phát hết." }
                     delay(5)
                 }

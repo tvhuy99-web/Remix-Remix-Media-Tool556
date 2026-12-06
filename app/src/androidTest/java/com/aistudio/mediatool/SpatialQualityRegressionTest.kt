@@ -167,6 +167,28 @@ class SpatialQualityRegressionTest {
         assertTrue(runCatching { RealtimeSpatialBridge.renderFile(input, File(dir, "missing.f32"), config) }.isFailure)
     }
 
+    @Test fun invalidSourcesAndMissingRoomNeverProduceSubstitutedAudio() = work { dir ->
+        val missingRoom = cfg.copy(mode = SoundstageMode.BRIR_ROOM,
+            selectedBrirRoomId = "missing-" + UUID.randomUUID(), brirPreset = BundledBrirPreset.KU100_STUDIO)
+        assertNull(BrirAssetStore.resolveBrirPath(context, missingRoom))
+        assertNull(BrirAssetStore.resolveBrirPath(context, missingRoom.copy(selectedBrirRoomId = null,
+            brirPreset = BundledBrirPreset.CUSTOM, customBrirPath = File(dir, "missing.wav").path)))
+        val good = write(File(dir, "good.f32"), fixture(9))
+        val corrupt = File(dir, "truncated.f32").apply { writeBytes(ByteArray(9)) }
+        val nan = write(File(dir, "nan.f32"), fixture(10).apply { this[512] = Float.NaN })
+        for (bad in listOf(corrupt, nan)) {
+            val single = File(dir, "bad-single.f32")
+            val multi = File(dir, "bad-multi.f32")
+            assertTrue(runCatching { RealtimeSpatialBridge.renderFile(bad, single, cfg) }.isFailure)
+            assertFalse(single.exists())
+            assertTrue(runCatching {
+                RealtimeSpatialBridge.renderCustomObjects(listOf(good, bad),
+                    listOf(LayerSpatialPose(), LayerSpatialPose()), multi, cfg)
+            }.isFailure)
+            assertFalse(multi.exists())
+        }
+    }
+
     @Test fun everyCalibrationDirectionProducesFiniteBinauralSignal() {
         val specs = HrtfDirection.standard.map { HrtfTrialSpec(it, HrtfStimulus.BROADBAND, 89) }
         val raw = specs.chunked(HrtfTrialSignals.MAX_BATCH).flatMap { HrtfTrialNative.renderBatch(null, it) }

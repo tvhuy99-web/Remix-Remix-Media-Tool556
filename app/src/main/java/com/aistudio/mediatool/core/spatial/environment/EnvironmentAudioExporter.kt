@@ -119,7 +119,11 @@ object EnvironmentAudioExporter {
                     )
                 }
                 for ((slot, dev) in audible.withIndex()) {
-                    readers[slot] = RandomAccessFile(dev.pcmFile, "r")
+                    val reader = RandomAccessFile(dev.pcmFile, "r")
+                    readers[slot] = reader
+                    check(reader.length() == Math.multiplyExact(dev.totalFrames, 4L)) {
+                        "Dữ liệu PCM của loa không đầy đủ; không xuất tệp thiếu âm thanh."
+                    }
                     bridge.updateSource(
                         EnvironmentSource(
                             index = slot,
@@ -159,7 +163,8 @@ object EnvironmentAudioExporter {
                         floatBuf.clear()
                         for (i in start * 2 until (start + count) * 2) {
                             val s = stereoOut[i]
-                            floatBuf.putFloat(if (s.isFinite()) s else 0f)
+                            check(s.isFinite() && kotlin.math.abs(s) <= 1.000001f) { "Tín hiệu render 3D không hợp lệ." }
+                            floatBuf.putFloat(s)
                         }
                         out.write(floatBytes, 0, count * 8)
                         writtenFrames += count
@@ -177,7 +182,7 @@ object EnvironmentAudioExporter {
                         java.util.Arrays.fill(planarIn, 0f)
 
                         for ((slot, dev) in audible.withIndex()) {
-                            val reader = readers[slot] ?: continue
+                            val reader = checkNotNull(readers[slot])
                             var written = 0
                             val baseOffset = slot * BLOCK_FRAMES
                             while (written < chunk) {
@@ -196,7 +201,9 @@ object EnvironmentAudioExporter {
                                 val readFrames = toRead
                                 readBuf.position(0)
                                 for (i in 0 until readFrames) {
-                                    planarIn[baseOffset + written + i] = readBuf.float
+                                    val sample = readBuf.float
+                                    check(sample.isFinite()) { "Tệp PCM nguồn chứa mẫu không hợp lệ." }
+                                    planarIn[baseOffset + written + i] = sample
                                 }
                                 cursors[slot] += readFrames.toLong()
                                 written += readFrames

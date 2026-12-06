@@ -12,3 +12,17 @@ Native tests are ARM64 instrumentation tests. In addition, SteamAudioQualityTest
 5. Listen for front/back and elevation errors, externalization, tonal coloration, continuity of reflections, clipping and missing tails. Check TalkBack labels and focus, disconnection, and no automatic profile switch. Document failures and listen again after fixes.
 
 The tests do not certify all external SOFA datasets or prove quality on every phone. Keep build status, automated PCM regression, on-device instrumentation and listening acceptance as separate gates.
+
+## Running the test kit
+
+The branch-only "Build Spatial Quality Test APKs" workflow builds both debug APKs and uploads the matching runner. A successful workflow means the test APK compiled, not that native tests ran. On a computer with Python 3 and Android platform-tools, unzip the artifact, enable USB debugging on a physical ARM64 phone and authorize the computer. From the extracted directory:
+
+```sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+python3 scripts/run_spatial_quality_checks.py --commit "$(cat spatial-quality-commit.txt)"
+# Optional trusted measured datasets on the computer (one or more):
+python3 scripts/run_spatial_quality_checks.py --commit "$(cat spatial-quality-commit.txt)" --sofa H4.sofa --sofa H8.sofa
+```
+
+The runner verifies the device ABI and installed instrumentation, executes each required class separately, checks expected successful test-end statuses (including rejecting skips), and writes spatial-quality-report.json. It stages optional SOFA files only in the debug app and cleans them up; the SHA-256 is recorded. It does not collect microphone data, headphone addresses or device serials in the report. A six-source unpaced benchmark reports per-tier P50/P95/P99/max, missed render deadlines, PSS and thermal status. These timings are diagnostic, not proof of realtime playback; the 10-minute physical AudioTrack checks are still required. No headset is needed for the offline instrumentation itself.

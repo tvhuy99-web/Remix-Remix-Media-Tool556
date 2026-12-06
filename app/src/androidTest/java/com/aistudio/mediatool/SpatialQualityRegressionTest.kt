@@ -1,6 +1,6 @@
 package com.aistudio.mediatool
 
-import android.util.Log
+import android.os.Bundle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.aistudio.mediatool.core.spatial.*
@@ -21,6 +21,9 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SpatialQualityRegressionTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private fun report(message: String) {
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("spatial_quality", message) })
+    }
     private val rate = 48_000
     private val block = 512
     private val cfg = SoundstageConfig(customSofaPath = HrtfSelection.STEAM_DEFAULT,
@@ -77,7 +80,7 @@ class SpatialQualityRegressionTest {
         assertTrue("$label has no signal", a.energy > 1e-8 && b.energy > 1e-8)
         assertTrue("$label unexpectedly clips", a.peak < .5 && b.peak < .5)
         val d = SpatialQualityMetrics.compare(live, offline)
-        Log.i("SpatialQuality", "$label: $d")
+        report("$label: $d")
         // Under low-level dry static conditions the two limiter modes should
         // remain at unity. These are regression gates, not listening thresholds.
         assertTrue("$label waveform mismatch: $d", d.relativeRmsError <= .02)
@@ -140,7 +143,7 @@ class SpatialQualityRegressionTest {
             val late = SpatialQualityMetrics.measure(pcm, frames - 1)
             assertTrue("EOF energy missing in ${out.name}", late.energy > 1e-10)
             assertTrue("EOF response clipped", whole.peak <= 1.000001)
-            Log.i("SpatialQuality", "${out.name}: frames=${whole.frames}, eofEnergy=${late.energy}")
+            report("${out.name}: frames=${whole.frames}, eofEnergy=${late.energy}")
         }
     }
 
@@ -173,7 +176,7 @@ class SpatialQualityRegressionTest {
             val signal = SpatialQualityMetrics.measure(pcm)
             assertTrue(signal.leftEnergy > 1e-10 && signal.rightEnergy > 1e-10)
             assertTrue(signal.peak <= HrtfTrialSignals.peakLimit + 1e-6)
-            Log.i("SpatialQuality", "direction=${specs[index].direction.label}, ildDb=${signal.ildDb}, lag=${SpatialQualityMetrics.interauralLag(pcm, 64)}")
+            report("direction=${specs[index].direction.label}, ildDb=${signal.ildDb}, lag=${SpatialQualityMetrics.interauralLag(pcm, 64)}")
         }
         val left = SpatialQualityMetrics.measure(matched[6])
         val right = SpatialQualityMetrics.measure(matched[2])

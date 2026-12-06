@@ -1,6 +1,8 @@
 package com.aistudio.mediatool.core.ml
 
 import android.content.Context
+import com.aistudio.mediatool.core.media.TruePeakLimiter
+import com.aistudio.mediatool.core.media.TruePeakAnalyzer
 import android.net.Uri
 import android.os.Debug
 import android.os.SystemClock
@@ -141,25 +143,40 @@ class VoiceCleanupProcessor(
 
             checkpoint("encode", 0.93f)
             emit(VoiceCleanupState.Progress(0.93f, "Đang áp dụng âm lượng và mã hóa"))
-            val extension = SettingsManager.getAudioFormatExt(context)
+            val audioFormat = SettingsManager.getAudioOutputFormat(context)
+            val encodingArgs = audioFormat.encodingArgs(SettingsManager.getAudioBitrateInt(context))
+            val extension = audioFormat.extension
             val target = FileExportManager.resultFile(context, "giong_noi_da_lam_sach", extension)
             outputFile = target
             val encodeStartedAt = SystemClock.elapsedRealtime()
-            val encode = executeFfmpeg(
-                "-y -f f32le -ar ${MossFormer2Dsp.SAMPLE_RATE} -ac 1 " +
-                    "-i \"${rawEnhanced.absolutePath}\" -af \"$filter\" " +
-                    "${SettingsManager.getAudioEncodingArgs(context)} \"${target.absolutePath}\"",
-                "voice_encode",
-            )
-            phaseTimings["encode_ms"] = SystemClock.elapsedRealtime() - encodeStartedAt
-            require(ReturnCode.isSuccess(encode.returnCode)) { "Không thể mã hóa kết quả" }
-            require(target.isFile && target.length() > 0L) { "Tệp kết quả bị rỗng" }
-
-            checkpoint("final_metrics", 0.97f)
-            emit(VoiceCleanupState.Progress(0.97f, "Đang đo kết quả cuối"))
-            val finalMetricsStartedAt = SystemClock.elapsedRealtime()
-            val finalMetrics = analyzeEncodedAudio(target, "final_output")
-            phaseTimings["final_metrics_ms"] = SystemClock.elapsedRealtime() - finalMetricsStartedAt
+            var margin = 0.0
+            var finalMetrics: VoiceCleanupAudioMetrics
+            while (true) {
+                val outputFilter = buildOutputFilter(appliedGainDb, margin)
+                val encode = executeFfmpeg(
+                    "-y -f f32le -ar ${MossFormer2Dsp.SAMPLE_RATE} -ac 1 " +
+                        "-i \"${rawEnhanced.absolutePath}\" -af \"$outputFilter\" " +
+                        "$encodingArgs \"${target.absolutePath}\"",
+                    "voice_encode",
+                )
+                require(ReturnCode.isSuccess(encode.returnCode)) { "Không thể mã hóa kết quả" }
+                require(target.isFile && target.length() > 0L) { "Tệp kết quả bị rỗng" }
+                checkpoint("final_metrics", 0.97f)
+                emit(VoiceCleanupState.Progress(0.97f, "Đang đo kết quả cuối"))
+                val metricsStartedAt = SystemClock.elapsedRealtime()
+                finalMetrics = analyzeEncodedAudio(target, "final_output")
+                phaseTimings["final_metrics_ms"] = (phaseTimings["final_metrics_ms"] ?: 0L) +
+                    SystemClock.elapsedRealtime() - metricsStartedAt
+                if (!config.limiterEnabled) break
+                val peak = finalMetrics.truePeakDbfs ?: TruePeakAnalyzer.measure(target)
+                if (!TruePeakLimiter.exceedsCeiling(peak, config.limiterCeilingDb.toDouble())) break
+                require(margin == 0.0) { "True peak đầu ra vẫn vượt trần; hãy giảm gain" }
+                margin = TruePeakLimiter.correctionMargin(peak, config.limiterCeilingDb.toDouble())
+                target.delete()
+                emit(VoiceCleanupState.Progress(0.97f, "Đang hiệu chỉnh trần true peak từ PCM gốc"))
+            }
+            phaseTimings["encode_ms"] = SystemClock.elapsedRealtime() - encodeStartedAt -
+                (phaseTimings["final_metrics_ms"] ?: 0L)
             logAudioMetrics("final_output", finalMetrics)
 
             val pipelineMs = SystemClock.elapsedRealtime() - startedAt
@@ -258,7 +275,7 @@ class VoiceCleanupProcessor(
         val modelOpenStartedAt = SystemClock.elapsedRealtime()
         val openedEngine = MossFormer2OnnxEngine.open(
             modelFile = modelFile,
-            cpuThreads = SettingsManager.getNumThreads(context),
+            cpuThreads = com.aistudio.mediatool.core.MediaResourceManager.inferenceThreads(context, SettingsManager.getNumThreads(context)),
             frames = dsp.frames,
         )
         modelOpenMs = SystemClock.elapsedRealtime() - modelOpenStartedAt
@@ -323,6 +340,10 @@ class VoiceCleanupProcessor(
                         checkpoint("segment_${segmentIndex}_inference", progressStart)
                         val mask = openedEngine.process(features)
                         onnxMs += SystemClock.elapsedRealtime() - inferenceStartedAt
+                        VoicePreservationPolicy.protectMaskInPlace(
+                            mask, MossFormer2Dsp.BINS, MossFormer2Dsp.SAMPLE_RATE,
+                            MossFormer2Dsp.FFT_SIZE, config.detailProtection,
+                        )
 
                         val validFrameRange = dsp.validMaskFrameRange(segmentIndex, availableSamples)
                         val selectedFrames = if (validFrameRange.isEmpty()) 0..0 else validFrameRange
@@ -564,8 +585,16 @@ class VoiceCleanupProcessor(
                 afterAi.integratedLufs?.let { config.targetLufs - it } ?: 0.0
             }
         }
+        val boundedAutomatic = VoicePreservationPolicy.automaticGain(automatic, config.detailProtection, config.loudnessMode)
         val requested = automatic + config.outputGainDb
-        val applied = requested.coerceIn(MIN_APPLIED_GAIN_DB, MAX_APPLIED_GAIN_DB)
+        var applied = (boundedAutomatic + config.outputGainDb).coerceIn(MIN_APPLIED_GAIN_DB, MAX_APPLIED_GAIN_DB)
+        // In preservation mode, prefer a fixed attenuation to avoid pumping
+        // the voice through unnecessary dynamic limiting.
+        if (config.detailProtection != VoiceDetailProtection.OFF && config.limiterEnabled) {
+            afterAi.truePeakDbfs?.takeIf { it.isFinite() }?.let {
+                applied = minOf(applied, config.limiterCeilingDb - it - 0.3)
+            }
+        }
         if (abs(requested - applied) > 0.01) {
             DiagnosticLogger.warn(
                 TAG,
@@ -585,14 +614,13 @@ class VoiceCleanupProcessor(
         return applied.toFloat()
     }
 
-    private fun buildOutputFilter(appliedGainDb: Float): String {
+    private fun buildOutputFilter(appliedGainDb: Float, extraMarginDb: Double = 0.0): String {
         val filters = mutableListOf<String>()
         if (abs(appliedGainDb) >= 0.01f) {
             filters += "volume=${formatDecimal(appliedGainDb.toDouble())}dB"
         }
         if (config.limiterEnabled) {
-            val linearCeiling = 10.0.pow(config.limiterCeilingDb.toDouble() / 20.0)
-            filters += "alimiter=limit=${formatDecimal(linearCeiling)}:level=0:latency=1"
+            filters += TruePeakLimiter.filters(MossFormer2Dsp.SAMPLE_RATE, config.limiterCeilingDb.toDouble(), extraMarginDb)
         }
         filters += "aresample=${MossFormer2Dsp.SAMPLE_RATE}"
         return filters.joinToString(",")

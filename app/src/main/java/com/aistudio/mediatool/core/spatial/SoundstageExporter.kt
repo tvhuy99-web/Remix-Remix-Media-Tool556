@@ -80,7 +80,9 @@ class SoundstageExporter(
         val localSource = File(workDir, "source.bin")
         val decodedPcm = File(workDir, "decoded_48k.f32")
         val renderedPcm = File(workDir, "rendered_48k.f32")
-        val ext = if (hasVideo) "mp4" else (config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context))
+        val audioFormat = SpatialExportFilters.resolveFormat(config.exportFormat, SettingsManager.getAudioOutputFormat(context))
+        val bitrate = SettingsManager.getAudioBitrateInt(context)
+        val ext = if (hasVideo) "mp4" else audioFormat.extension
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d", ext)
         var committed = false
 
@@ -169,11 +171,11 @@ class SoundstageExporter(
             } else {
                 "-c:v copy"
             }
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), ext)
-            val codecArgs = SpatialExportFilters.codecArgs(ext, config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context))
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat)
+            val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localSource.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${bitrate / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
@@ -209,7 +211,9 @@ class SoundstageExporter(
             .apply { mkdirs(); MediaCachePins.pin(this) }
         val localVideo = File(workDir, "source_video.bin")
         val renderedPcm = File(workDir, "rendered_multi_48k.f32")
-        val ext = if (hasVideo) "mp4" else (config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context))
+        val audioFormat = SpatialExportFilters.resolveFormat(config.exportFormat, SettingsManager.getAudioOutputFormat(context))
+        val bitrate = SettingsManager.getAudioBitrateInt(context)
+        val ext = if (hasVideo) "mp4" else audioFormat.extension
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_da_lop", ext)
         var committed = false
 
@@ -263,11 +267,11 @@ class SoundstageExporter(
             } else {
                 "-c:v copy"
             }
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), ext)
-            val codecArgs = SpatialExportFilters.codecArgs(ext, config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context))
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat)
+            val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
-                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k " +
+                    "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${bitrate / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
                 "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
@@ -305,7 +309,9 @@ class SoundstageExporter(
         val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs(); MediaCachePins.pin(this) }
         val renderedPcm = File(workDir, "rendered_speakers_48k.f32")
-        val ext = config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context)
+        val audioFormat = SpatialExportFilters.resolveFormat(config.exportFormat, SettingsManager.getAudioOutputFormat(context))
+        val bitrate = SettingsManager.getAudioBitrateInt(context)
+        val ext = audioFormat.extension
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_nhieu_loa", ext)
         var committed = false
 
@@ -336,8 +342,8 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.75f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Phòng nhiều loa 3D")
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), ext)
-            val codecArgs = SpatialExportFilters.codecArgs(ext, config.exportFormat.ffmpegArgs ?: SettingsManager.getAudioEncodingArgs(context))
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), audioFormat)
+            val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                 "-af \"$finalFilter\" $codecArgs \"${outputFile.absolutePath}\""
             val encodeResult = runFfmpeg(encodeCmd)

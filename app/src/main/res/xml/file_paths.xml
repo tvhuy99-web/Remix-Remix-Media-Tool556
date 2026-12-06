@@ -2,5 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="results" path="results/" />
     <cache-path name="recordings" path="recordings/" />
+    <files-path name="durable_recordings" path="recordings/" />
     <files-path name="recent_media_buffer" path="recent_media_buffer/" />
 </paths>

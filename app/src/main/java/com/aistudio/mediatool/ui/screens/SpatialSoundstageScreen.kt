@@ -133,6 +133,7 @@ import kotlinx.coroutines.withContext
 fun SpatialSoundstageScreen(
     onNavigateBack: () -> Unit,
     vm: SpatialSoundstageViewModel = viewModel(),
+    onAnalyze: ((Uri) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1416,6 +1417,10 @@ fun SpatialSoundstageScreen(
             if (exportedFile != null) {
                 ToolSectionCard(title = "Kết quả") {
                     ResultFileActions(file = exportedFile)
+                    if (onAnalyze != null) OutlinedButton(
+                        onClick = { player.pause(); multiPlayer.pause(); onAnalyze(Uri.fromFile(exportedFile)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Phân tích âm thanh 3D đã xuất") }
                 }
             }
         }

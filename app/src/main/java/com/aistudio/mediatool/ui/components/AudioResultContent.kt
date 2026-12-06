@@ -41,6 +41,7 @@ fun AudioResultContent(
     onProcessAnother: () -> Unit,
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    playerContent: (@Composable (AudioResultChoice) -> Unit)? = null,
 ) {
     if (choices.isEmpty()) return
     val selected = choices.firstOrNull { it.id == selectedId } ?: choices.first()
@@ -69,7 +70,8 @@ fun AudioResultContent(
             }
         }
 
-        UnifiedAudioPlayer(
+        if (playerContent != null) playerContent(selected)
+        else UnifiedAudioPlayer(
             sources = listOf(AudioPreviewSource(selected.id, selected.label, selected.uri)),
             title = "Phát",
         )

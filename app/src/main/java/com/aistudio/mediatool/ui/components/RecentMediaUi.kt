@@ -46,6 +46,7 @@ private val RECENT_TOOL_TARGETS = listOf(
     RecentToolTarget(Route.Mix.path, "Trộn nhiều luồng"),
     RecentToolTarget(Route.Img2Vid.path, "Tạo video từ ảnh", audioOnly = true),
     RecentToolTarget(Route.Sub.path, "Phụ đề"),
+    RecentToolTarget(Route.AudioAnalyzer.path, "Phân tích âm thanh"),
 )
 
 @Composable

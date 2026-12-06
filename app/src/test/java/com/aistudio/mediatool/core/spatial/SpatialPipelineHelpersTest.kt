@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.core.spatial
 
+import com.aistudio.mediatool.core.media.AudioOutputFormat
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -147,13 +148,19 @@ class SpatialPipelineHelpersTest {
     @Test
     fun finalExportChainProtectsPeaksAfterTempoAndDithersLossless() {
         val speed = SoundstageExporter.buildSpeedPitchAudioFilter(SoundstageConfig(playbackSpeed = 0.8f))
-        val wav = SpatialExportFilters.finalChain(speed, "wav")
+        val wav = SpatialExportFilters.finalChain(speed, AudioOutputFormat.WAV24)
         assertTrue(wav.startsWith(speed!! + ","))
         assertTrue(wav.contains("aresample=192000,alimiter="))
         assertTrue(wav.contains("level=0:latency=1"))
         assertTrue(wav.endsWith(SpatialExportFilters.DITHER_24))
-        assertTrue(!SpatialExportFilters.finalChain(null, "mp3").contains("dither_method"))
-        assertEquals("-c:a pcm_s24le", SpatialExportFilters.codecArgs("wav", "-c:a pcm_s16le"))
+        assertTrue(!SpatialExportFilters.finalChain(null, AudioOutputFormat.MP3).contains("dither_method"))
+        assertEquals("-c:a pcm_s24le", SpatialExportFilters.codecArgs(SoundstageExportFormat.WAV, AudioOutputFormat.WAV24, 192000))
+        assertTrue(SpatialExportFilters.finalChain(null, AudioOutputFormat.WAV16).endsWith(SpatialExportFilters.DITHER_16))
+        assertTrue(!SpatialExportFilters.finalChain(null, AudioOutputFormat.WAV_FLOAT32).contains("dither_method"))
+        assertEquals(AudioOutputFormat.WAV_FLOAT32, SpatialExportFilters.resolveFormat(SoundstageExportFormat.DEFAULT, AudioOutputFormat.WAV_FLOAT32))
+        assertEquals(AudioOutputFormat.FLAC24, SpatialExportFilters.resolveFormat(SoundstageExportFormat.DEFAULT, AudioOutputFormat.FLAC_AUTO))
+        assertEquals(AudioOutputFormat.WAV24, SpatialExportFilters.resolveFormat(SoundstageExportFormat.WAV, AudioOutputFormat.WAV16))
+        assertEquals("-c:a libmp3lame -b:a 320k", SpatialExportFilters.codecArgs(SoundstageExportFormat.MP3_320, AudioOutputFormat.MP3, 128000))
     }
 
     @Test

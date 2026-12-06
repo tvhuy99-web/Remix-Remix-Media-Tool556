@@ -7,6 +7,13 @@ import android.os.StatFs
 import android.os.SystemClock
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -36,14 +43,7 @@ sealed class DownloadState {
 }
 
 class ModelDownloader(private val context: Context) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.MINUTES)
-        // Checkpoint Mel-Band gần 1 GB; không đặt trần 30 phút vì mạng di động
-        // ổn định nhưng chậm vẫn có thể cần lâu hơn. Read timeout vẫn phát hiện treo.
-        .callTimeout(2, TimeUnit.HOURS)
-        .retryOnConnectionFailure(true)
-        .build()
+
 
     private val modelDir: File
         get() = File(context.filesDir, "models").apply { mkdirs() }
@@ -64,6 +64,11 @@ class ModelDownloader(private val context: Context) {
         spec: ModelSpec,
         modelId: String = spec.familyPrefix.removeSuffix("-"),
     ): Flow<DownloadState> = flow {
+        // One physical file may be shared by multiple descriptors (Demucs 2/4 stem).
+        // Later collectors wait and reuse the verified result instead of writing the same .part.
+        val lock = lockFor(spec)
+        lock.lock()
+        try {
         val sessionId = UUID.randomUUID().toString()
         val startedAt = SystemClock.elapsedRealtime()
         DiagnosticLogger.info(
@@ -78,15 +83,7 @@ class ModelDownloader(private val context: Context) {
         val destination = modelFile(spec)
         val partial = partialFile(spec)
         try {
-        val obsoleteCount = cleanupObsoleteModels(spec)
-        if (obsoleteCount > 0) {
-            DiagnosticLogger.info(
-                component = "ModelDownloader",
-                event = "obsolete_models_removed",
-                sessionId = sessionId,
-                fields = mapOf("count" to obsoleteCount, "model_id" to modelId),
-            )
-        }
+        // Do not remove obsolete model versions implicitly: another worker may still hold them.
         if (validateModel(destination, spec)) {
             DiagnosticLogger.info(
                 component = "ModelDownloader",
@@ -107,11 +104,8 @@ class ModelDownloader(private val context: Context) {
             )
         }
         if (partial.length() == spec.expectedBytes) {
-            if (validateModel(partial, spec)) {
-                if (!partial.renameTo(destination)) {
-                    partial.copyTo(destination, overwrite = true)
-                    partial.delete()
-                }
+            if (validateModel(partial, spec, forceHash = true)) {
+                promoteVerified(partial, destination, spec)
                 DiagnosticLogger.info(
                     component = "ModelDownloader",
                     event = "partial_promoted",
@@ -148,7 +142,14 @@ class ModelDownloader(private val context: Context) {
                 .url(spec.url)
                 .header("Accept-Encoding", "identity")
             if (existing > 0L) requestBuilder.header("Range", "bytes=$existing-")
-            executeCancellable(requestBuilder.build()).use { response ->
+            coroutineScope {
+            val call = client.newCall(requestBuilder.build())
+            // Cancelling the collector must also interrupt a blocked HTTP body read.
+            val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { call.cancel() }
+            }
+            try {
+            executeCancellable(call).use { response ->
                 if (!response.isSuccessful) throw IOException("Máy chủ trả về HTTP ${response.code}")
                 val body = response.body ?: throw IOException("Máy chủ không trả dữ liệu model")
                 val append = if (existing > 0L && response.code == 206) {
@@ -159,6 +160,7 @@ class ModelDownloader(private val context: Context) {
                     }
                     true
                 } else {
+                    require(response.code == 200) { "Phản hồi model không phải toàn bộ tệp" }
                     // Máy chủ bỏ qua Range và trả toàn bộ tệp. Ghi lại từ đầu an toàn.
                     existing = 0L
                     false
@@ -185,7 +187,9 @@ class ModelDownloader(private val context: Context) {
 
                 RandomAccessFile(partial, "rw").use { output ->
                     if (append) output.seek(existing) else output.setLength(0L)
+                    storageRequirement(spec.expectedBytes - existing)
                     var copied = existing
+                    var nextStorageCheck = existing + STORAGE_CHECK_INTERVAL
                     var lastProgressAt = 0L
                     body.byteStream().buffered().use { input ->
                         val buffer = ByteArray(128 * 1024)
@@ -198,6 +202,10 @@ class ModelDownloader(private val context: Context) {
                             }
                             output.write(buffer, 0, read)
                             copied += read
+                            if (copied >= nextStorageCheck) {
+                                storageRequirement(spec.expectedBytes - copied)
+                                nextStorageCheck = copied + STORAGE_CHECK_INTERVAL
+                            }
                             val now = System.currentTimeMillis()
                             if (now - lastProgressAt >= 250L) {
                                 lastProgressAt = now
@@ -224,8 +232,13 @@ class ModelDownloader(private val context: Context) {
                 }
             }
 
+            } finally {
+                cancelWatcher.cancel()
+            }
+            }
+            currentCoroutineContext().ensureActive()
             val hashStartedAt = SystemClock.elapsedRealtime()
-            if (!validateModel(partial, spec)) {
+            if (!validateModel(partial, spec, forceHash = true)) {
                 throw IOException("Model tải về không vượt qua kiểm tra dung lượng/SHA-256")
             }
             DiagnosticLogger.info(
@@ -238,14 +251,8 @@ class ModelDownloader(private val context: Context) {
                     "bytes" to partial.length(),
                 ),
             )
-            if (!partial.renameTo(destination)) {
-                partial.copyTo(destination, overwrite = true)
-                partial.delete()
-            }
-            if (!validateModel(destination, spec)) {
-                destination.delete()
-                throw IOException("Model sau khi lưu không vượt qua kiểm tra SHA-256")
-            }
+            currentCoroutineContext().ensureActive()
+            promoteVerified(partial, destination, spec)
             emit(DownloadState.Downloading(1f))
             DiagnosticLogger.info(
                 component = "ModelDownloader",
@@ -272,6 +279,7 @@ class ModelDownloader(private val context: Context) {
             )
             throw cancelled
         } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
             if (partial.length() >= spec.expectedBytes && !validateModel(partial, spec)) partial.delete()
             DiagnosticLogger.error(
                 component = "ModelDownloader",
@@ -287,12 +295,13 @@ class ModelDownloader(private val context: Context) {
             )
             emit(DownloadState.Error(error.message ?: "Không thể tải model"))
         }
+        } finally {
+            lock.unlock()
+        }
     }.flowOn(Dispatchers.IO)
 
-
-    private suspend fun executeCancellable(request: Request): Response =
+    private suspend fun executeCancellable(call: Call): Response =
         suspendCancellableCoroutine { continuation ->
-            val call: Call = client.newCall(request)
             val terminal = AtomicBoolean(false)
             continuation.invokeOnCancellation {
                 terminal.set(true)
@@ -316,7 +325,28 @@ class ModelDownloader(private val context: Context) {
         }
 
 
-    fun deletePartial(spec: ModelSpec): Boolean = partialFile(spec).delete()
+    // Existing synchronous callers must not delete a partial file held by a writer.
+    fun deletePartial(spec: ModelSpec): Boolean {
+        val lock = lockFor(spec)
+        if (!lock.tryLock()) return false
+        return try { !partialFile(spec).exists() || partialFile(spec).delete() }
+        finally { lock.unlock() }
+    }
+
+    suspend fun discardPartial(spec: ModelSpec): Boolean = lockFor(spec).withLock {
+        !partialFile(spec).exists() || partialFile(spec).delete()
+    }
+
+    private fun lockFor(spec: ModelSpec): Mutex =
+        modelLocks.computeIfAbsent(modelFile(spec).absolutePath) { Mutex() }
+
+    private fun promoteVerified(partial: File, destination: File, spec: ModelSpec) {
+        // Same directory/filesystem. Never expose a partly copied final model.
+        require(partial.renameTo(destination)) { "Không thể hoàn tất lưu model; tệp tải tạm vẫn được giữ" }
+        val cache = context.getSharedPreferences(MODEL_VALIDATION_PREFS, Context.MODE_PRIVATE)
+        cache.edit().remove(validationKey(partial, spec))
+            .putString(validationKey(destination, spec), fingerprint(destination, spec)).apply()
+    }
 
     private fun ensureNetwork(): NetworkState {
         val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -345,25 +375,19 @@ class ModelDownloader(private val context: Context) {
         return StorageState(availableBytes = available, requiredBytes = required)
     }
 
-    private fun cleanupObsoleteModels(spec: ModelSpec): Int {
-        var removed = 0
-        modelDir.listFiles().orEmpty().forEach { file ->
-            if (file.name.startsWith(spec.familyPrefix) && file.name != spec.fileName && file.name != spec.fileName + ".part") {
-                if (file.delete()) removed++
-            }
-        }
-        return removed
-    }
+    private fun validationKey(file: File, spec: ModelSpec) = "validated.${spec.fileName}.${file.name}"
+    private fun fingerprint(file: File, spec: ModelSpec) =
+        "${file.length()}:${file.lastModified()}:${spec.sha256.lowercase()}"
 
-    private fun validateModel(file: File, spec: ModelSpec): Boolean {
+    private fun validateModel(file: File, spec: ModelSpec, forceHash: Boolean = false): Boolean {
         val cache = context.getSharedPreferences(MODEL_VALIDATION_PREFS, Context.MODE_PRIVATE)
-        val cacheKey = "validated.${spec.fileName}"
+        val cacheKey = validationKey(file, spec)
         if (!file.isFile || file.length() != spec.expectedBytes) {
             cache.edit().remove(cacheKey).apply()
             return false
         }
-        val fingerprint = "${file.length()}:${file.lastModified()}:${spec.sha256.lowercase()}"
-        if (cache.getString(cacheKey, null) == fingerprint) return true
+        val fingerprint = fingerprint(file, spec)
+        if (!forceHash && cache.getString(cacheKey, null) == fingerprint) return true
 
         val valid = try {
             sha256(file).equals(spec.sha256, ignoreCase = true)
@@ -398,7 +422,17 @@ class ModelDownloader(private val context: Context) {
         if (total <= 0L) 0f else (bytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
 
     companion object {
-        private const val MODEL_VALIDATION_PREFS = "validated_model_fingerprints_v1"
+        private const val MODEL_VALIDATION_PREFS = "validated_model_fingerprints_v2"
+        private const val STORAGE_CHECK_INTERVAL = 8L * 1024L * 1024L
+        private val modelLocks = ConcurrentHashMap<String, Mutex>()
+        private val client = OkHttpClient.Builder()
+            .connectTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.MINUTES)
+            // Checkpoint Mel-Band gần 1 GB; không đặt trần 30 phút vì mạng di động
+            // ổn định nhưng chậm vẫn có thể cần lâu hơn. Read timeout vẫn phát hiện treo.
+            .callTimeout(2, TimeUnit.HOURS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 
     private data class NetworkState(val transport: String, val metered: Boolean)

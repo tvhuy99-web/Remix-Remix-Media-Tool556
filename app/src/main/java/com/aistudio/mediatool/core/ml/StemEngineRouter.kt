@@ -63,10 +63,10 @@ class StemEngineRouter(
                 } finally { retriever.release() }
             } ?: error("Không đọc được thời lượng tệp nguồn")
             require(durationMs in 1L..10_800_000L) { "Tệp âm thanh không hợp lệ hoặc dài quá 3 giờ" }
-            val estimate = StemPreflight.estimate(durationMs, model.mode.stemCount, model.deviceRequirements.minimumAvailableRamBytes)
+            val estimate = StemPreflight.estimate(durationMs, model)
             val info = MediaResourceManager.memory(appContext)
             require(info.totalBytes >= model.deviceRequirements.minimumTotalRamBytes) { "Thiết bị không đủ RAM cho ${model.displayName}" }
-            require(!info.lowMemory && info.availableBytes >= estimate.recommendedRamBytes) {
+            require(!info.lowMemory && info.availableBytes >= maxOf(estimate.recommendedRamBytes,info.thresholdBytes)) {
                 "Không đủ RAM trống cho ${model.displayName}. Hãy giải phóng bộ nhớ rồi thử lại."
             }
             SpatialStorageBudget.requireFree(appContext.cacheDir, estimate.recommendedFreeBytes, "tách nhạc AI")

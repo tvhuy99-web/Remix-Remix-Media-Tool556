@@ -48,8 +48,12 @@ import com.aistudio.mediatool.core.media.AudioMath
 import com.aistudio.mediatool.core.media.TimelineSegments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import com.aistudio.mediatool.core.media.MixRenderPlan
+import com.aistudio.mediatool.core.media.MixTrackConfig
+import com.aistudio.mediatool.core.media.TimelineSegment
+import com.aistudio.mediatool.core.audio.MixPreviewEngine
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -59,13 +63,6 @@ import com.aistudio.mediatool.ui.components.AccessibleCheckboxRow
 import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
 import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.ResultFileActions
-
-data class PreviewTrack(
-    val player: ExoPlayer,
-    val startMs: Long,
-    val endMs: Long?,
-    val maxVolume: Float
-)
 
 data class BgAudioItem(
     val id: String = java.util.UUID.randomUUID().toString(),
@@ -139,8 +136,9 @@ fun MixScreen(navController: NavController) {
     
     var isProcessing by remember { mutableStateOf(false) }
     var isPreviewing by remember { mutableStateOf(false) }
-    var previewStartElapsedMs by remember { mutableLongStateOf(0L) }
-    val previewTracks = remember { mutableStateListOf<PreviewTrack>() }
+    var previewJob by remember { mutableStateOf<Job?>(null) }
+    var previewPositionMs by remember { mutableLongStateOf(0L) }
+    var previewStartText by rememberSaveable { mutableStateOf("0") }
     var playingAudioIndex by remember { mutableStateOf(-1) }
     var singleAudioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var progressMsg by remember { mutableStateOf("Sẵn sàng") }
@@ -190,55 +188,18 @@ fun MixScreen(navController: NavController) {
     DisposableEffect(Unit) {
         onDispose {
             basePlayer?.release()
-            previewTracks.forEach { it.player.release() }
+            previewJob?.cancel()
             singleAudioPlayer?.release()
         }
     }
 
-    LaunchedEffect(isPreviewing) {
+    // A changed project must never keep playing an obsolete render graph.
+    val previewProjectKey = listOf(baseUriText, baseStarts, baseEnds, baseVolume, basePan,
+        basePansStr, muteBaseVideo, loopBg, autoDuck, advPanEnabled, isMixModeVideo, bgAudios.toList())
+    LaunchedEffect(previewProjectKey) {
         if (isPreviewing) {
-            while (isActive) {
-                val currentMs = android.os.SystemClock.elapsedRealtime() - previewStartElapsedMs
-                var anyPendingOrPlaying = false
-                for (track in previewTracks) {
-                    val p = track.player
-                    val notStartedYet = currentMs < track.startMs
-                    val inRange = currentMs >= track.startMs && (track.endMs == null || currentMs <= track.endMs)
-                    if (notStartedYet) {
-                        anyPendingOrPlaying = true
-                        if (p.isPlaying) {
-                            p.pause()
-                            p.seekTo(0)
-                        }
-                    } else if (inRange) {
-                        val expectedPos = currentMs - track.startMs
-                        if (p.playbackState != androidx.media3.common.Player.STATE_ENDED) {
-                            anyPendingOrPlaying = true
-                            if (!p.isPlaying) {
-                                if (kotlin.math.abs(p.currentPosition - expectedPos) > 300) {
-                                    p.seekTo(expectedPos)
-                                }
-                                p.volume = track.maxVolume
-                                p.play()
-                            } else if (kotlin.math.abs(p.currentPosition - expectedPos) > 1000) {
-                                p.seekTo(expectedPos)
-                            }
-                        }
-                    } else {
-                        if (p.isPlaying) {
-                            p.pause()
-                            p.seekTo(0)
-                        }
-                    }
-                }
-                if (!anyPendingOrPlaying && previewTracks.isNotEmpty()) {
-                    previewTracks.forEach { it.player.release() }
-                    previewTracks.clear()
-                    isPreviewing = false
-                    break
-                }
-                kotlinx.coroutines.delay(80)
-            }
+            previewJob?.cancel()
+            progressMsg = "Đã đổi cấu hình; hãy phát lại để nghe đúng bản mix mới"
         }
     }
 
@@ -283,6 +244,7 @@ fun MixScreen(navController: NavController) {
 
 
     fun toggleBasePlayer() {
+        if (isPreviewing || isProcessing) return
         if (baseUri == null) {
             Toast.makeText(context, "Chưa chọn file gốc", Toast.LENGTH_SHORT).show()
             return
@@ -321,339 +283,165 @@ fun MixScreen(navController: NavController) {
         }
     }
 
+    data class TrackSnapshot(
+        val uri: Uri, val segments: List<TimelineSegment>, val gain: Float,
+        val pan: Int, val pans: List<Int>, val name: String,
+    )
+    data class ProjectSnapshot(
+        val base: TrackSnapshot, val backgrounds: List<TrackSnapshot>,
+        val video: Boolean, val mute: Boolean, val loop: Boolean, val duck: Boolean, val fade: Double,
+    )
+
+    fun snapshotProject(): ProjectSnapshot {
+        val uri = requireNotNull(baseUri) { "Chưa chọn file gốc" }
+        require(bgAudios.isNotEmpty()) { "Cần ít nhất 1 nhạc nền" }
+        fun track(source: Uri, starts: String, ends: String, gain: Float, pan: Int, pans: String, name: String): TrackSnapshot {
+            val parsed = TimelineSegments.parse(starts, ends)
+            val segments = requireNotNull(parsed.segments) { "$name: ${parsed.error ?: "Mốc thời gian không hợp lệ"}" }
+            val advanced = if (advPanEnabled) pans.split(",").mapNotNull { it.trim().toIntOrNull() } else emptyList()
+            return TrackSnapshot(source, segments, gain, pan, advanced, name)
+        }
+        return ProjectSnapshot(
+            track(uri, baseStarts, baseEnds, baseVolume, basePan, basePansStr, baseName),
+            bgAudios.map { track(it.uri, it.starts, it.ends, it.volume, it.pan, it.pansStr, it.name) },
+            isMixModeVideo, muteBaseVideo, loopBg, autoDuck,
+            SettingsManager.getFadeDurationSec(context).toDouble(),
+        )
+    }
+
+    suspend fun preparePlan(project: ProjectSnapshot): MixRenderPlan = withContext(Dispatchers.IO) {
+        fun read(track: TrackSnapshot): MixTrackConfig {
+            val retriever = android.media.MediaMetadataRetriever()
+            val duration: Long
+            val hasAudio: Boolean
+            try {
+                retriever.setDataSource(context, track.uri)
+                duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+                hasAudio = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true)
+            } finally {
+                retriever.release()
+            }
+            require(duration > 0L) { "Không đọc được thời lượng: ${track.name}" }
+            val input = mediaEngine.getSafParameter(track.uri) ?: error("Không đọc được: ${track.name}")
+            return MixTrackConfig(input, duration, track.segments, track.gain, track.pan, track.pans, hasAudio)
+        }
+        val base = read(project.base)
+        val backgrounds = project.backgrounds.map(::read)
+        require(backgrounds.all { it.hasAudio }) { "Nhạc nền không chứa luồng âm thanh hợp lệ" }
+        MixRenderPlan.build(base, backgrounds, project.video, project.mute, project.loop, project.duck, project.fade)
+    }
+
     fun togglePreviewMix() {
-        if (baseUri == null || bgAudios.isEmpty()) {
-            Toast.makeText(context, "Cần 1 File gốc và ít nhất 1 Nhạc nền", Toast.LENGTH_SHORT).show()
+        if (previewJob != null) {
+            previewJob?.cancel()
             return
         }
-
-        if (isPreviewing) {
-            basePlayer?.pause()
-            previewTracks.forEach { it.player.release() }
-            previewTracks.clear()
-            isPreviewing = false
-        } else {
-            singleAudioPlayer?.release()
-            singleAudioPlayer = null
-            playingAudioIndex = -1
-
-            val (baseSegs, baseErr) = parseSegmentsStrict(baseStarts, baseEnds)
-            if (baseErr != null) { Toast.makeText(context, "Lỗi Video gốc: $baseErr", Toast.LENGTH_LONG).show(); return }
-
-            for ((index, bg) in bgAudios.withIndex()) {
-                val (_, bgErr) = parseSegmentsStrict(bg.starts, bg.ends)
-                if (bgErr != null) { Toast.makeText(context, "Lỗi Nhạc ${index + 1}: $bgErr", Toast.LENGTH_LONG).show(); return }
+        if (isProcessing) return
+        val project = runCatching { snapshotProject() }.getOrElse {
+            Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
+            return
+        }
+        val start = previewStartText.trim().toLongOrNull()
+        if (start == null || start < 0L) {
+            Toast.makeText(context, "Mốc nghe thử phải là mili-giây không âm", Toast.LENGTH_LONG).show()
+            return
+        }
+        basePlayer?.pause()
+        isBasePlaying = false
+        singleAudioPlayer?.release()
+        singleAudioPlayer = null
+        playingAudioIndex = -1
+        previewPositionMs = start
+        isPreviewing = true
+        progressMsg = "Đang khởi tạo mixer PCM đồng bộ..."
+        previewJob = coroutineScope.launch {
+            try {
+                val plan = preparePlan(project)
+                require(start < plan.durationMs) { "Mốc nghe thử nằm ngoài timeline" }
+                MixPreviewEngine.play(context, plan, start,
+                    onPosition = { previewPositionMs = it },
+                    onStarted = { progressMsg = "Đang nghe thử bản mix (đầy đủ hiệu ứng)" },
+                )
+                progressMsg = "Đã phát hết timeline"
+            } catch (cancelled: CancellationException) {
+                if (progressMsg.startsWith("Đang")) progressMsg = "Đã dừng nghe thử"
+                throw cancelled
+            } catch (error: Exception) {
+                progressMsg = "Không thể nghe thử: ${error.message}"
+                DiagnosticLogger.error("MixScreen", "mix_preview_failed", message = error.message, error = error)
+            } finally {
+                isPreviewing = false
+                previewJob = null
             }
-
-            basePlayer?.pause()
-            isBasePlaying = false
-
-            previewTracks.forEach { it.player.release() }
-            previewTracks.clear()
-
-            val effectiveBaseVol = if (isMixModeVideo && muteBaseVideo) 0f else baseVolume
-            val baseParsed = TimelineSegments.parse(baseStarts, baseEnds).segments.orEmpty()
-            baseParsed.forEach { seg ->
-                val p = ExoPlayer.Builder(context).build().apply {
-                    setMediaItem(MediaItem.fromUri(baseUri!!))
-                    volume = 0f
-                    prepare()
-                }
-                previewTracks.add(PreviewTrack(p, seg.startMs, seg.endMs, effectiveBaseVol))
-            }
-
-            bgAudios.forEach { bg ->
-                val bgParsed = TimelineSegments.parse(bg.starts, bg.ends).segments.orEmpty()
-                bgParsed.forEach { seg ->
-                    val p = ExoPlayer.Builder(context).build().apply {
-                        setMediaItem(MediaItem.fromUri(bg.uri))
-                        volume = 0f
-                        if (loopBg) repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
-                        prepare()
-                    }
-                    previewTracks.add(PreviewTrack(p, seg.startMs, seg.endMs, bg.volume))
-                }
-            }
-            previewStartElapsedMs = android.os.SystemClock.elapsedRealtime()
-            isPreviewing = true
         }
     }
 
-    fun getCurrentPlayerMs(): Int {
-        return try {
-            basePlayer?.currentPosition?.toInt() ?: 0
-        } catch (e: Exception) { 0 }
-    }
+    fun getCurrentPlayerMs(): Long =
+        if (isPreviewing) previewPositionMs else basePlayer?.currentPosition ?: 0L
 
     fun startProcessing() {
-        try {
-            if (baseUri == null || bgAudios.isEmpty()) {
-                Toast.makeText(context, "Cần 1 File gốc và ít nhất 1 Nhạc nền", Toast.LENGTH_SHORT).show()
-                return
-            }
+        if (isProcessing || previewJob != null) return
+        val project = runCatching { snapshotProject() }.getOrElse {
+            Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
+            return
+        }
+        basePlayer?.pause()
+        isBasePlaying = false
+        singleAudioPlayer?.release()
+        singleAudioPlayer = null
+        playingAudioIndex = -1
+        isProcessing = true
+        progressMsg = "Đang chuẩn bị ghép..."
+        hasOutput = false
 
-            val (baseSegments, baseErr) = parseSegmentsStrict(baseStarts, baseEnds)
-            if (baseErr != null) { Toast.makeText(context, "Lỗi mốc Video gốc: $baseErr", Toast.LENGTH_LONG).show(); return }
-            val bgAudiosSnapshot = bgAudios.toList()
-            val bgSegments = mutableListOf<List<Pair<Double, Double>>>()
-            for ((index, bg) in bgAudiosSnapshot.withIndex()) {
-                val (segments, bgErr) = parseSegmentsStrict(bg.starts, bg.ends)
-                if (bgErr != null) { Toast.makeText(context, "Lỗi mốc Nhạc ${index + 1}: $bgErr", Toast.LENGTH_LONG).show(); return }
-                bgSegments += requireNotNull(segments)
-            }
-            val baseSegmentsSnapshot = requireNotNull(baseSegments)
-            
-            isProcessing = true
-            progressMsg = "Đang chuẩn bị ghép..."
-            hasOutput = false
-            
-            coroutineScope.launch(Dispatchers.IO) {
-                var pendingOutput: File? = null
-                try {
-                    val baseSaf = mediaEngine.getSafParameter(baseUri!!)
-                    if (baseSaf == null) {
-                        withContext(Dispatchers.Main) { Toast.makeText(context, "Lỗi đọc file gốc", Toast.LENGTH_SHORT).show(); isProcessing=false }
-                        return@launch
-                    }
-                    
-                    val ext = if (isMixModeVideo) "mp4" else SettingsManager.getAudioFormatExt(context)
-                    val outputFile = FileExportManager.resultFile(context, "mixed", ext)
-                    pendingOutput = outputFile
-                    
-                    val amixDuration = if (isMixModeVideo || loopBg) "first" else "longest"
-                    
-                    // Build filter_complex string
-                    val filter = java.lang.StringBuilder()
-                    
-                    // Build inputs without pre-trimming so we don't cut the original audio.
-                    // The user specifically requested: "tuyệt đối không được cắt đoạn âm thanh nào đây là tính năng ghép âm thanh"
-                    // So we use adelay to pad the stream with silence instead.
-                    val inputArgs = java.lang.StringBuilder()
-                    inputArgs.append("-i \"$baseSaf\" ")
-
-                    var hasBaseAudio = true
-                    var baseDurationMs = 0L
-                    try {
-                        val retriever = android.media.MediaMetadataRetriever()
-                        retriever.setDataSource(context, baseUri!!)
-                        val hasAudioStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
-                        if (hasAudioStr == null || hasAudioStr == "no") {
-                            hasBaseAudio = false
-                        }
-                        val durationStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        if (durationStr != null) {
-                            baseDurationMs = durationStr.toLongOrNull() ?: 0L
-                        }
-                        retriever.release()
-                    } catch (e: Exception) {
-                    }
-                    val baseDurationSec = if (baseDurationMs > 0) baseDurationMs / 1000.0 else 10.0
-
-                    val bgDurationsMs = bgAudiosSnapshot.map { bg ->
-                        try {
-                            val r = android.media.MediaMetadataRetriever()
-                            r.setDataSource(context, bg.uri)
-                            val d = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                            r.release()
-                            d
-                        } catch (_: Exception) { 0L }
-                    }
-
-                    bgAudiosSnapshot.forEach { bg ->
-                        val bgSaf = mediaEngine.getSafParameter(bg.uri)
-                        if (bgSaf == null) {
-                            withContext(Dispatchers.Main) { Toast.makeText(context, "Lỗi đọc nhạc nền: ${bg.name}", Toast.LENGTH_SHORT).show() }
-                            isProcessing = false
-                            return@launch
-                        }
-                        if (loopBg) inputArgs.append("-stream_loop -1 ")
-                        inputArgs.append("-i \"$bgSaf\" ")
-                    }
-
-                    val baseStartsList = baseSegmentsSnapshot.map { it.first }
-                    val baseEndsList = baseSegmentsSnapshot.map { it.second }
-
-                    val buildTrackPauseFilter = { inputIdx: Int, starts: List<Double>, ends: List<Double>, trackVol: Float, defaultPan: Int, pansStr: String, outName: String, trackDurationSec: Double ->
-                        val localFilter = java.lang.StringBuilder()
-                        val pansList = pansStr.split(",").mapNotNull { it.trim().toIntOrNull() }
-                        val globalFadeSec = SettingsManager.getFadeDurationSec(context).toDouble()
-                        val fi = globalFadeSec
-                        val fo = globalFadeSec
-
-                        if (starts.isEmpty()) {
-                            localFilter.append("[$inputIdx:a]volume=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[$outName]; ")
-                        } else {
-                            val n = starts.size
-                            localFilter.append("[$inputIdx:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[fmt_$inputIdx]; ")
-
-                            val sourceLabel = "[fmt_$inputIdx]"
-
-                            if (n > 1) {
-                                localFilter.append("${sourceLabel}asplit=$n")
-                                for (j in 0 until n) localFilter.append("[split_${inputIdx}_$j]")
-                                localFilter.append("; ")
-                            } else {
-                                localFilter.append("${sourceLabel}anull[split_${inputIdx}_0]; ")
-                            }
-
-                            val mixInputs = java.lang.StringBuilder()
-
-                            for (j in 0 until n) {
-                                val s = starts[j]
-                                val e = if (j < ends.size && ends[j] > s) ends[j] else -1.0
-
-                                val trimFilter = if (e > 0 && e > s) {
-                                    val trimEnd = e - s
-                                    "atrim=0:$trimEnd,"
-                                } else ""
-
-                                val panVal = if (advPanEnabled && j < pansList.size) pansList[j] else defaultPan
-                                val panGain = AudioMath.stereoPan(panVal)
-                                val panFilter = "pan=stereo|c0=${panGain.left}*c0|c1=${panGain.right}*c1"
-
-                                val durationToFade = if (e > 0) e - s else trackDurationSec
-                                val safeFadeIn = AudioMath.clampedFadeDuration(fi, durationToFade)
-                                val safeFadeOut = AudioMath.clampedFadeDuration(fo, durationToFade)
-                                val fadeIn = if (safeFadeIn > 0) "afade=t=in:st=0:d=$safeFadeIn," else ""
-                                val fadeOut = if (safeFadeOut > 0) "afade=t=out:st=${durationToFade - safeFadeOut}:d=$safeFadeOut," else ""
-
-                                val delayMs = (s * 1000).toLong()
-                                val delayStr = if (delayMs > 0) "adelay=${delayMs}|${delayMs}" else "anull"
-
-                                val segFilter = "${trimFilter}asetpts=PTS-STARTPTS,volume=$trackVol,${panFilter},${fadeIn}${fadeOut}${delayStr}"
-                                localFilter.append("[split_${inputIdx}_$j]${segFilter}[seg_${inputIdx}_$j]; ")
-                                mixInputs.append("[seg_${inputIdx}_$j]")
-                            }
-
-                            if (n > 1) {
-                                localFilter.append("${mixInputs}amix=inputs=$n:duration=longest:dropout_transition=0:normalize=0[$outName]; ")
-                            } else {
-                                localFilter.append("[seg_${inputIdx}_0]anull[$outName]; ")
-                            }
-                        }
-                        localFilter.toString()
-                    }
-
-                    val numInputs = 1 + bgAudiosSnapshot.size
-                    if (!hasBaseAudio) {
-                        filter.append("anullsrc=r=48000:cl=stereo:d=$baseDurationSec,aformat=sample_fmts=fltp:channel_layouts=stereo[a0]; ")
-                    } else if (muteBaseVideo) {
-                        filter.append("[0:a]volume=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a0]; ")
-                    } else {
-                        filter.append(buildTrackPauseFilter(0, baseStartsList, baseEndsList, baseVolume, basePan, basePansStr, "a0", baseDurationSec))
-                    }
-                    
-                    bgAudiosSnapshot.forEachIndexed { i, bg ->
-                        val actualStarts = bgSegments[i].map { it.first }
-                        val actualEnds = bgSegments[i].map { it.second }
-                        filter.append(buildTrackPauseFilter(i + 1, actualStarts, actualEnds, bg.volume, bg.pan, bg.pansStr, "a${i+1}", bgDurationsMs[i] / 1000.0))
-                    }
-                    
-                    if (autoDuck && !muteBaseVideo && hasBaseAudio && bgAudiosSnapshot.isNotEmpty()) {
-                        // Ducking (Sidechain compression)
-                        for (i in 1..bgAudiosSnapshot.size) {
-                            filter.append("[a$i]")
-                        }
-                        if (bgAudiosSnapshot.size > 1) {
-                            // Let the background mix be 'longest' so it doesn't get cut off prematurely before ducking
-                            filter.append("amix=inputs=${bgAudiosSnapshot.size}:duration=longest:dropout_transition=2:normalize=0[bg_mixed]; ")
-                        } else {
-                            filter.append("volume=1[bg_mixed]; ")
-                        }
-                        
-                        // Tách âm thanh gốc thành 2 đường: 1 để ghép đầu ra, 1 để làm sidechain điều khiển
-                        filter.append("[a0]asplit=2[base_out][base_sc]; ")
-                        
-                        // Thêm apad cho sidechain để không làm cắt cụt nhạc nền (tránh lỗi bug FFmpeg truncates amix based on sidechaincompress)
-                        filter.append("[base_sc]apad[base_sc_padded]; ")
-                        
-                        // Áp dụng hiệu ứng sidechaincompress (Bóp âm lượng bg_mixed dựa trên base_sc)
-                        filter.append("[bg_mixed][base_sc_padded]sidechaincompress=threshold=0.08:ratio=5.0:attack=100:release=1000[bg_ducked]; ")
-                        
-                        // Ghép đường âm thanh gốc (base_out) với nhạc nền đã được tự động ducking (bg_ducked)
-                        // final duration=first ensures the output follows the length of base_out (video)
-                        filter.append("[base_out][bg_ducked]amix=inputs=2:duration=${amixDuration}:dropout_transition=2:normalize=0[mixed_uncapped]; ")
-                    } else {
-                        if (numInputs > 1) {
-                            for (i in 0 until numInputs) {
-                                filter.append("[a$i]")
-                            }
-                            // normalize=0 ngăn chặn việc FFmpeg tự động giảm âm lượng tổng thể xuống (vd 3 input thì chia 3) gây nhỏ tiếng nghiêm trọng
-                            filter.append("amix=inputs=$numInputs:duration=${amixDuration}:dropout_transition=2:normalize=0[mixed_uncapped]; ")
-                        } else {
-                            filter.append("[a0]volume=1.0[mixed_uncapped]; ")
-                        }
-                    }
-                    // Thêm Limiter ở bước cuối cùng để chống xé tiếng (clipping) nếu tổng âm lượng vượt quá 0dB
-                    filter.append("[mixed_uncapped]alimiter=limit=0.9886:level=0:latency=1[outa]")
-                    
-                    val acodec = if (isMixModeVideo) "-c:a aac" else SettingsManager.getAudioCodecArg(context)
-                    val abitrateArg = SettingsManager.getAudioBitrateArg(context)
-                    val abitrate = if (isMixModeVideo) {
-                        "-b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k"
-                    } else if (!(acodec.contains("flac") || acodec.contains("pcm"))) {
-                        abitrateArg
-                    } else {
-                        ""
-                    }
-                    
-                    val vcodec = if (isMixModeVideo) "-c:v copy -movflags +faststart" else ""
-                    val maps = if (isMixModeVideo) "-map 0:v? -map \"[outa]\"" else "-map \"[outa]\""
-                    
-                    val command = "-y $inputArgs -filter_complex \"$filter\" $maps $vcodec $acodec $abitrate \"${outputFile.absolutePath}\""
-                    
+        coroutineScope.launch {
+            var pendingOutput: File? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val plan = preparePlan(project)
+                    val ext = if (project.video) "mp4" else SettingsManager.getAudioFormatExt(context)
+                    val output = FileExportManager.resultFile(context, "mixed", ext)
+                    pendingOutput = output
+                    val acodec = if (project.video) "-c:a aac" else SettingsManager.getAudioCodecArg(context)
+                    val abitrate = if (project.video) "-b:a ${SettingsManager.getAudioBitrateInt(context) / 1000}k"
+                    else if (!(acodec.contains("flac") || acodec.contains("pcm"))) SettingsManager.getAudioBitrateArg(context)
+                    else ""
+                    val vcodec = if (project.video) "-c:v copy -movflags +faststart" else ""
+                    val maps = if (project.video) "-map 0:v:0 -map ${MixRenderPlan.quoted("[outa]")}" else "-map ${MixRenderPlan.quoted("[outa]")}"
+                    val command = "-y ${plan.inputs} -filter_complex ${MixRenderPlan.quoted(plan.graph)} $maps $vcodec $acodec $abitrate ${MixRenderPlan.quoted(output.absolutePath)}"
+                    var succeeded = false
                     mediaEngine.executeFFmpegCommand(command, diagnosticPhase = "mix_media").collect { state ->
                         withContext(Dispatchers.Main) {
                             when (state) {
                                 is MediaEngine.ExecutionState.Connecting -> progressMsg = "Khởi tạo..."
                                 is MediaEngine.ExecutionState.Progress -> {
-                                    val percent = AudioMath.progressPercent(state.timeInMilliseconds, baseDurationMs)
-                                    progressMsg = if (baseDurationMs > 0L) "Đang xử lý: $percent%" else "Đang xử lý…"
+                                    val percent = AudioMath.progressPercent(state.timeInMilliseconds, plan.durationMs)
+                                    progressMsg = "Đang xử lý: $percent%"
                                 }
-                                is MediaEngine.ExecutionState.Success -> {
-                                    require(outputFile.isFile && outputFile.length() > 0L) { "Không tạo được tệp kết quả" }
-                                    progressMsg = "Ghép thành công!"
-                                    isProcessing = false
-                                    hasOutput = true
-                                    outputPath = outputFile.absolutePath
-                                    pendingOutput = null
-                                }
-                                is MediaEngine.ExecutionState.Error -> {
-                                    pendingOutput?.delete()
-                                    progressMsg = "Lỗi FFmpeg."
-                                    isProcessing = false
-                                    Toast.makeText(context, "Ghép thất bại!", Toast.LENGTH_SHORT).show()
-                                }
+                                is MediaEngine.ExecutionState.Success -> succeeded = true
+                                is MediaEngine.ExecutionState.Error -> error("Ghép thất bại: ${state.failStackTrace}")
                             }
                         }
                     }
-                } catch (cancelled: CancellationException) {
-                    pendingOutput?.delete()
-                    throw cancelled
-                } catch(e: Exception) {
-                    pendingOutput?.delete()
-                    DiagnosticLogger.error(
-                        component = "MixScreen",
-                        event = "mix_pipeline_failed",
-                        message = e.message,
-                        error = e,
-                    )
+                    require(succeeded && output.isFile && output.length() > 0L) { "Không tạo được tệp kết quả" }
                     withContext(Dispatchers.Main) {
-                        progressMsg = "Ngoại lệ: ${e.message}"
-                        isProcessing = false
-                        Toast.makeText(context, "Lỗi Coroutine: ${e.message}", Toast.LENGTH_LONG).show()
+                        progressMsg = "Ghép thành công!"
+                        hasOutput = true
+                        outputPath = output.absolutePath
+                        pendingOutput = null
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                pendingOutput?.delete()
+                throw cancelled
+            } catch (error: Exception) {
+                pendingOutput?.delete()
+                progressMsg = "Lỗi: ${error.message}"
+                DiagnosticLogger.error("MixScreen", "mix_pipeline_failed", message = error.message, error = error)
+            } finally {
+                isProcessing = false
             }
-        } catch(e: Exception) {
-            DiagnosticLogger.error(
-                component = "MixScreen",
-                event = "mix_start_failed",
-                message = e.message,
-                error = e,
-            )
-            Toast.makeText(context, "Lỗi khi bắt đầu: ${e.message}", Toast.LENGTH_LONG).show()
-            isProcessing = false
         }
     }
 
@@ -686,6 +474,7 @@ fun MixScreen(navController: NavController) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { showLiveConsole = true },
+                    enabled = !isPreviewing && !isProcessing,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
                 ) {
@@ -784,7 +573,7 @@ fun MixScreen(navController: NavController) {
                 valueRange = 0f..100f
             )
 
-            Button(onClick = { toggleBasePlayer() }, modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = { toggleBasePlayer() }, enabled = !isPreviewing && !isProcessing, modifier = Modifier.fillMaxWidth()) {
                 Text(if (isBasePlaying) "Tạm dừng File Gốc" else "Phát File Gốc")
             }
             
@@ -855,6 +644,7 @@ fun MixScreen(navController: NavController) {
                             valueRange = 0f..100f
                         )
                         Button(
+                            enabled = !isPreviewing && !isProcessing,
                             onClick = {
                                 if (playingAudioIndex == index) {
                                     singleAudioPlayer?.pause()
@@ -906,17 +696,29 @@ fun MixScreen(navController: NavController) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
+            OutlinedTextField(
+                value = previewStartText,
+                onValueChange = { previewStartText = it },
+                enabled = !isPreviewing && !isProcessing,
+                label = { Text("Mốc nghe thử (ms)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (isPreviewing) Text("Vị trí nghe thử: $previewPositionMs ms")
+            Text("Nghe thử đồng bộ từ cùng bộ lọc xuất tệp. Thay đổi cấu hình sẽ dừng bản nghe thử cũ.",
+                style = MaterialTheme.typography.bodySmall)
             Button(
                 onClick = { togglePreviewMix() },
+                enabled = !isProcessing,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary)
             ) {
-                Text(if (isPreviewing) "⏹ DỪNG NGHE THỬ SƠ BỘ" else "▶ NGHE THỬ SƠ BỘ (Tất cả)")
+                Text(if (isPreviewing) "⏹ DỪNG NGHE THỬ" else "▶ NGHE THỬ ĐỒNG BỘ (Tất cả)")
             }
 
             Button(
                 onClick = { startProcessing() },
-                enabled = !isProcessing,
+                enabled = !isProcessing && !isPreviewing,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer)
             ) {
@@ -930,6 +732,8 @@ fun MixScreen(navController: NavController) {
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         ResultFileActions(file = File(outputPath))
+                        OutlinedButton(onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(File(outputPath)))) },
+                            modifier = Modifier.fillMaxWidth()) { Text("Phân tích bản mix") }
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(if (isMixModeVideo) "▶ Xem video hoặc Nghe file kết quả:" else "▶ Nghe file kết quả:", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
                         com.aistudio.mediatool.ui.components.VideoPlayer(uri = Uri.fromFile(File(outputPath)))

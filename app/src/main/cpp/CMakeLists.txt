@@ -105,3 +105,6 @@ target_link_libraries(
     android
     log
 )
+
+# Independent audio analyzer; existing spatial targets are unchanged.
+add_subdirectory(audio_analysis)

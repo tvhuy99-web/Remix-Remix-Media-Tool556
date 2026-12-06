@@ -73,7 +73,7 @@ private data class PendingStemStart(
 )
 
 @Composable
-fun StemScreen(onNavigateBack: () -> Unit) {
+fun StemScreen(onNavigateBack: () -> Unit, onAnalyze: ((Uri) -> Unit)? = null) {
     val context = LocalContext.current
     val stemViewModel: StemViewModel = viewModel()
     val downloadState by stemViewModel.downloadState.collectAsStateWithLifecycle()
@@ -233,6 +233,12 @@ fun StemScreen(onNavigateBack: () -> Unit) {
                 LaunchedEffect(choices.map { it.id }) {
                     if (choices.none { it.id == resultSelectionId }) {
                         resultSelectionId = choices.firstOrNull()?.id.orEmpty()
+                    }
+                }
+                if (onAnalyze != null && choices.isNotEmpty()) {
+                    val chosen = choices.firstOrNull { it.id == resultSelectionId } ?: choices.first()
+                    OutlinedButton(onClick = { onAnalyze(chosen.uri) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Phân tích âm thanh đang chọn")
                     }
                 }
                 AudioResultContent(

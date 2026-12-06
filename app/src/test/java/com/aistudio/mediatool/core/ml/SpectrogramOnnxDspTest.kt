@@ -10,6 +10,24 @@ import org.junit.Test
 
 class SpectrogramOnnxDspTest {
     @Test
+    fun complexMaskInPlaceMatchesSeparateDestination() {
+        val contract = SpectrogramOnnxContract(
+            nFft = 8, hopLength = 2, frequencyBins = 5, timeFrames = 5,
+            chunkFrames = 8, windowType = SpectrogramWindowType.PERIODIC_HANN,
+            normalized = false, zeroDcBin = true,
+            outputType = SpectrogramOutputType.COMPLEX_VOCAL_MASK, outputStemCount = 1,
+        )
+        val dsp = SpectrogramOnnxDsp(contract)
+        val input = FloatArray(contract.inputTensorElements) { (it % 11 - 5) / 8f }
+        val mask = FloatArray(input.size) { (it % 7 - 3) / 4f }
+        val separate = FloatArray(input.size)
+        dsp.applyComplexMask(input, mask, separate)
+        val inplace = input.copyOf()
+        dsp.applyComplexMask(inplace, mask, inplace)
+        org.junit.Assert.assertArrayEquals(separate, inplace, 0f)
+    }
+
+    @Test
     fun periodicHannUnnormalizedRoundTripPreservesSignal() {
         val contract = SpectrogramOnnxContract(
             nFft = 16,

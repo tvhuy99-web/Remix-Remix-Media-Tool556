@@ -68,6 +68,9 @@ enum class SoundstageExportFormat(
     WAV("WAV không nén 24-bit", "wav", "-c:a pcm_s24le"),
     MP3_320("MP3 320 kbps", "mp3", "-c:a libmp3lame -b:a 320k"),
     FLAC("FLAC lossless 24-bit", "flac", "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24"),
+    WAV_FLOAT32("WAV float32", "wav", "-c:a pcm_f32le"),
+    WAV16("WAV 16-bit", "wav", "-c:a pcm_s16le"),
+    FLAC16("FLAC lossless 16-bit", "flac", "-c:a flac -sample_fmt s16"),
     ;
 
     companion object {

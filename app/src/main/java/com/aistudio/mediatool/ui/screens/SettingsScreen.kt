@@ -150,7 +150,7 @@ fun SettingsScreen(navController: NavController) {
                 )
                 SimpleDropdown(
                     label = "Định dạng âm thanh",
-                    values = listOf("M4A", "MP3", "WAV", "FLAC"),
+                    values = com.aistudio.mediatool.core.media.AudioOutputFormat.entries.map { it.label },
                     selectedIndex = fmtIndex,
                     onSelected = { fmtIndex = it },
                 )

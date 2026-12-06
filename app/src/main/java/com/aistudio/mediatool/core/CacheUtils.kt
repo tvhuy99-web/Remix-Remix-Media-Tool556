@@ -6,8 +6,12 @@ import com.aistudio.mediatool.core.diagnostics.DiagnosticRedactor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import com.aistudio.mediatool.core.ml.AiWorkerGate
+import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 
 object CacheUtils {
+    private val startupCleanupStarted = AtomicBoolean(false)
     private const val DEFAULT_MAX_AGE_MS = 48L * 60L * 60L * 1000L
 
     data class CleanupResult(val scanned: Int, val deleted: Int, val failures: Int)
@@ -18,6 +22,10 @@ object CacheUtils {
         excludeFiles: List<File> = emptyList(),
         maxAgeMs: Long = DEFAULT_MAX_AGE_MS,
     ): CleanupResult = withContext(Dispatchers.IO) {
+        // Activity recreation is not a cold process start. Never run a second sweep
+        // while a screen/worker may be consuming previously imported files.
+        if (AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0 ||
+            !startupCleanupStarted.compareAndSet(false, true)) return@withContext CleanupResult(0, 0, 0)
         val now = System.currentTimeMillis()
         val persisted = TaskStateStore.outputFiles(context)
         val excludedPaths = (excludeFiles + persisted)
@@ -31,6 +39,8 @@ object CacheUtils {
             scanned++
             runCatching {
                 if (file == context.cacheDir) return@runCatching
+                if (AiWorkerGate.shared.isBusy() || MediaProcessingForegroundController.snapshot().first > 0) return@runCatching
+                if (file.toRelativeString(context.cacheDir).substringBefore(File.separator) == "recordings") return@runCatching
                 if (file.isFile) {
                     val canonical = file.canonicalPath
                     val isExcluded = canonical in excludedPaths

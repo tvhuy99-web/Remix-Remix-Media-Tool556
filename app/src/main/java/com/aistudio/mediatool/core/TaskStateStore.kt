@@ -13,6 +13,8 @@ data class PersistentTaskState(
     val message: String? = null,
     val outputPaths: List<String> = emptyList(),
     val startedAt: Long = System.currentTimeMillis(),
+    val namedOutputs: Map<String, String> = emptyMap(),
+    val outputOrderKnown: Boolean = true,
 )
 
 /**
@@ -23,7 +25,8 @@ object TaskStateStore {
     private const val PREFS = "persistent_task_state_v2"
     private const val KNOWN_TYPES_KEY = "known_types"
 
-    fun save(context: Context, state: PersistentTaskState) {
+    @Synchronized
+    fun save(context: Context, state: PersistentTaskState, durable: Boolean = false) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val prefix = prefix(state.type)
         val knownTypes = prefs.getStringSet(KNOWN_TYPES_KEY, emptySet()).orEmpty().toMutableSet()
@@ -48,9 +51,13 @@ object TaskStateStore {
         state.outputPaths.forEachIndexed { index, path ->
             editor.putString("${prefix}output.$index", path)
         }
-        editor.apply()
+        prefs.all.keys.filter { it.startsWith("${prefix}namedOutput.") }.forEach(editor::remove)
+        state.namedOutputs.forEach { (role, path) -> editor.putString("${prefix}namedOutput.$role", path) }
+        if (durable) check(editor.commit()) { "Không thể lưu trạng thái tác vụ" }
+        else editor.apply()
     }
 
+    @Synchronized
     fun load(context: Context, type: String): PersistentTaskState? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val prefix = prefix(type)
@@ -80,6 +87,9 @@ object TaskStateStore {
             message = prefs.getString("${prefix}message", null),
             outputPaths = outputs,
             startedAt = prefs.getLong("${prefix}startedAt", 0L),
+            namedOutputs = prefs.all.entries.filter { it.key.startsWith("${prefix}namedOutput.") && it.value is String }
+                .associate { it.key.removePrefix("${prefix}namedOutput.") to (it.value as String) },
+            outputOrderKnown = outputCount >= 0 && outputs.size == outputCount,
         )
     }
 
@@ -92,6 +102,7 @@ object TaskStateStore {
     fun outputFiles(context: Context): List<File> =
         loadAll(context).flatMap { it.outputPaths }.map(::File).filter(::isValidOutput)
 
+    @Synchronized
     fun clear(context: Context, type: String) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val prefix = prefix(type)

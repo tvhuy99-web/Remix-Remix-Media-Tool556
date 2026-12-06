@@ -33,6 +33,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -47,11 +49,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.media.RecordingManager
-import androidx.compose.runtime.mutableStateOf
-import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
+import com.aistudio.mediatool.core.media.RecordingProfile
+import com.aistudio.mediatool.core.media.WavRecorder
+import com.aistudio.mediatool.ui.components.CompactDropdown
+import androidx.compose.material3.LinearProgressIndicator
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.VideoPlayer
@@ -69,12 +74,20 @@ fun RecordScreen(navController: NavController) {
     val recordingTimeSec by RecordingManager.recordingTimeSec.collectAsStateWithLifecycle()
     val outputFile by RecordingManager.outputFile.collectAsStateWithLifecycle()
     val hasUnsavedFile by RecordingManager.hasUnsavedFile.collectAsStateWithLifecycle()
+    val isPlaybackReady by RecordingManager.isPlaybackReady.collectAsStateWithLifecycle()
     val lastError by RecordingManager.lastError.collectAsStateWithLifecycle()
     var selectedSource by rememberSaveable { mutableIntStateOf(SOURCE_MICROPHONE) }
     val recordPrefs = remember { context.applicationContext.getSharedPreferences("record_prefs", Context.MODE_PRIVATE) }
-    var includeUnknownUsage by remember {
-        mutableStateOf(recordPrefs.getBoolean("internal_include_unknown_usage", false))
-    }
+    var includeUnknownUsage by remember { mutableStateOf(recordPrefs.getBoolean("internal_include_unknown_usage", false)) }
+    var microphoneProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.AAC.ordinal) }
+    var internalProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.WAV16.ordinal) }
+    val options = if (selectedSource == SOURCE_INTERNAL) RecordingProfile.entries.drop(1) else RecordingProfile.entries
+    val profile = RecordingProfile.entries.getOrElse(if (selectedSource == SOURCE_INTERNAL) internalProfile else microphoneProfile) { RecordingProfile.WAV16 }
+    val signal by WavRecorder.signal.collectAsStateWithLifecycle()
+    val activeProfile by RecordingManager.recordingProfile.collectAsStateWithLifecycle()
+    val activeInternal by RecordingManager.recordingInternal.collectAsStateWithLifecycle()
+    val displayProfile = if (isRecording || isStarting || isFinalizing) activeProfile else profile
+    val displayInternal = if (isRecording || isStarting || isFinalizing) activeInternal else selectedSource == SOURCE_INTERNAL
 
     val projectionManager = remember {
         context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -84,7 +97,7 @@ fun RecordScreen(navController: NavController) {
     ) { result ->
         val permissionData = result.data
         if (result.resultCode == Activity.RESULT_OK && permissionData != null) {
-            RecordingManager.startInternalRecording(context, result.resultCode, permissionData, includeUnknownUsage)
+            RecordingManager.startInternalRecording(context, result.resultCode, permissionData, profile, includeUnknownUsage)
         } else {
             Toast.makeText(context, "Bạn chưa cấp quyền ghi âm hệ thống", Toast.LENGTH_SHORT).show()
         }
@@ -92,7 +105,7 @@ fun RecordScreen(navController: NavController) {
 
     fun startForSelectedSource() {
         when (selectedSource) {
-            SOURCE_MICROPHONE -> RecordingManager.startRecording(context)
+            SOURCE_MICROPHONE -> RecordingManager.startRecording(context, profile)
             SOURCE_INTERNAL -> {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                     Toast.makeText(context, "Ghi âm hệ thống cần Android 10 trở lên", Toast.LENGTH_SHORT).show()
@@ -173,13 +186,27 @@ fun RecordScreen(navController: NavController) {
                         modifier = Modifier.padding(bottom = 12.dp),
                     )
                 }
+                CompactDropdown(
+                    label = "Định dạng ghi âm",
+                    values = options.map { it.label },
+                    selectedIndex = options.indexOf(profile).coerceAtLeast(0),
+                    onSelected = { index ->
+                        if (selectedSource == SOURCE_INTERNAL) internalProfile = options[index].ordinal
+                        else microphoneProfile = options[index].ordinal
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (profile != RecordingProfile.AAC) Text(
+                    "Thu PCM trực tiếp; 24-bit/float32 không đồng nghĩa phần cứng có độ phân giải 24/32-bit. FLAC được nén và kiểm chứng sau khi dừng.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
 
             Text(
-                text = if (selectedSource == SOURCE_MICROPHONE) {
+                text = if (displayProfile == RecordingProfile.AAC) {
                     "AAC ${SettingsManager.getAudioBitrateInt(context) / 1_000} kbps • M4A"
                 } else {
-                    "PCM stereo 44,1 kHz • WAV"
+                    "${displayProfile.label} • ${if (displayInternal) "stereo 44,1 kHz" else "mono 48 kHz"}"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -207,7 +234,8 @@ fun RecordScreen(navController: NavController) {
                     isFinalizing -> "Đang hoàn tất và ghi header..."
                     isRecording && isPaused -> "Đã tạm dừng"
                     isRecording -> "Đang ghi âm"
-                    hasUnsavedFile -> "Bản ghi đã sẵn sàng"
+                    hasUnsavedFile && isPlaybackReady -> "Bản ghi đã sẵn sàng"
+                    hasUnsavedFile -> "Đã giữ tệp ghi âm bị gián đoạn"
                     else -> "Sẵn sàng ghi âm"
                 },
                 textAlign = TextAlign.Center,
@@ -248,6 +276,26 @@ fun RecordScreen(navController: NavController) {
             }
 
             if (isRecording) {
+                if (displayProfile != RecordingProfile.AAC && !isPaused) {
+                    signal?.let { level ->
+                        Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(level.captureSource, style = MaterialTheme.typography.bodySmall)
+                                level.peakDbfs.forEachIndexed { channel, peak ->
+                                    val name = if (level.peakDbfs.size == 1) "Mono" else if (channel == 0) "L" else "R"
+                                    Text("$name · Peak ${"%.1f".format(java.util.Locale.US, peak)} dBFS · RMS ${"%.1f".format(java.util.Locale.US, level.rmsDbfs[channel])} dBFS")
+                                    LinearProgressIndicator(progress = { ((peak+60f)/60f).coerceIn(0f,1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = if (peak >= -0.1f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                                }
+                                Text("Mẫu chạm toàn thang: ${level.fullScaleSamples}")
+                                level.remainingSeconds?.let { Text("Dung lượng còn lại ước tính: ${it/60} phút ${it%60} giây") }
+                            }
+                        }
+                    }
+                } else if (displayProfile == RecordingProfile.AAC) {
+                    Text("Đồng hồ Peak/RMS đầy đủ có trong chế độ PCM lossless.", style = MaterialTheme.typography.bodySmall)
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -280,18 +328,26 @@ fun RecordScreen(navController: NavController) {
             }
 
             val recordedFile = outputFile
-            if (hasUnsavedFile && recordedFile != null) {
+            if (hasUnsavedFile && recordedFile != null && !isFinalizing && !isRecording && !isStarting) {
                 Column(
                     modifier = Modifier.padding(top = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text("Nghe lại", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
-                            VideoPlayer(uri = Uri.fromFile(recordedFile))
+                    if (isPlaybackReady) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text("Nghe lại", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
+                                VideoPlayer(uri = Uri.fromFile(recordedFile))
+                            }
                         }
+                    } else {
+                        Text("Tệp chưa thể phát. Hãy lưu bản gốc nếu muốn khôi phục bằng công cụ khác.")
                     }
-                    ResultFileActions(file = recordedFile)
+                    ResultFileActions(file = recordedFile, saveLabel = if (isPlaybackReady) "Lưu" else "Lưu tệp gốc")
+                    if (isPlaybackReady) OutlinedButton(
+                        onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(recordedFile))) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Phân tích bản ghi") }
                     OutlinedButton(
                         onClick = { RecordingManager.clearOutputFile(context) },
                         modifier = Modifier

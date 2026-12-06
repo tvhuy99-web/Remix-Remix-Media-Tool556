@@ -32,6 +32,7 @@ import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,7 +82,10 @@ import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioPlayer
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGesture
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureBindingsStore
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureClassifier
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureId
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentRoomAction
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentQualityTier
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentSimulationOptions
 import com.aistudio.mediatool.core.spatial.environment.GesturePoint
@@ -89,12 +93,21 @@ import com.aistudio.mediatool.core.spatial.environment.ListenerPose
 import com.aistudio.mediatool.core.spatial.environment.RoomDimensions
 import com.aistudio.mediatool.core.spatial.environment.SavedEnvironmentPreset
 import com.aistudio.mediatool.core.spatial.environment.findCollidingWallObstacleSegment
+import com.aistudio.mediatool.core.spatial.environment.findSafeListenerSpawnPose
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.launch
+
+private class HeadOrientationRef {
+    @Volatile var yawDeg: Float = 0f
+    @Volatile var pitchDeg: Float = 0f
+    var lastUiYawDeg: Float = 0f
+    var lastUiUpdateMs: Long = 0L
+}
 
 private enum class EnvironmentMenuState {
     ROOM,
@@ -114,7 +127,9 @@ private enum class AddSpeakerModeOption(val labelVi: String) {
 private enum class EnvironmentSettingItem(val titleVi: String) {
     REFLECTIONS_MIX("Độ vang phòng"),
     DIRECT_MIX("Âm trực tiếp"),
-    HEAD_TRACKING("Theo dõi xoay đầu"),
+    MOVEMENT_MODE("Kiểu di chuyển"),
+    HEAD_TRACKING("Xoay theo điện thoại"),
+    RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
     LIVE_QUALITY("Chất lượng nghe trực tiếp"),
     EXPORT_QUALITY("Chất lượng xuất tệp"),
 }
@@ -188,7 +203,7 @@ fun InteractiveEnvironmentOverlay(
 
     val startZ = remember(roomDims) { 1.65f.coerceIn(0.4f, roomDims.heightZ - 0.25f) }
     var listenerPose by remember(safePreset.id) {
-        mutableStateOf(ListenerPose(x = 0f, y = 0f, z = startZ, yawDeg = 0f))
+        mutableStateOf(findSafeListenerSpawnPose(roomDims, safePreset.walls, startZ))
     }
     var stepMeters by remember { mutableFloatStateOf(0.5f) }
     var heldDeviceId by remember { mutableStateOf<String?>(null) }
@@ -197,13 +212,13 @@ fun InteractiveEnvironmentOverlay(
     var lastSpokenText by remember { mutableStateOf("") }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
-    // Multi-tap tracking for 1-finger double-tap & 2-finger double/triple-tap
-    var lastSingleTapMs by remember { mutableLongStateOf(0L) }
-    var twoFingerTapCount by remember { mutableIntStateOf(0) }
-    var lastTwoFingerTapMs by remember { mutableLongStateOf(0L) }
-    var twoFingerTapJob by remember { mutableStateOf<Job?>(null) }
+    var pendingTapFingers by remember { mutableIntStateOf(0) }
+    var pendingTapCount by remember { mutableIntStateOf(0) }
+    var lastTapTimeMs by remember { mutableLongStateOf(0L) }
+    var pendingTapJob by remember { mutableStateOf<Job?>(null) }
+    var roomGestureMap by remember { mutableStateOf(EnvironmentGestureBindingsStore.load(context)) }
+    var rebindingAction by remember { mutableStateOf<EnvironmentRoomAction?>(null) }
 
-    // Accessible dialogs (stay visible when user turns TalkBack ON to operate them)
     var showSaveDialog by remember { mutableStateOf(false) }
     var saveFileNameInput by remember { mutableStateOf("") }
     var isExporting by remember { mutableStateOf(false) }
@@ -233,29 +248,72 @@ fun InteractiveEnvironmentOverlay(
     var deleteConfirmArmedForId by remember { mutableStateOf<String?>(null) }
     var liveSimOptions by remember { mutableStateOf(EnvironmentSimulationOptions()) }
     var exportQualityTier by remember { mutableStateOf(EnvironmentQualityTier.HIGH_FIDELITY) }
+    var moveRelativeToFacing by remember { mutableStateOf(false) }
     var headTrackingEnabled by remember { mutableStateOf(false) }
-    var headYawOffsetDeg by remember { mutableFloatStateOf(0f) }
-    var headPitchOffsetDeg by remember { mutableFloatStateOf(0f) }
+    val headOrientationRef = remember { HeadOrientationRef() }
+    var uiHeadYawDeg by remember { mutableFloatStateOf(0f) }
 
     fun effectiveListenerPose(
         base: ListenerPose = listenerPose,
-        hYaw: Float = if (headTrackingEnabled) headYawOffsetDeg else 0f,
-        hPitch: Float = if (headTrackingEnabled) headPitchOffsetDeg else 0f,
+        hYaw: Float = if (headTrackingEnabled) headOrientationRef.yawDeg else 0f,
+        hPitch: Float = if (headTrackingEnabled) headOrientationRef.pitchDeg else 0f,
     ): ListenerPose = base.copy(
         yawDeg = ((base.yawDeg + hYaw) + 540f) % 360f - 180f,
         pitchDeg = hPitch.coerceIn(-85f, 85f),
     )
 
+    fun positionInFrontOf(pose: ListenerPose, distanceM: Float): Triple<Float, Float, Float> {
+        val yawRad = Math.toRadians(pose.yawDeg.toDouble())
+        val fwdX = sin(yawRad).toFloat()
+        val fwdY = cos(yawRad).toFloat()
+        val halfX = roomDims.widthX * 0.48f
+        val halfY = roomDims.lengthY * 0.48f
+        val targetX = (pose.x + fwdX * distanceM).coerceIn(-halfX, halfX)
+        val targetY = (pose.y + fwdY * distanceM).coerceIn(-halfY, halfY)
+        val targetZ = pose.z.coerceIn(0.15f, roomDims.heightZ - 0.15f)
+        val blocked = findCollidingWallObstacleSegment(
+            walls = safePreset.walls,
+            fromX = pose.x,
+            fromY = pose.y,
+            fromZ = pose.z,
+            toX = targetX,
+            toY = targetY,
+            toZ = targetZ,
+            listenerRadiusM = 0.12f,
+        )
+        return if (blocked != null) {
+            Triple(pose.x, pose.y, targetZ)
+        } else {
+            Triple(targetX, targetY, targetZ)
+        }
+    }
+
+    fun syncHeldSpeakerWithPose(pose: ListenerPose) {
+        val heldId = heldDeviceId ?: return
+        val (hx, hy, hz) = positionInFrontOf(pose, 0.4f)
+        player.moveDevice(heldId, hx, hy, hz)
+    }
+
     val headTracker = remember(player) {
         HeadTrackingController(context) { yawDeg, pitchDeg ->
-            headYawOffsetDeg = yawDeg
-            headPitchOffsetDeg = pitchDeg
+            headOrientationRef.yawDeg = yawDeg
+            headOrientationRef.pitchDeg = pitchDeg
             player.updateListenerPose(
                 listenerPose.copy(
                     yawDeg = ((listenerPose.yawDeg + yawDeg) + 540f) % 360f - 180f,
                     pitchDeg = pitchDeg.coerceIn(-85f, 85f),
                 ),
             )
+            if (menuState == EnvironmentMenuState.ROOM) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - headOrientationRef.lastUiUpdateMs >= 50L &&
+                    abs(yawDeg - headOrientationRef.lastUiYawDeg) >= 1.5f
+                ) {
+                    headOrientationRef.lastUiUpdateMs = nowMs
+                    headOrientationRef.lastUiYawDeg = yawDeg
+                    uiHeadYawDeg = yawDeg
+                }
+            }
         }
     }
 
@@ -330,8 +388,10 @@ fun InteractiveEnvironmentOverlay(
             headTracker.start()
         } else {
             headTracker.stop()
-            headYawOffsetDeg = 0f
-            headPitchOffsetDeg = 0f
+            headOrientationRef.yawDeg = 0f
+            headOrientationRef.pitchDeg = 0f
+            headOrientationRef.lastUiYawDeg = 0f
+            uiHeadYawDeg = 0f
             player.updateListenerPose(effectiveListenerPose())
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -357,7 +417,7 @@ fun InteractiveEnvironmentOverlay(
     DisposableEffect(Unit) {
         onDispose {
             exportJob?.cancel()
-            twoFingerTapJob?.cancel()
+            pendingTapJob?.cancel()
             sfx.close()
             runCatching {
                 tts.stop()
@@ -402,19 +462,23 @@ fun InteractiveEnvironmentOverlay(
                     speak(err.message ?: "Không nạp được cặp loa Stereo.")
                 }
             } else {
+                val frontDist = minOf(0.9f, minOf(roomDims.widthX, roomDims.lengthY) * 0.22f).coerceAtLeast(0.45f)
+                val (placeX, placeY, placeZ) = positionInFrontOf(pos, frontDist)
+                val speakerYaw = ((pos.yawDeg + 180f) + 540f) % 360f - 180f
                 val result = player.addDeviceAt(
                     uri = uri,
                     displayName = displayName,
-                    x = pos.x,
-                    y = pos.y,
-                    z = pos.z,
+                    x = placeX,
+                    y = placeY,
+                    z = placeZ,
                     autoPlay = false,
+                    yawDeg = speakerYaw,
                 )
                 isLoadingDevice = false
                 result.onSuccess { dev ->
                     vibrate(45L, 200)
                     player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
-                    speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName}.")
+                    speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName} ở trước mặt.")
                 }.onFailure { err ->
                     vibrate(90L, 255)
                     sfx.playLimitError()
@@ -484,7 +548,7 @@ fun InteractiveEnvironmentOverlay(
                 val result = EnvironmentAudioExporter.exportFromListenerPose(
                     context = context,
                     preset = safePreset,
-                    listenerPose = effectiveListenerPose(),
+                    listenerPose = listenerPose,
                     devices = placedDevices,
                     customFileName = customName,
                     simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
@@ -584,12 +648,16 @@ fun InteractiveEnvironmentOverlay(
             "Độ vang phòng: ${(liveSimOptions.reflectionsMix * 100f).roundToInt()}%"
         EnvironmentSettingItem.DIRECT_MIX ->
             "Âm trực tiếp: ${(liveSimOptions.directMix * 100f).roundToInt()}%"
+        EnvironmentSettingItem.MOVEMENT_MODE ->
+            "Kiểu di chuyển: ${if (moveRelativeToFacing) "Theo hướng mặt" else "Theo la bàn Bắc Nam"}"
         EnvironmentSettingItem.HEAD_TRACKING ->
             if (!headTracker.isAvailable) {
-                "Theo dõi xoay đầu: Thiết bị không hỗ trợ"
+                "Xoay theo điện thoại: Thiết bị không hỗ trợ"
             } else {
-                "Theo dõi xoay đầu: ${if (headTrackingEnabled) "Bật" else "Tắt"}"
+                "Xoay theo điện thoại: ${if (headTrackingEnabled) "Bật" else "Tắt"}"
             }
+        EnvironmentSettingItem.RECENTER_HEAD_TRACKING ->
+            if (headTrackingEnabled) "Căn giữa lại góc xoay: Sẵn sàng" else "Căn giữa lại góc xoay: Cần bật xoay theo điện thoại"
         EnvironmentSettingItem.LIVE_QUALITY -> {
             val label = if (liveSimOptions.qualityTier == EnvironmentQualityTier.HIGH_FIDELITY) {
                 "Chi tiết cao"
@@ -629,11 +697,17 @@ fun InteractiveEnvironmentOverlay(
                 sfx.playAdjustTick(isUp)
                 speak("Âm trực tiếp ${(nextVal * 100f).roundToInt()} phần trăm.")
             }
+            EnvironmentSettingItem.MOVEMENT_MODE -> {
+                moveRelativeToFacing = !moveRelativeToFacing
+                vibrate(25L, 140)
+                sfx.playAdjustTick(moveRelativeToFacing)
+                speak(describeEnvSetting(item))
+            }
             EnvironmentSettingItem.HEAD_TRACKING -> {
                 if (!headTracker.isAvailable) {
                     vibrate(60L, 200)
                     sfx.playLimitError()
-                    speak("Thiết bị không có cảm biến xoay đầu.")
+                    speak("Thiết bị không có cảm biến xoay.")
                 } else {
                     val next = !headTrackingEnabled
                     headTrackingEnabled = next
@@ -643,7 +717,24 @@ fun InteractiveEnvironmentOverlay(
                     }
                     vibrate(25L, 140)
                     sfx.playAdjustTick(next)
-                    speak("Theo dõi xoay đầu: ${if (next) "Bật" else "Tắt"}.")
+                    speak("Xoay theo điện thoại: ${if (next) "Bật" else "Tắt"}.")
+                }
+            }
+            EnvironmentSettingItem.RECENTER_HEAD_TRACKING -> {
+                if (!headTrackingEnabled) {
+                    vibrate(60L, 200)
+                    sfx.playLimitError()
+                    speak("Xoay theo điện thoại đang tắt.")
+                } else {
+                    headTracker.recenter()
+                    headOrientationRef.yawDeg = 0f
+                    headOrientationRef.pitchDeg = 0f
+                    headOrientationRef.lastUiYawDeg = 0f
+                    uiHeadYawDeg = 0f
+                    player.updateListenerPose(effectiveListenerPose())
+                    vibrate(25L, 140)
+                    sfx.playTurnTick()
+                    speak("Đã căn giữa lại góc xoay.")
                 }
             }
             EnvironmentSettingItem.LIVE_QUALITY -> {
@@ -767,25 +858,39 @@ fun InteractiveEnvironmentOverlay(
         val next = candidate
         listenerPose = next
         player.updateListenerPose(effectiveListenerPose(next))
+        syncHeldSpeakerWithPose(next)
 
         if (hitWall) {
-            vibrate(75L, 240)
-            val impactX = when {
-                rawX > halfX -> next.x + 0.55f
-                rawX < -halfX -> next.x - 0.55f
-                else -> next.x
+            val isSolidBoundary = when {
+                rawY > halfY -> safePreset.hasNorthWall
+                rawY < -halfY -> safePreset.hasSouthWall
+                rawX > halfX -> safePreset.hasEastWall
+                rawX < -halfX -> safePreset.hasWestWall
+                rawZ > maxZ -> safePreset.hasCeiling
+                else -> safePreset.hasFloor
             }
-            val impactY = when {
-                rawY > halfY -> next.y + 0.55f
-                rawY < -halfY -> next.y - 0.55f
-                else -> next.y
+            if (isSolidBoundary) {
+                vibrate(75L, 240)
+                val impactX = when {
+                    rawX > halfX -> next.x + 0.55f
+                    rawX < -halfX -> next.x - 0.55f
+                    else -> next.x
+                }
+                val impactY = when {
+                    rawY > halfY -> next.y + 0.55f
+                    rawY < -halfY -> next.y - 0.55f
+                    else -> next.y
+                }
+                val impactZ = when {
+                    rawZ > maxZ -> next.z + 0.55f
+                    rawZ < minZ -> 0.10f
+                    else -> next.z
+                }
+                player.play3dWallBump(impactX, impactY, impactZ)
+            } else {
+                vibrate(40L, 150)
+                sfx.playLimitError()
             }
-            val impactZ = when {
-                rawZ > maxZ -> next.z + 0.55f
-                rawZ < minZ -> 0.10f
-                else -> next.z
-            }
-            player.play3dWallBump(impactX, impactY, impactZ)
             val wallLabel = when {
                 rawY > halfY -> if (safePreset.hasNorthWall) "Chạm tường Bắc" else "Chạm mép Bắc"
                 rawY < -halfY -> if (safePreset.hasSouthWall) "Chạm tường Nam" else "Chạm mép Nam"
@@ -933,13 +1038,14 @@ fun InteractiveEnvironmentOverlay(
                     }
                     vibrate(60L, 220)
                     sfx.playLimitError()
+                    val deletedLabel = if (dev.stereoGroupId != null) "cặp loa Stereo" else "loa ${dev.slotIndex + 1}"
                     if (remaining.isEmpty()) {
                         menuState = EnvironmentMenuState.ROOM
-                        speak("Đã xóa loa ${dev.slotIndex + 1}. Về phòng.")
+                        speak("Đã xóa $deletedLabel. Về phòng.")
                     } else {
                         menuState = EnvironmentMenuState.SPEAKER_LIST
                         focusedSpeakerListIdx = focusedSpeakerListIdx.coerceIn(0, remaining.lastIndex)
-                        speak("Đã xóa loa ${dev.slotIndex + 1}.")
+                        speak("Đã xóa $deletedLabel.")
                     }
                 }
             }
@@ -1142,7 +1248,9 @@ fun InteractiveEnvironmentOverlay(
             EnvironmentMenuState.ENVIRONMENT_SETTINGS -> {
                 val items = EnvironmentSettingItem.entries
                 val currentItem = items[focusedEnvSettingIdx.coerceIn(0, items.lastIndex)]
-                if (currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
+                if (currentItem == EnvironmentSettingItem.MOVEMENT_MODE ||
+                    currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
+                    currentItem == EnvironmentSettingItem.RECENTER_HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
                     currentItem == EnvironmentSettingItem.EXPORT_QUALITY
                 ) {
@@ -1209,69 +1317,44 @@ fun InteractiveEnvironmentOverlay(
         }
     }
 
-    fun handleTwoFingerDoubleTap() {
-        if (menuState == EnvironmentMenuState.ROOM) {
-            openSpeakerMenu()
-        } else {
-            closeMenuToRoom()
-        }
-    }
-
-    fun handleGesture(gesture: EnvironmentGesture) {
-        val now = System.currentTimeMillis()
-        if (gesture == EnvironmentGesture.SINGLE_TAP) {
-            if (now - lastSingleTapMs <= 380L) {
-                lastSingleTapMs = 0L
-                handleSingleFingerDoubleTap()
-            } else {
-                lastSingleTapMs = now
-            }
-            return
-        }
-        if (gesture == EnvironmentGesture.TWO_FINGER_TAP) {
-            if (now - lastTwoFingerTapMs <= 450L) {
-                twoFingerTapCount += 1
-            } else {
-                twoFingerTapCount = 1
-            }
-            lastTwoFingerTapMs = now
-            twoFingerTapJob?.cancel()
-            if (twoFingerTapCount >= 3) {
-                twoFingerTapCount = 0
-                lastTwoFingerTapMs = 0L
-                vibrate(35L, 160)
-                sfx.playMenuOpen()
-                speak("Hướng dẫn cử chỉ.")
-                showGestureGuideDialog = true
-            } else if (twoFingerTapCount == 2) {
-                twoFingerTapJob = scope.launch {
-                    delay(380L)
-                    twoFingerTapCount = 0
-                    lastTwoFingerTapMs = 0L
-                    handleTwoFingerDoubleTap()
+    fun executeRoomAction(action: EnvironmentRoomAction) {
+        when (action) {
+            EnvironmentRoomAction.MOVE_NORTH -> {
+                if (moveRelativeToFacing) {
+                    val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
+                    moveListener((sin(yawRad) * stepMeters).toFloat(), (cos(yawRad) * stepMeters).toFloat(), 0f, "Tiến")
+                } else {
+                    moveListener(0f, stepMeters, 0f, "Bắc")
                 }
             }
-            return
-        }
+            EnvironmentRoomAction.MOVE_SOUTH -> {
+                if (moveRelativeToFacing) {
+                    val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
+                    moveListener((-sin(yawRad) * stepMeters).toFloat(), (-cos(yawRad) * stepMeters).toFloat(), 0f, "Lùi")
+                } else {
+                    moveListener(0f, -stepMeters, 0f, "Nam")
+                }
+            }
+            EnvironmentRoomAction.MOVE_WEST -> {
+                if (moveRelativeToFacing) {
+                    val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
+                    moveListener((-cos(yawRad) * stepMeters).toFloat(), (sin(yawRad) * stepMeters).toFloat(), 0f, "Sang trái")
+                } else {
+                    moveListener(-stepMeters, 0f, 0f, "Tây")
+                }
+            }
+            EnvironmentRoomAction.MOVE_EAST -> {
+                if (moveRelativeToFacing) {
+                    val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
+                    moveListener((cos(yawRad) * stepMeters).toFloat(), (-sin(yawRad) * stepMeters).toFloat(), 0f, "Sang phải")
+                } else {
+                    moveListener(stepMeters, 0f, 0f, "Đông")
+                }
+            }
+            EnvironmentRoomAction.MOVE_Z_UP -> moveListener(0f, 0f, stepMeters, "Lên cao")
+            EnvironmentRoomAction.MOVE_Z_DOWN -> moveListener(0f, 0f, -stepMeters, "Xuống thấp")
 
-        // Reset tap timers on any non-tap gesture.
-        lastSingleTapMs = 0L
-        lastTwoFingerTapMs = 0L
-
-        if (menuState != EnvironmentMenuState.ROOM) {
-            handleMenuGesture(gesture)
-            return
-        }
-
-        when (gesture) {
-            EnvironmentGesture.MOVE_NORTH -> moveListener(0f, stepMeters, 0f, "Bắc")
-            EnvironmentGesture.MOVE_SOUTH -> moveListener(0f, -stepMeters, 0f, "Nam")
-            EnvironmentGesture.MOVE_WEST -> moveListener(-stepMeters, 0f, 0f, "Tây")
-            EnvironmentGesture.MOVE_EAST -> moveListener(stepMeters, 0f, 0f, "Đông")
-            EnvironmentGesture.MOVE_Z_UP -> moveListener(0f, 0f, stepMeters, "Lên cao")
-            EnvironmentGesture.MOVE_Z_DOWN -> moveListener(0f, 0f, -stepMeters, "Xuống thấp")
-
-            EnvironmentGesture.READ_COORDINATES -> {
+            EnvironmentRoomAction.READ_COORDINATES -> {
                 vibrate(25L, 120)
                 val held = heldDeviceId?.let { id -> placedDevices.firstOrNull { it.id == id } }
                 val nearby = player.findNearestDevice(listenerPose.x, listenerPose.y, listenerPose.z, 0.85f)
@@ -1283,26 +1366,36 @@ fun InteractiveEnvironmentOverlay(
                 speak("X ${formatCoord(listenerPose.x)}, Y ${formatCoord(listenerPose.y)}, Z ${formatCoord(listenerPose.z)}, hướng ${formatFacingVi(listenerPose.yawDeg)}.$extra")
             }
 
-            EnvironmentGesture.READ_ENVIRONMENT_INFO -> {
+            EnvironmentRoomAction.READ_ENVIRONMENT_INFO -> {
                 vibrate(25L, 120)
                 val rt60 = player.readAverageRt60Seconds()
                 val rt60Text = if (rt60 != null) " Độ vang trung bình ${formatCoord(rt60)} giây." else ""
                 speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa.$rt60Text")
             }
 
-            EnvironmentGesture.TOGGLE_STEP_SIZE -> {
+            EnvironmentRoomAction.TOGGLE_STEP_SIZE -> {
                 stepMeters = if (stepMeters < 0.75f) 1.0f else 0.5f
                 vibrate(30L, 140)
                 speak("Cỡ bước ${formatCoord(stepMeters)} mét.")
             }
 
-            EnvironmentGesture.EXIT_ENVIRONMENT -> {
+            EnvironmentRoomAction.EXIT_ENVIRONMENT -> {
                 vibrate(40L, 180)
                 sfx.playExit()
                 onExit()
             }
 
-            EnvironmentGesture.ADD_AUDIO_DEVICE -> {
+            EnvironmentRoomAction.TOGGLE_PLAY_ALL -> {
+                if (placedDevices.isEmpty()) {
+                    speak("Chưa có loa nào.")
+                } else {
+                    val nowPlaying = player.toggleAllPlayback()
+                    vibrate(30L, 150)
+                    speak(if (nowPlaying) "Phát tất cả." else "Tạm dừng tất cả.")
+                }
+            }
+
+            EnvironmentRoomAction.ADD_AUDIO_DEVICE -> {
                 if (isLoadingDevice) {
                     speak("Đang nạp tệp.")
                 } else if (placedDevices.size >= EnvironmentAudioPlayer.MAX_DEVICES) {
@@ -1321,7 +1414,7 @@ fun InteractiveEnvironmentOverlay(
                 }
             }
 
-            EnvironmentGesture.PICK_OR_PLACE_DEVICE -> {
+            EnvironmentRoomAction.PICK_OR_PLACE_DEVICE -> {
                 val currentlyHeldId = heldDeviceId
                 if (currentlyHeldId == null) {
                     val target = player.findNearestDevice(listenerPose.x, listenerPose.y, listenerPose.z, 0.85f)
@@ -1331,8 +1424,10 @@ fun InteractiveEnvironmentOverlay(
                         speak("Không có loa nào ở tọa độ này.")
                     } else {
                         heldDeviceId = target.id
+                        val (hx, hy, hz) = positionInFrontOf(listenerPose, 0.4f)
+                        player.moveDevice(target.id, hx, hy, hz)
                         vibrate(40L, 180)
-                        player.play3dDeviceCue(target.x, target.y, target.z, isPickup = true)
+                        player.play3dDeviceCue(hx, hy, hz, isPickup = true)
                         speak("Nhấc loa ${target.slotIndex + 1}: ${target.displayName}.")
                     }
                 } else {
@@ -1348,7 +1443,7 @@ fun InteractiveEnvironmentOverlay(
                 }
             }
 
-            EnvironmentGesture.SINGLE_LONG_PRESS -> {
+            EnvironmentRoomAction.OPEN_SAVE_MENU -> {
                 if (placedDevices.isEmpty()) {
                     vibrate(70L, 220)
                     sfx.playLimitError()
@@ -1363,28 +1458,126 @@ fun InteractiveEnvironmentOverlay(
                 }
             }
 
-            EnvironmentGesture.TURN_LEFT -> {
+            EnvironmentRoomAction.OPEN_SPEAKER_MENU -> openSpeakerMenu()
+
+            EnvironmentRoomAction.TURN_LEFT -> {
                 val nextYaw = ((listenerPose.yawDeg - 45f) + 540f) % 360f - 180f
-                listenerPose = listenerPose.copy(yawDeg = nextYaw)
-                player.updateListenerPose(effectiveListenerPose())
+                val nextPose = listenerPose.copy(yawDeg = nextYaw)
+                listenerPose = nextPose
+                player.updateListenerPose(effectiveListenerPose(nextPose))
+                syncHeldSpeakerWithPose(nextPose)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
             }
 
-            EnvironmentGesture.TURN_RIGHT -> {
+            EnvironmentRoomAction.TURN_RIGHT -> {
                 val nextYaw = ((listenerPose.yawDeg + 45f) + 540f) % 360f - 180f
-                listenerPose = listenerPose.copy(yawDeg = nextYaw)
-                player.updateListenerPose(effectiveListenerPose())
+                val nextPose = listenerPose.copy(yawDeg = nextYaw)
+                listenerPose = nextPose
+                player.updateListenerPose(effectiveListenerPose(nextPose))
+                syncHeldSpeakerWithPose(nextPose)
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
             }
-
-            EnvironmentGesture.SINGLE_TAP,
-            EnvironmentGesture.TWO_FINGER_TAP,
-            -> Unit
         }
+    }
+
+    fun dispatchPhysicalGesture(gestureId: EnvironmentGestureId) {
+        if (gestureId == EnvironmentGestureId.TAP_2_3) {
+            vibrate(35L, 160)
+            sfx.playMenuOpen()
+            speak("Bảng cử chỉ.")
+            showGestureGuideDialog = true
+            return
+        }
+
+        if (menuState != EnvironmentMenuState.ROOM) {
+            when (gestureId) {
+                EnvironmentGestureId.TAP_1_2 -> handleSingleFingerDoubleTap()
+                EnvironmentGestureId.TAP_2_2,
+                EnvironmentGestureId.SWIPE_DOWN_LEFT,
+                -> closeMenuToRoom()
+                EnvironmentGestureId.SWIPE_UP_LEFT -> handleMenuGesture(EnvironmentGesture.EXIT_ENVIRONMENT)
+                EnvironmentGestureId.SWIPE_RIGHT -> handleMenuGesture(EnvironmentGesture.MOVE_EAST)
+                EnvironmentGestureId.SWIPE_LEFT -> handleMenuGesture(EnvironmentGesture.MOVE_WEST)
+                EnvironmentGestureId.SWIPE_UP -> handleMenuGesture(EnvironmentGesture.MOVE_NORTH)
+                EnvironmentGestureId.SWIPE_DOWN -> handleMenuGesture(EnvironmentGesture.MOVE_SOUTH)
+                else -> Unit
+            }
+            return
+        }
+
+        val action = roomGestureMap.actionFor(gestureId)
+        if (action != null) {
+            executeRoomAction(action)
+        }
+    }
+
+    fun handleRawGestureId(raw: EnvironmentGestureId) {
+        val tapFingers = when (raw) {
+            EnvironmentGestureId.TAP_1_1 -> 1
+            EnvironmentGestureId.TAP_2_1 -> 2
+            EnvironmentGestureId.TAP_3_1 -> 3
+            EnvironmentGestureId.TAP_4_1 -> 4
+            else -> 0
+        }
+        if (tapFingers > 0) {
+            val now = System.currentTimeMillis()
+            if (pendingTapFingers == tapFingers && now - lastTapTimeMs <= 420L) {
+                pendingTapCount += 1
+            } else {
+                pendingTapFingers = tapFingers
+                pendingTapCount = 1
+            }
+            lastTapTimeMs = now
+            pendingTapJob?.cancel()
+
+            if (menuState != EnvironmentMenuState.ROOM && tapFingers == 1 && pendingTapCount == 2) {
+                pendingTapFingers = 0
+                pendingTapCount = 0
+                lastTapTimeMs = 0L
+                dispatchPhysicalGesture(EnvironmentGestureId.TAP_1_2)
+                return
+            }
+
+            if (pendingTapCount >= 3) {
+                val resolved = EnvironmentGestureId.tapFor(tapFingers, 3)
+                pendingTapFingers = 0
+                pendingTapCount = 0
+                lastTapTimeMs = 0L
+                if (resolved != null) dispatchPhysicalGesture(resolved)
+                return
+            }
+
+            val needWaitForTriple = tapFingers >= 2 || roomGestureMap.actionFor(EnvironmentGestureId.TAP_1_3) != null
+            if (!needWaitForTriple && tapFingers == 1 && pendingTapCount == 2) {
+                pendingTapFingers = 0
+                pendingTapCount = 0
+                lastTapTimeMs = 0L
+                dispatchPhysicalGesture(EnvironmentGestureId.TAP_1_2)
+                return
+            }
+
+            val scheduledFingers = pendingTapFingers
+            val scheduledCount = pendingTapCount
+            pendingTapJob = scope.launch {
+                delay(380L)
+                pendingTapFingers = 0
+                pendingTapCount = 0
+                lastTapTimeMs = 0L
+                val resolved = EnvironmentGestureId.tapFor(scheduledFingers, scheduledCount)
+                if (resolved != null) dispatchPhysicalGesture(resolved)
+            }
+            return
+        }
+
+        pendingTapJob?.cancel()
+        pendingTapFingers = 0
+        pendingTapCount = 0
+        lastTapTimeMs = 0L
+        dispatchPhysicalGesture(raw)
     }
 
     val minFirstLegPx = with(density) { 48.dp.toPx() }
@@ -1507,7 +1700,8 @@ fun InteractiveEnvironmentOverlay(
                                             count++
                                         }
                                         if (count > 0) {
-                                            EnvironmentGestureClassifier.classifyTwoFinger(
+                                            EnvironmentGestureClassifier.classifyMultiFingerId(
+                                                fingerCount = maxPointers.coerceIn(2, 4),
                                                 dxAvg = sumDx / count,
                                                 dyAvg = sumDy / count,
                                                 durationMs = durationMs,
@@ -1518,7 +1712,7 @@ fun InteractiveEnvironmentOverlay(
                                             null
                                         }
                                     } else {
-                                        EnvironmentGestureClassifier.classifySingleFinger(
+                                        EnvironmentGestureClassifier.classifySingleFingerId(
                                             points = singlePath,
                                             minFirstLegPx = minFirstLegPx,
                                             minSecondLegPx = minSecondLegPx,
@@ -1528,7 +1722,7 @@ fun InteractiveEnvironmentOverlay(
                                     }
 
                                     if (recognized != null) {
-                                        handleGesture(recognized)
+                                        handleRawGestureId(recognized)
                                     }
                                 }
                             }
@@ -1634,7 +1828,8 @@ fun InteractiveEnvironmentOverlay(
                                 }
 
                                 val lp = toCanvas(listenerPose.x, listenerPose.y)
-                                val yawRad = Math.toRadians(effectiveListenerPose().yawDeg.toDouble())
+                                val displayYawDeg = listenerPose.yawDeg + if (headTrackingEnabled) uiHeadYawDeg else 0f
+                                val yawRad = Math.toRadians(displayYawDeg.toDouble())
                                 val arrowEnd = Offset(
                                     lp.x + (sin(yawRad) * 28.0).toFloat(),
                                     lp.y - (cos(yawRad) * 28.0).toFloat(),
@@ -1859,30 +2054,18 @@ fun InteractiveEnvironmentOverlay(
             }
 
             if (showGestureGuideDialog) {
-                val guideItems = remember {
+                val fixedSubMenuItems = remember {
                     listOf(
-                        "Vuốt lên một ngón tay: Đi về phía Bắc",
-                        "Vuốt xuống một ngón tay: Đi về phía Nam",
-                        "Vuốt sang trái một ngón tay: Đi về phía Tây",
-                        "Vuốt sang phải một ngón tay: Đi về phía Đông",
-                        "Vuốt xuống rồi lên một ngón tay: Nâng độ cao Z",
-                        "Vuốt lên rồi xuống một ngón tay: Hạ độ cao Z",
-                        "Vuốt xuống rồi sang trái một ngón tay: Đọc tọa độ trong phòng, hoặc thoát ra ngoài ở mọi màn hình con",
-                        "Vuốt xuống rồi sang phải một ngón tay: Đọc tổng quan môi trường",
-                        "Vuốt lên rồi sang phải một ngón tay: Đổi cỡ bước 0,5 mét hoặc 1 mét",
-                        "Vuốt lên rồi sang trái một ngón tay: Thoát môi trường, hoặc quay lại danh sách loa",
-                        "Chạm hai lần một ngón tay: Phát hoặc tạm dừng tất cả loa, hoặc chọn mục trong menu",
-                        "Vuốt lên hai ngón tay: Chọn tệp và đặt loa mới tại vị trí đang đứng",
-                        "Vuốt xuống hai ngón tay: Nhấc hoặc đặt loa tại vị trí đang đứng",
-                        "Nhấn giữ một ngón tay: Lưu bản phối âm thanh 3D từ vị trí đang đứng",
-                        "Vuốt sang trái hoặc phải hai ngón tay: Xoay hướng mặt 45 độ",
-                        "Chạm hai lần hai ngón tay: Mở hoặc đóng menu điều khiển loa và thiết lập môi trường",
-                        "Chạm ba lần hai ngón tay: Mở màn hình hướng dẫn cử chỉ này",
+                        "Vuốt sang trái / phải một ngón tay: Chuyển mục trong menu con",
+                        "Vuốt lên / xuống một ngón tay: Tăng hoặc giảm giá trị mục đang chọn",
+                        "Chạm hai lần một ngón tay: Chọn hoặc kích hoạt mục đang chọn",
+                        "Vuốt lên rồi sang trái một ngón tay: Quay lại cấp menu trước",
+                        "Vuốt xuống rồi sang trái hoặc chạm hai lần hai ngón tay: Về thẳng bản đồ phòng",
                     )
                 }
                 AlertDialog(
                     onDismissRequest = { showGestureGuideDialog = false },
-                    title = { Text("Hướng dẫn cử chỉ Môi trường 3D") },
+                    title = { Text("Bảng cử chỉ Môi trường 3D") },
                     text = {
                         Column(
                             modifier = Modifier
@@ -1895,7 +2078,68 @@ fun InteractiveEnvironmentOverlay(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            guideItems.forEach { guide ->
+                            Text(
+                                text = "Chạm vào từng lệnh trên bản đồ để thay đổi cử chỉ. Các menu con luôn dùng cử chỉ mặc định.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            EnvironmentRoomAction.entries.forEach { action ->
+                                val bound = roomGestureMap.gestureFor(action)
+                                val customTag = if (roomGestureMap.isCustomized(action)) " (tùy chỉnh)" else ""
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = if (roomGestureMap.isCustomized(action)) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = "${action.labelVi}. Cử chỉ hiện tại: ${bound.labelVi}$customTag. Chạm để thay đổi."
+                                        }
+                                        .clickable {
+                                            rebindingAction = action
+                                            sfx.playMenuOpen()
+                                        },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = action.labelVi,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${bound.labelVi}$customTag",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics(mergeDescendants = true) {},
+                            ) {
+                                Text(
+                                    text = "${EnvironmentGestureId.TAP_2_3.labelVi}: Mở bảng cử chỉ này (cố định)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                )
+                            }
+                            Text(
+                                text = "Cử chỉ trong các menu con (mặc định)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                            fixedSubMenuItems.forEach { guide ->
                                 Surface(
                                     shape = MaterialTheme.shapes.small,
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1905,8 +2149,8 @@ fun InteractiveEnvironmentOverlay(
                                 ) {
                                     Text(
                                         text = guide,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     )
                                 }
                             }
@@ -1914,6 +2158,109 @@ fun InteractiveEnvironmentOverlay(
                     },
                     confirmButton = {
                         TextButton(onClick = { showGestureGuideDialog = false }) { Text("Đóng") }
+                    },
+                    dismissButton = {
+                        if (roomGestureMap.hasAnyCustomBinding()) {
+                            TextButton(
+                                onClick = {
+                                    roomGestureMap = EnvironmentGestureBindingsStore.resetAll(context)
+                                    sfx.playAdjustTick(false)
+                                    speak("Đã khôi phục tất cả cử chỉ mặc định.")
+                                },
+                            ) { Text("Khôi phục mặc định") }
+                        }
+                    },
+                )
+            }
+
+            rebindingAction?.let { targetAction ->
+                val currentGesture = roomGestureMap.gestureFor(targetAction)
+                AlertDialog(
+                    onDismissRequest = { rebindingAction = null },
+                    title = { Text("Gán cử chỉ cho: ${targetAction.labelVi}") },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
+                                    rebindingAction = null
+                                    sfx.playMenuClose()
+                                }
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (roomGestureMap.isCustomized(targetAction)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val res = roomGestureMap.resetAction(targetAction)
+                                        roomGestureMap = res.map
+                                        EnvironmentGestureBindingsStore.save(context, res.map)
+                                        rebindingAction = null
+                                        sfx.playAdjustTick(false)
+                                        speak("Đã khôi phục cử chỉ mặc định cho ${targetAction.labelVi}.")
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Khôi phục mặc định (${targetAction.defaultGesture.labelVi})")
+                                }
+                            }
+                            EnvironmentGestureId.assignableEntries.forEach { candidate ->
+                                val isCurrent = candidate == currentGesture
+                                val ownerAction = roomGestureMap.actionFor(candidate)?.takeIf { it != targetAction }
+                                val subtitle = when {
+                                    isCurrent -> "Đang dùng cho lệnh này"
+                                    ownerAction != null -> "Đang dùng cho: ${ownerAction.labelVi} (sẽ hoán đổi)"
+                                    else -> "Chưa gán"
+                                }
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = if (isCurrent) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = "${candidate.labelVi}. $subtitle"
+                                        }
+                                        .clickable {
+                                            val res = roomGestureMap.assign(targetAction, candidate)
+                                            roomGestureMap = res.map
+                                            EnvironmentGestureBindingsStore.save(context, res.map)
+                                            rebindingAction = null
+                                            sfx.playAdjustTick(true)
+                                            val swapped = res.swappedAction
+                                            val swappedGesture = res.swappedToGesture
+                                            if (swapped != null && swappedGesture != null) {
+                                                speak("Đã gán ${candidate.labelVi} cho ${targetAction.labelVi}. Lệnh ${swapped.labelVi} đổi sang ${swappedGesture.labelVi}.")
+                                            } else {
+                                                speak("Đã gán ${candidate.labelVi} cho ${targetAction.labelVi}.")
+                                            }
+                                        },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = candidate.labelVi,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                        )
+                                        Text(
+                                            text = subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { rebindingAction = null }) { Text("Hủy") }
                     },
                 )
             }

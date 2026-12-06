@@ -462,3 +462,63 @@ fun findCollidingWallObstacleSegment(
     }
     return bestHit
 }
+
+fun findSafeListenerSpawnPose(
+    room: RoomDimensions,
+    walls: List<WallObstacle>,
+    preferredZ: Float = 1.65f,
+    listenerRadiusM: Float = 0.22f,
+): ListenerPose {
+    val r = room.sanitized()
+    val z = preferredZ.coerceIn(0.4f, (r.heightZ - 0.25f).coerceAtLeast(0.4f))
+    if (walls.isEmpty()) {
+        return ListenerPose(x = 0f, y = 0f, z = z, yawDeg = 0f).clampedTo(r)
+    }
+
+    fun isFree(x: Float, y: Float): Boolean =
+        findCollidingWallObstacleSegment(
+            walls = walls,
+            fromX = x,
+            fromY = y,
+            fromZ = z,
+            toX = x,
+            toY = y,
+            toZ = z,
+            listenerRadiusM = listenerRadiusM,
+        ) == null
+
+    val candidates = listOf(
+        0f to 0f,
+        0f to (-r.lengthY * 0.15f),
+        0f to (-r.lengthY * 0.28f),
+        0f to (r.lengthY * 0.15f),
+        (-r.widthX * 0.22f) to (-r.lengthY * 0.15f),
+        (r.widthX * 0.22f) to (-r.lengthY * 0.15f),
+        (-r.widthX * 0.22f) to (r.lengthY * 0.15f),
+        (r.widthX * 0.22f) to (r.lengthY * 0.15f),
+    )
+    for ((cx, cy) in candidates) {
+        val clamped = ListenerPose(x = cx, y = cy, z = z, yawDeg = 0f).clampedTo(r)
+        if (isFree(clamped.x, clamped.y)) return clamped
+    }
+
+    var bestPose: ListenerPose? = null
+    var bestDistSq = Float.POSITIVE_INFINITY
+    val steps = 8
+    val maxX = r.widthX * 0.42f
+    val maxY = r.lengthY * 0.42f
+    for (ix in -steps..steps) {
+        val gx = (ix.toFloat() / steps.toFloat()) * maxX
+        for (iy in -steps..steps) {
+            val gy = (iy.toFloat() / steps.toFloat()) * maxY
+            if (isFree(gx, gy)) {
+                val dSq = gx * gx + gy * gy
+                if (dSq < bestDistSq) {
+                    bestDistSq = dSq
+                    bestPose = ListenerPose(x = gx, y = gy, z = z, yawDeg = 0f).clampedTo(r)
+                }
+            }
+        }
+    }
+    return bestPose ?: ListenerPose(x = 0f, y = 0f, z = z, yawDeg = 0f).clampedTo(r)
+}

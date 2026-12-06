@@ -20,7 +20,6 @@ class EnvironmentSoundEffects(context: Context) : Closeable {
 
     private val appContext = context.applicationContext
     private val released = AtomicBoolean(false)
-    private var stepAlternate = false
     private val loadedIds = ConcurrentHashMap.newKeySet<Int>()
     private val pendingPlay = ConcurrentHashMap<Int, Pair<Float, Float>>()
     private val sfxCacheDir = File(appContext.cacheDir, "env_sfx_cache").apply { mkdirs() }
@@ -45,12 +44,6 @@ class EnvironmentSoundEffects(context: Context) : Closeable {
             }
         }
 
-    private val idFootstepHard = loadAsset("env_sfx/footstep_hard.ogg")
-    private val idFootstepCarpet = loadAsset("env_sfx/footstep_carpet.ogg")
-    private val idWallBump = loadAsset("env_sfx/wall_bump.wav")
-    private val idElevateUp = loadAsset("env_sfx/elevate_up.wav")
-    private val idElevateDown = loadAsset("env_sfx/elevate_down.wav")
-    private val idDevicePickup = loadAsset("env_sfx/device_pickup.wav")
     private val idDevicePlace = loadAsset("env_sfx/device_place.wav")
     private val idTurnTick = loadAsset("env_sfx/turn_tick.wav")
     private val idMenuOpen = loadAsset("env_sfx/menu_open.wav")
@@ -93,16 +86,6 @@ class EnvironmentSoundEffects(context: Context) : Closeable {
         }
     }
 
-    fun playFootstep(isSoftFloor: Boolean) {
-        stepAlternate = !stepAlternate
-        val rate = if (stepAlternate) 1.05f else 0.94f
-        val id = if (isSoftFloor) idFootstepCarpet else idFootstepHard
-        play(id, volume = if (isSoftFloor) 0.92f else 0.85f, rate = rate)
-    }
-
-    fun playWallBump() = play(idWallBump, volume = 1.0f, rate = 0.95f)
-    fun playElevate(isUp: Boolean) = play(if (isUp) idElevateUp else idElevateDown, volume = 0.75f, rate = 1.0f)
-    fun playDevicePickup() = play(idDevicePickup, volume = 0.85f, rate = 1.05f)
     fun playDevicePlace() = play(idDevicePlace, volume = 0.95f, rate = 1.0f)
     fun playTurnTick() = play(idTurnTick, volume = 0.68f, rate = 1.0f)
     fun playMenuOpen() = play(idMenuOpen, volume = 0.80f, rate = 1.0f)

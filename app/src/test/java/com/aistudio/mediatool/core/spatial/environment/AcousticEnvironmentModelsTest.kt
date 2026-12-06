@@ -170,4 +170,33 @@ class AcousticEnvironmentModelsTest {
         )
         assertNull(escape)
     }
+
+    @Test
+    fun safeListenerSpawnAvoidsCenterWallObstacles() {
+        val room = RoomDimensions(widthX = 6.0f, lengthY = 8.0f, heightZ = 3.2f)
+        val openSpawn = findSafeListenerSpawnPose(room, emptyList())
+        assertEquals(0f, openSpawn.x, 1e-4f)
+        assertEquals(0f, openSpawn.y, 1e-4f)
+
+        val centerWall = WallObstacle(
+            id = "w_center",
+            centerX = 0f,
+            centerY = 0f,
+            centerZ = 1.6f,
+            width = 4.5f,
+            height = 3.2f,
+            thickness = 0.2f,
+            yawDeg = 0f,
+        )
+        val shifted = findSafeListenerSpawnPose(room, listOf(centerWall))
+        assertNull(
+            findCollidingWallObstacleSegment(
+                walls = listOf(centerWall),
+                fromX = shifted.x, fromY = shifted.y, fromZ = shifted.z,
+                toX = shifted.x, toY = shifted.y, toZ = shifted.z,
+            ),
+        )
+        assertTrue(shifted.x in -room.widthX * 0.5f..room.widthX * 0.5f)
+        assertTrue(shifted.y in -room.lengthY * 0.5f..room.lengthY * 0.5f)
+    }
 }

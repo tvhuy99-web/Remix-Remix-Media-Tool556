@@ -12,7 +12,9 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Random
 import java.util.UUID
+import kotlin.math.round
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -147,6 +149,7 @@ object EnvironmentAudioExporter {
                     val readBuf = ByteBuffer.wrap(rawReadBytes).order(ByteOrder.LITTLE_ENDIAN)
                     val pcm16Bytes = ByteArray(BLOCK_FRAMES * 4)
                     val pcm16Buf = ByteBuffer.wrap(pcm16Bytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val ditherRng = Random(0x5EED16L)
 
                     var rendered = 0L
                     while (rendered < maxFrames) {
@@ -184,7 +187,7 @@ object EnvironmentAudioExporter {
                         }
 
                         bridge.processMultiSourcePlanar(planarIn, EnvironmentAudioPlayer.MAX_DEVICES, stereoOut, chunk)
-                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, out)
+                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, ditherRng, out)
                         rendered += chunk
                         onProgress((rendered.toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.85f))
                     }
@@ -195,7 +198,7 @@ object EnvironmentAudioExporter {
                         currentCoroutineContext().ensureActive()
                         val chunk = minOf(BLOCK_FRAMES.toLong(), tailFrames - tailDone).toInt()
                         bridge.processTail(stereoOut, chunk)
-                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, out)
+                        writeFloatStereoAsPcm16(stereoOut, chunk, pcm16Buf, pcm16Bytes, ditherRng, out)
                         tailDone += chunk
                         onProgress(((maxFrames + tailDone).toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.90f))
                     }
@@ -244,13 +247,15 @@ object EnvironmentAudioExporter {
         frames: Int,
         pcm16Buf: ByteBuffer,
         pcm16Bytes: ByteArray,
+        ditherRng: Random,
         out: BufferedOutputStream,
     ) {
         pcm16Buf.clear()
         val totalSamples = frames * 2
         for (i in 0 until totalSamples) {
             val s = stereoOut[i].coerceIn(-1f, 1f)
-            val v = (s * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            val dither = ditherRng.nextFloat() - ditherRng.nextFloat()
+            val v = round(s * 32767f + dither).toInt().coerceIn(-32768, 32767).toShort()
             pcm16Buf.putShort(v)
         }
         out.write(pcm16Bytes, 0, totalSamples * 2)

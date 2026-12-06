@@ -89,7 +89,7 @@ data class SavedEnvironmentPreset(
             room = dims,
             surfaces = surfaces,
             walls = n.walls,
-            listener = ListenerPose(x = 0.0f, y = 0.0f, z = 1.65f.coerceAtMost(dims.heightZ - 0.2f)).clampedTo(dims),
+            listener = findSafeListenerSpawnPose(dims, n.walls),
             sources = AcousticEnvironmentConfig.defaultStereoSources(dims),
         )
     }

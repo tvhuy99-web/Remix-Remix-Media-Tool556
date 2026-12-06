@@ -141,4 +141,75 @@ class EnvironmentGestureClassifierTest {
             EnvironmentGestureClassifier.classifyTwoFinger(dxAvg = 40f, dyAvg = 0f, durationMs = 500L, minSwipePx = 70f, maxTapMovePx = 28f),
         )
     }
+
+    @Test
+    fun fullCompoundAndMultiFingerIdsClassifyCorrectly() {
+        assertEquals(
+            EnvironmentGestureId.SWIPE_LEFT_RIGHT,
+            EnvironmentGestureClassifier.classifySingleFingerId(
+                listOf(GesturePoint(300f, 200f), GesturePoint(180f, 200f), GesturePoint(310f, 205f)),
+                firstLeg,
+                secondLeg,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.SWIPE_RIGHT_UP,
+            EnvironmentGestureClassifier.classifySingleFingerId(
+                listOf(GesturePoint(200f, 300f), GesturePoint(320f, 300f), GesturePoint(325f, 180f)),
+                firstLeg,
+                secondLeg,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.SWIPE_3_LEFT,
+            EnvironmentGestureClassifier.classifyMultiFingerId(
+                fingerCount = 3, dxAvg = -110f, dyAvg = 8f, durationMs = 180L, minSwipePx = 70f, maxTapMovePx = 28f,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.SWIPE_4_UP,
+            EnvironmentGestureClassifier.classifyMultiFingerId(
+                fingerCount = 4, dxAvg = 4f, dyAvg = -120f, durationMs = 200L, minSwipePx = 70f, maxTapMovePx = 28f,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.HOLD_2,
+            EnvironmentGestureClassifier.classifyMultiFingerId(
+                fingerCount = 2, dxAvg = 3f, dyAvg = 2f, durationMs = 650L, minSwipePx = 70f, maxTapMovePx = 28f,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.HOLD_3,
+            EnvironmentGestureClassifier.classifyMultiFingerId(
+                fingerCount = 3, dxAvg = 2f, dyAvg = -4f, durationMs = 650L, minSwipePx = 70f, maxTapMovePx = 28f,
+            ),
+        )
+        assertEquals(
+            EnvironmentGestureId.TAP_4_1,
+            EnvironmentGestureClassifier.classifyMultiFingerId(
+                fingerCount = 4, dxAvg = 4f, dyAvg = 3f, durationMs = 120L, minSwipePx = 70f, maxTapMovePx = 28f,
+            ),
+        )
+    }
+
+    @Test
+    fun roomGestureBindingsSwapOneToOneAndRoundTripJson() {
+        val base = EnvironmentGestureMap.defaultMap()
+        val res1 = base.assign(EnvironmentRoomAction.OPEN_SAVE_MENU, EnvironmentGestureId.SWIPE_3_UP)
+        assertEquals(EnvironmentGestureId.SWIPE_3_UP, res1.map.gestureFor(EnvironmentRoomAction.OPEN_SAVE_MENU))
+        assertEquals(EnvironmentRoomAction.OPEN_SAVE_MENU, res1.map.actionFor(EnvironmentGestureId.SWIPE_3_UP))
+        assertNull(res1.swappedAction)
+
+        val res2 = res1.map.assign(EnvironmentRoomAction.TURN_LEFT, EnvironmentGestureId.SWIPE_3_UP)
+        assertEquals(EnvironmentGestureId.SWIPE_3_UP, res2.map.gestureFor(EnvironmentRoomAction.TURN_LEFT))
+        assertEquals(EnvironmentRoomAction.OPEN_SAVE_MENU, res2.swappedAction)
+        assertEquals(EnvironmentGestureId.SWIPE_2_LEFT, res2.map.gestureFor(EnvironmentRoomAction.OPEN_SAVE_MENU))
+
+        val reservedIgnored = res2.map.assign(EnvironmentRoomAction.TURN_LEFT, EnvironmentGestureId.TAP_2_3)
+        assertEquals(EnvironmentGestureId.SWIPE_3_UP, reservedIgnored.map.gestureFor(EnvironmentRoomAction.TURN_LEFT))
+
+        val restored = EnvironmentGestureBindingsStore.fromJson(EnvironmentGestureBindingsStore.toJson(res2.map))
+        assertEquals(EnvironmentGestureId.SWIPE_3_UP, restored.gestureFor(EnvironmentRoomAction.TURN_LEFT))
+        assertEquals(EnvironmentGestureId.SWIPE_2_LEFT, restored.gestureFor(EnvironmentRoomAction.OPEN_SAVE_MENU))
+    }
 }

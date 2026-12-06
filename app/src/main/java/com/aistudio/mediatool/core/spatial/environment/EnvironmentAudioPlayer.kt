@@ -201,8 +201,9 @@ class EnvironmentAudioPlayer(
     private val pendingSeekFrames = Array(MAX_DEVICES) { AtomicLong(-1L) }
 
     // Preloaded 48 kHz mono float32 PCM clips for spatial 3D SFX
-    @Volatile private var pcmFootstepHard: FloatArray? = null
+    @Volatile private var pcmFootstepHardVariants: List<FloatArray> = emptyList()
     @Volatile private var pcmFootstepCarpet: FloatArray? = null
+    private var footstepVariantIndex = 0
     @Volatile private var pcmWallBump: FloatArray? = null
     @Volatile private var pcmDevicePickup: FloatArray? = null
     @Volatile private var pcmDevicePlace: FloatArray? = null
@@ -212,6 +213,12 @@ class EnvironmentAudioPlayer(
     private val sfxFootstepState = OneShotPcmState()
     private val sfxWorldState = OneShotPcmState()
     private var footstepLeftRightToggle = false
+    private val footstepTriggerSeq = AtomicLong(0L)
+    private val worldTriggerSeq = AtomicLong(0L)
+    @Volatile private var footstepSlotActive = false
+    @Volatile private var worldSlotActive = false
+    @Volatile private var footstepHoldBlocks = 0
+    @Volatile private var worldHoldBlocks = 0
     @Volatile private var tailHoldBlocksRemaining = 0
 
     private val _placedDevices = MutableStateFlow<List<PlacedAudioDevice>>(emptyList())
@@ -235,8 +242,8 @@ class EnvironmentAudioPlayer(
                         x = 0f,
                         y = 0f,
                         z = 1.4f,
-                        gain = if (i >= MAX_DEVICES) 1.0f else 0f,
-                        active = i >= MAX_DEVICES,
+                        gain = 0f,
+                        active = false,
                     ),
                 )
             }
@@ -309,7 +316,12 @@ class EnvironmentAudioPlayer(
         pcmDevicePlace = loadWavAssetMonoFloat("env_sfx/device_place.wav")
         pcmElevateUp = loadWavAssetMonoFloat("env_sfx/elevate_up.wav")
         pcmElevateDown = loadWavAssetMonoFloat("env_sfx/elevate_down.wav")
-        pcmFootstepHard = decodeAssetViaFfmpegToMonoFloat("env_sfx/footstep_hard.ogg")
+        pcmFootstepHardVariants = listOf(
+            "env_sfx/footstep_hard_1.wav",
+            "env_sfx/footstep_hard_2.wav",
+            "env_sfx/footstep_hard_3.wav",
+            "env_sfx/footstep_hard_4.wav",
+        ).mapNotNull { loadWavAssetMonoFloat(it) }
         pcmFootstepCarpet = decodeAssetViaFfmpegToMonoFloat("env_sfx/footstep_carpet.ogg")
     }
 
@@ -393,123 +405,159 @@ class EnvironmentAudioPlayer(
         }
     }.getOrNull()
 
-    /**
-     * Plays a 3D spatialized footstep right beneath the listener's alternating left/right foot
-     * at floor level (Z = 0.05m), inheriting the room's real Steam Audio reflections & reverb.
-     */
+    private fun deactivateSfxSlot(slotIndex: Int) {
+        bridge?.updateSource(
+            EnvironmentSource(
+                index = slotIndex,
+                label = "SFX $slotIndex",
+                x = 0f,
+                y = 0f,
+                z = 1.4f,
+                gain = 0f,
+                active = false,
+            ),
+        )
+    }
+
+    private fun triggerSpatialSfx(
+        slotIndex: Int,
+        label: String,
+        x: Float,
+        y: Float,
+        z: Float,
+        radiusM: Float,
+        sourceGain: Float,
+        state: OneShotPcmState,
+        clip: FloatArray,
+        clipGain: Float,
+        seqCounter: AtomicLong,
+        isFootstep: Boolean,
+    ) {
+        if (released.get()) return
+        val seq = seqCounter.incrementAndGet()
+        val src = EnvironmentSource(
+            index = slotIndex,
+            label = label,
+            x = x,
+            y = y,
+            z = z,
+            radiusM = radiusM,
+            gain = sourceGain,
+            active = true,
+        ).clampedTo(roomDims())
+        if (isFootstep) {
+            footstepSlotActive = true
+            footstepHoldBlocks = TAIL_HOLD_BLOCKS
+        } else {
+            worldSlotActive = true
+            worldHoldBlocks = TAIL_HOLD_BLOCKS
+        }
+        scope.launch {
+            if (released.get() || seqCounter.get() != seq) return@launch
+            bridge?.updateSource(src)
+            bridge?.runDirectSimulationSync()
+            if (released.get() || seqCounter.get() != seq) return@launch
+            synchronized(sfxLock) {
+                state.samples = clip
+                state.cursor = 0
+                state.gain = clipGain
+            }
+            if (isFootstep) {
+                footstepHoldBlocks = TAIL_HOLD_BLOCKS
+            } else {
+                worldHoldBlocks = TAIL_HOLD_BLOCKS
+            }
+            tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
+        }
+    }
+
     fun play3dFootstep(listenerPose: ListenerPose, isSoftFloor: Boolean) {
-        val clip = (if (isSoftFloor) pcmFootstepCarpet else pcmFootstepHard)
-            ?: pcmFootstepHard
+        val hardVariants = pcmFootstepHardVariants
+        val hardClip = if (hardVariants.isNotEmpty()) {
+            val idx = footstepVariantIndex % hardVariants.size
+            footstepVariantIndex = (footstepVariantIndex + 1) % hardVariants.size
+            hardVariants[idx]
+        } else {
+            null
+        }
+        val clip = (if (isSoftFloor) pcmFootstepCarpet else hardClip)
+            ?: hardClip
             ?: pcmFootstepCarpet
             ?: return
         footstepLeftRightToggle = !footstepLeftRightToggle
         val sideOffset = if (footstepLeftRightToggle) -0.18f else 0.18f
         val yawRad = Math.toRadians(listenerPose.yawDeg.toDouble())
-        // Right vector in architectural (X, Y) for yaw (0 = +Y, +90 = +X): (cos(yaw), -sin(yaw))
         val footX = listenerPose.x + (cos(yawRad) * sideOffset).toFloat()
         val footY = listenerPose.y - (sin(yawRad) * sideOffset).toFloat()
-        val footZ = 0.15f
-
-        bridge?.updateSource(
-            EnvironmentSource(
-                index = SLOT_SFX_FOOTSTEP,
-                label = "Footstep",
-                x = footX,
-                y = footY,
-                z = footZ,
-                radiusM = 0.15f,
-                gain = 1.25f,
-                active = true,
-            ).clampedTo(roomDims()),
+        triggerSpatialSfx(
+            slotIndex = SLOT_SFX_FOOTSTEP,
+            label = "Footstep",
+            x = footX,
+            y = footY,
+            z = 0.15f,
+            radiusM = 0.15f,
+            sourceGain = 1.25f,
+            state = sfxFootstepState,
+            clip = clip,
+            clipGain = if (isSoftFloor) 1.15f else 1.0f,
+            seqCounter = footstepTriggerSeq,
+            isFootstep = true,
         )
-        scope.launch { bridge?.runDirectSimulationSync() }
-        synchronized(sfxLock) {
-            sfxFootstepState.samples = clip
-            sfxFootstepState.cursor = 0
-            sfxFootstepState.gain = if (isSoftFloor) 1.15f else 1.0f
-        }
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
     }
 
-    /**
-     * Plays a 3D spatialized wall/ceiling/floor collision impact at the exact 3D contact point
-     * `(impactX, impactY, impactZ)`. Bumping a wall to your left sounds in your left ear,
-     * behind you sounds behind your head, ceiling sounds overhead — with real room reverb.
-     */
     fun play3dWallBump(impactX: Float, impactY: Float, impactZ: Float) {
         val clip = pcmWallBump ?: return
-        bridge?.updateSource(
-            EnvironmentSource(
-                index = SLOT_SFX_WORLD,
-                label = "WallBump",
-                x = impactX,
-                y = impactY,
-                z = impactZ,
-                radiusM = 0.2f,
-                gain = 1.45f,
-                active = true,
-            ).clampedTo(roomDims()),
+        triggerSpatialSfx(
+            slotIndex = SLOT_SFX_WORLD,
+            label = "WallBump",
+            x = impactX,
+            y = impactY,
+            z = impactZ,
+            radiusM = 0.2f,
+            sourceGain = 1.45f,
+            state = sfxWorldState,
+            clip = clip,
+            clipGain = 1.25f,
+            seqCounter = worldTriggerSeq,
+            isFootstep = false,
         )
-        scope.launch { bridge?.runDirectSimulationSync() }
-        synchronized(sfxLock) {
-            sfxWorldState.samples = clip
-            sfxWorldState.cursor = 0
-            sfxWorldState.gain = 1.25f
-        }
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
     }
 
-    /**
-     * Plays a 3D elevation cue slightly above (going up) or below (going down) the listener's head.
-     */
     fun play3dElevate(listenerPose: ListenerPose, isUp: Boolean) {
         val clip = (if (isUp) pcmElevateUp else pcmElevateDown) ?: return
         val targetZ = if (isUp) listenerPose.z + 0.55f else listenerPose.z - 0.55f
-        bridge?.updateSource(
-            EnvironmentSource(
-                index = SLOT_SFX_WORLD,
-                label = "Elevate",
-                x = listenerPose.x,
-                y = listenerPose.y,
-                z = targetZ,
-                radiusM = 0.15f,
-                gain = 1.0f,
-                active = true,
-            ).clampedTo(roomDims()),
+        triggerSpatialSfx(
+            slotIndex = SLOT_SFX_WORLD,
+            label = "Elevate",
+            x = listenerPose.x,
+            y = listenerPose.y,
+            z = targetZ,
+            radiusM = 0.15f,
+            sourceGain = 1.0f,
+            state = sfxWorldState,
+            clip = clip,
+            clipGain = 0.9f,
+            seqCounter = worldTriggerSeq,
+            isFootstep = false,
         )
-        scope.launch { bridge?.runDirectSimulationSync() }
-        synchronized(sfxLock) {
-            sfxWorldState.samples = clip
-            sfxWorldState.cursor = 0
-            sfxWorldState.gain = 0.9f
-        }
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
     }
 
-    /**
-     * Plays a 3D speaker pickup or placement cue at the speaker's exact `(x, y, z)` coordinates.
-     */
     fun play3dDeviceCue(x: Float, y: Float, z: Float, isPickup: Boolean) {
         val clip = (if (isPickup) pcmDevicePickup else pcmDevicePlace) ?: return
-        bridge?.updateSource(
-            EnvironmentSource(
-                index = SLOT_SFX_WORLD,
-                label = "DeviceCue",
-                x = x,
-                y = y,
-                z = z,
-                radiusM = 0.15f,
-                gain = 1.25f,
-                active = true,
-            ).clampedTo(roomDims()),
+        triggerSpatialSfx(
+            slotIndex = SLOT_SFX_WORLD,
+            label = "DeviceCue",
+            x = x,
+            y = y,
+            z = z,
+            radiusM = 0.15f,
+            sourceGain = 1.25f,
+            state = sfxWorldState,
+            clip = clip,
+            clipGain = 1.1f,
+            seqCounter = worldTriggerSeq,
+            isFootstep = false,
         )
-        scope.launch { bridge?.runDirectSimulationSync() }
-        synchronized(sfxLock) {
-            sfxWorldState.samples = clip
-            sfxWorldState.cursor = 0
-            sfxWorldState.gain = 1.1f
-        }
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
     }
 
     private fun pushSourceToBridgeLocked(dev: PlacedAudioDevice) {
@@ -573,6 +621,7 @@ class EnvironmentAudioPlayer(
         y: Float,
         z: Float,
         autoPlay: Boolean = false,
+        yawDeg: Float = 180.0f,
     ): Result<PlacedAudioDevice> = withContext(Dispatchers.IO) {
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_src_$tempId.tmp")
@@ -593,6 +642,7 @@ class EnvironmentAudioPlayer(
             y = y,
             z = z,
             autoPlay = autoPlay,
+            yawDeg = yawDeg,
         )
     }
 
@@ -604,6 +654,7 @@ class EnvironmentAudioPlayer(
         y: Float,
         z: Float,
         autoPlay: Boolean,
+        yawDeg: Float = 180.0f,
     ): Result<PlacedAudioDevice> = withContext(Dispatchers.IO) {
         runCatching {
             val slotIndex = synchronized(deviceLock) {
@@ -645,6 +696,7 @@ class EnvironmentAudioPlayer(
                 pcmFile = pcmFile,
                 totalFrames = frames,
                 isPlaying = autoPlay,
+                yawDeg = ((yawDeg % 360f) + 540f) % 360f - 180f,
             )
 
             synchronized(slotIoLocks[slotIndex]) {
@@ -1077,6 +1129,14 @@ class EnvironmentAudioPlayer(
                 val musicActive = globalPlaying.get()
                 val sfxActive = synchronized(sfxLock) { sfxFootstepState.isActive || sfxWorldState.isActive }
                 if (!musicActive && !sfxActive && tailHoldBlocksRemaining <= 0) {
+                    if (footstepSlotActive && footstepHoldBlocks <= 0) {
+                        footstepSlotActive = false
+                        deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
+                    }
+                    if (worldSlotActive && worldHoldBlocks <= 0) {
+                        worldSlotActive = false
+                        deactivateSfxSlot(SLOT_SFX_WORLD)
+                    }
                     Thread.sleep(15)
                     continue
                 }
@@ -1131,11 +1191,33 @@ class EnvironmentAudioPlayer(
                     tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
                 }
 
+                var footstepPlayed = false
+                var worldPlayed = false
                 synchronized(sfxLock) {
-                    val fActive = fillOneShotIntoPlanar(sfxFootstepState, planarIn, SLOT_SFX_FOOTSTEP)
-                    val wActive = fillOneShotIntoPlanar(sfxWorldState, planarIn, SLOT_SFX_WORLD)
-                    if (fActive || wActive) {
+                    footstepPlayed = fillOneShotIntoPlanar(sfxFootstepState, planarIn, SLOT_SFX_FOOTSTEP)
+                    worldPlayed = fillOneShotIntoPlanar(sfxWorldState, planarIn, SLOT_SFX_WORLD)
+                    if (footstepPlayed || worldPlayed) {
                         tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
+                    }
+                }
+                if (footstepPlayed) {
+                    footstepHoldBlocks = TAIL_HOLD_BLOCKS
+                } else if (footstepSlotActive) {
+                    val remain = footstepHoldBlocks - 1
+                    footstepHoldBlocks = remain.coerceAtLeast(0)
+                    if (remain <= 0) {
+                        footstepSlotActive = false
+                        deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
+                    }
+                }
+                if (worldPlayed) {
+                    worldHoldBlocks = TAIL_HOLD_BLOCKS
+                } else if (worldSlotActive) {
+                    val remain = worldHoldBlocks - 1
+                    worldHoldBlocks = remain.coerceAtLeast(0)
+                    if (remain <= 0) {
+                        worldSlotActive = false
+                        deactivateSfxSlot(SLOT_SFX_WORLD)
                     }
                 }
 

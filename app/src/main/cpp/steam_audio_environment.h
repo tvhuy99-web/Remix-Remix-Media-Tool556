@@ -522,10 +522,14 @@ public:
     void setQualitySettings(const QualitySettings& q) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            const int nextOrder = std::max(1, std::min(maxOrder_, q.ambisonicsOrder));
+            if (nextOrder != quality_.ambisonicsOrder) {
+                reflectionResetPending_.store(true, std::memory_order_release);
+            }
             quality_.numRays = std::max(256, std::min(4096, q.numRays));
             quality_.numBounces = std::max(1, std::min(16, q.numBounces));
             quality_.durationSec = clampF(q.durationSec, 0.3f, maxDurationSec_, 1.5f);
-            quality_.ambisonicsOrder = std::max(1, std::min(maxOrder_, q.ambisonicsOrder));
+            quality_.ambisonicsOrder = nextOrder;
             quality_.occlusionSamples = std::max(4, std::min(64, q.occlusionSamples));
             quality_.numTransmissionRays = std::max(1, std::min(8, q.numTransmissionRays));
             quality_.hybridTransitionSec = clampF(q.hybridTransitionSec, 0.1f, quality_.durationSec, 0.6f);
@@ -602,11 +606,7 @@ public:
 
     void runDirectSimulationSync() {
         if (!initialized_) return;
-        std::unique_lock<std::mutex> simLock(simRunMutex_, std::try_to_lock);
-        if (!simLock.owns_lock()) {
-            // Worker is currently running reflections; directDirty_ is already set and will run next without blocking caller.
-            return;
-        }
+        std::lock_guard<std::mutex> simLock(simRunMutex_);
         ListenerPose listenerSnap{};
         QualitySettings qSnap{};
         std::vector<SourceSpec> specsSnap;
@@ -825,6 +825,13 @@ private:
             listenerSnap.x, listenerSnap.y, listenerSnap.z,
             listenerSnap.yawDeg, listenerSnap.pitchDeg, listenerSnap.rollDeg
         );
+        if (reflectionResetPending_.exchange(false, std::memory_order_acq_rel)) {
+            for (auto& slot : sources_) {
+                if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
+            }
+            if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
+            if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+        }
         const int activeOrder = std::max(1, std::min(maxOrder_, qSnap.ambisonicsOrder));
         const int activeAmbiCh = (activeOrder + 1) * (activeOrder + 1);
 
@@ -1390,6 +1397,7 @@ private:
 
     std::condition_variable workerCv_;
     std::atomic<bool> stopWorker_{false};
+    std::atomic<bool> reflectionResetPending_{false};
     std::thread workerThread_;
     std::chrono::steady_clock::time_point lastReflRunTime_{};
     bool sceneDirty_ = false;

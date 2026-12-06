@@ -421,18 +421,21 @@ class MultiLayerAudioPlayer(
 
             currentCoroutineContext().ensureActive()
             check(!released.get()) { "Trình phát đã đóng" }
+            synchronized(playbackLock) {
+                check(!released.get()) { "Trình phát đã đóng" }
+                loadedTracks = decoded.toList()
+                totalFrames = maxFrames
+                seekTargetFrame.set(-1L)
+                customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
+                _positionMs.value = 0L
+                _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+                committedLoad = true
+            }
+            // Retire stale PCM only after publishing the complete replacement.
             val keepPcmPaths = decoded.map { it.pcmFile.absolutePath }.toSet()
             workDir.listFiles()?.forEach { f ->
                 if (f.absolutePath !in keepPcmPaths) MediaCachePins.deleteWhenUnused(f)
             }
-
-            loadedTracks = decoded.toList()
-            totalFrames = maxFrames
-            seekTargetFrame.set(-1L)
-            customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
-            _positionMs.value = 0L
-            _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
-            committedLoad = true
             true
         } catch (error: CancellationException) {
             throw error

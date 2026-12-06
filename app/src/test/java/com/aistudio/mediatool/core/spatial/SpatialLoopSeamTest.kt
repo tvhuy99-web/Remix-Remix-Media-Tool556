@@ -24,6 +24,24 @@ class SpatialLoopSeamTest {
         assertArrayEquals(floatArrayOf(-1f, -.5f), last, 0f)
     }
 
+    @Test fun monoPlanarLoopUsesSameStereoLinkedEnvelope() {
+        val seam = SpatialLoopSeam(1000, 48_000, floatArrayOf(1f, .3f, 1f, .3f),
+            floatArrayOf(-1f, .31f, -1f, .31f))
+        val left = floatArrayOf(-1f, 1f)
+        val right = floatArrayOf(.31f, .3f)
+        seam.applyMono(left, 0, 1, 999, false, true, 0)
+        seam.applyMono(left, 1, 1, 0, true, false, 0)
+        seam.applyMono(right, 0, 1, 999, false, true, 1)
+        seam.applyMono(right, 1, 1, 0, true, false, 1)
+        assertEquals(left[0], left[1], 0f)
+        assertEquals(right[0], right[1], 0f)
+        assertEquals(.305f, right[0], 1e-7f)
+        val untouched = floatArrayOf(1f, -1f)
+        seam.applyMono(untouched, 0, 1, 0, false, true, 0)
+        seam.applyMono(untouched, 1, 1, 999, true, false, 0)
+        assertArrayEquals(floatArrayOf(1f, -1f), untouched, 0f)
+    }
+
     @Test fun seamlessLoopRemainsBitIdentical() {
         val seam = SpatialLoopSeam(1000, 48_000, floatArrayOf(0f, 0f, .01f, .01f), floatArrayOf(-.02f, -.02f, -.01f, -.01f))
         val data = floatArrayOf(-.01f, -.01f, 0f, 0f)

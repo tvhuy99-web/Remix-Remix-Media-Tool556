@@ -31,6 +31,26 @@ internal class SpatialLoopSeam(
         }
     }
 
+    // The environment uses planar mono PCM. Both stereo partners share the
+    // same repair decision and envelope, but use their own midpoint.
+    fun applyMono(samples: FloatArray, offset: Int, count: Int, cursor: Long,
+                  headWrap: Boolean, tailWrap: Boolean, channel: Int) {
+        if (!repair || count <= 0) return
+        if ((!headWrap || cursor >= radius) && (!tailWrap || cursor + count <= trackFrames - radius)) return
+        for (i in 0 until count) {
+            val pos = cursor + i
+            val distance = when {
+                headWrap && pos < radius -> pos
+                tailWrap && pos >= trackFrames - radius -> trackFrames - 1 - pos
+                else -> continue
+            }
+            val t = if (radius <= 1L) 1f else 1f - distance.toFloat() / (radius - 1).toFloat()
+            val w = t * t * (3f - 2f * t)
+            val index = offset + i
+            samples[index] = samples[index] * (1f - w) + midpoint[channel] * w
+        }
+    }
+
     fun apply(samples: FloatArray, offset: Int, count: Int, cursor: Long, timelineFrame: Long, timelineLength: Long) {
         if (!repair || count <= 0) return
         val cycleStart = timelineFrame - cursor

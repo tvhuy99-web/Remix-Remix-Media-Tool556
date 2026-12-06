@@ -86,6 +86,7 @@ class EnvironmentAudioPlayer(
         val directivityWeight: Float = 0.0f,
         val yawDeg: Float = 180.0f,
         val stereoGroupId: String? = null,
+        val loopSeam: EnvironmentLoopSeam? = null,
     ) {
         val durationSeconds: Float
             get() = totalFrames.toFloat() / SAMPLE_RATE.toFloat()
@@ -244,6 +245,8 @@ class EnvironmentAudioPlayer(
     private val deviceReaders = arrayOfNulls<BufferedPcmReader>(MAX_DEVICES)
     private val deviceCursorFrames = Array(MAX_DEVICES) { AtomicLong(0L) }
     private val pendingSeekFrames = Array(MAX_DEVICES) { AtomicLong(-1L) }
+    // Accessed only under the slot I/O lock. A deliberate seek is not a loop wrap.
+    private val loopWrapped = BooleanArray(MAX_DEVICES)
 
     // Preloaded 48 kHz mono float32 PCM clips for spatial 3D SFX
     @Volatile private var pcmFootstepHardVariants: List<FloatArray> = emptyList()
@@ -842,6 +845,8 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(roomDims())
 
+            val loopSeam = try { EnvironmentLoopSeam.read(listOf(pcmFile), frames, SAMPLE_RATE).single() }
+            catch (error: Throwable) { pcmFile.delete(); throw error }
             val device = PlacedAudioDevice(
                 id = id,
                 slotIndex = slotIndex,
@@ -853,6 +858,7 @@ class EnvironmentAudioPlayer(
                 totalFrames = frames,
                 isPlaying = autoPlay,
                 yawDeg = ((yawDeg % 360f) + 540f) % 360f - 180f,
+                loopSeam = loopSeam,
             )
 
             val stagedReader = try { BufferedPcmReader(RandomAccessFile(pcmFile, "r")) }
@@ -863,6 +869,7 @@ class EnvironmentAudioPlayer(
                 slotOwners[slotIndex] = id
                 deviceCursorFrames[slotIndex].set(0L)
                 pendingSeekFrames[slotIndex].set(-1L)
+                loopWrapped[slotIndex] = false
             }
             synchronized(deviceLock) {
                 devices.add(device)
@@ -972,6 +979,8 @@ class EnvironmentAudioPlayer(
                 active = true,
             ).clampedTo(dims)
 
+            val loopSeams = try { EnvironmentLoopSeam.read(listOf(pcmFileL, pcmFileR), frames, SAMPLE_RATE) }
+            catch (error: Throwable) { pcmFileL.delete(); pcmFileR.delete(); throw error }
             val devL = PlacedAudioDevice(
                 id = idL,
                 slotIndex = slotL,
@@ -984,6 +993,7 @@ class EnvironmentAudioPlayer(
                 isPlaying = autoPlay,
                 yawDeg = speakerYaw,
                 stereoGroupId = groupId,
+                loopSeam = loopSeams[0],
             )
             val devR = PlacedAudioDevice(
                 id = idR,
@@ -997,6 +1007,7 @@ class EnvironmentAudioPlayer(
                 isPlaying = autoPlay,
                 yawDeg = speakerYaw,
                 stereoGroupId = groupId,
+                loopSeam = loopSeams[1],
             )
 
             // Open both files before publishing either channel.
@@ -1016,6 +1027,7 @@ class EnvironmentAudioPlayer(
                 slotOwners[slotL] = idL
                 deviceCursorFrames[slotL].set(0L)
                 pendingSeekFrames[slotL].set(-1L)
+                loopWrapped[slotL] = false
             }
             synchronized(slotIoLocks[slotR]) {
                 runCatching { deviceReaders[slotR]?.close() }
@@ -1023,6 +1035,7 @@ class EnvironmentAudioPlayer(
                 slotOwners[slotR] = idR
                 deviceCursorFrames[slotR].set(0L)
                 pendingSeekFrames[slotR].set(-1L)
+                loopWrapped[slotR] = false
             }
             synchronized(deviceLock) {
                 devices.add(devL)
@@ -1146,6 +1159,7 @@ class EnvironmentAudioPlayer(
                 slotOwners[removed.slotIndex] = null
                 deviceCursorFrames[removed.slotIndex].set(0L)
                 pendingSeekFrames[removed.slotIndex].set(-1L)
+                loopWrapped[removed.slotIndex] = false
             }
             runCatching { MediaCachePins.deleteWhenUnused(removed.pcmFile) }
             bridge?.updateSource(
@@ -1435,6 +1449,7 @@ class EnvironmentAudioPlayer(
                                 reader.seekFrame(clampedSeek)
                                 check(b.resetSourcePropagation(slot)) { "Không thể đặt lại thời gian truyền của loa." }
                                 deviceCursorFrames[slot].set(clampedSeek)
+                                loopWrapped[slot] = false
                             }
                             var written = 0
                             val baseOffset = slot * BLOCK_FRAMES
@@ -1445,6 +1460,7 @@ class EnvironmentAudioPlayer(
                                     if (dev.looping) {
                                         deviceCursorFrames[slot].set(0L)
                                         reader.seekFrame(0L)
+                                        loopWrapped[slot] = true
                                         continue
                                     } else {
                                         break
@@ -1453,6 +1469,8 @@ class EnvironmentAudioPlayer(
                                 val toRead = minOf((BLOCK_FRAMES - written).toLong(), remainInFile).toInt()
                                 val readFrames = reader.readFrames(planarIn, baseOffset + written, toRead)
                                 check(readFrames == toRead) { "Dữ liệu PCM của loa bị thiếu: ${dev.displayName}" }
+                                if (dev.looping) dev.loopSeam?.apply(planarIn, baseOffset + written, readFrames, cursor,
+                                    headWrap = loopWrapped[slot], tailWrap = true)
                                 deviceCursorFrames[slot].addAndGet(readFrames.toLong())
                                 written += readFrames
                             }

@@ -65,6 +65,7 @@ object EnvironmentAudioExporter {
 
             MediaCachePins.retainFiles(audible.map { it.pcmFile }).use {
             val maxFrames = audible.maxOf { it.totalFrames }
+            val loopSeams = audible.map { dev -> dev.loopSeam ?: EnvironmentLoopSeam.read(listOf(dev.pcmFile), dev.totalFrames, SAMPLE_RATE).single() }
             SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f, MAX_TAIL_SECONDS + 1), "xuất môi trường 3D")
 
             if (simulationOptions.qualityTier.fullConvolution) {
@@ -202,6 +203,12 @@ object EnvironmentAudioExporter {
                                     val sample = readBuf.float
                                     check(sample.isFinite()) { "Tệp PCM nguồn chứa mẫu không hợp lệ." }
                                     planarIn[baseOffset + written + i] = sample
+                                }
+                                if (dev.looping) {
+                                    val cursor = cursors[slot]
+                                    val cycleStart = rendered + written - cursor
+                                    loopSeams[slot].apply(planarIn, baseOffset + written, readFrames, cursor,
+                                        headWrap = cycleStart > 0, tailWrap = dev.totalFrames < maxFrames - cycleStart)
                                 }
                                 cursors[slot] += readFrames.toLong()
                                 written += readFrames

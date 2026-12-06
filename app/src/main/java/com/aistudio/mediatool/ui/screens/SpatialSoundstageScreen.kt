@@ -441,23 +441,28 @@ fun SpatialSoundstageScreen(
         multiPlayer.pause()
         vm.isLoadingSpeakers.value = true
         vm.speakerLoadJob = scope.launch {
+            val previous = multiPlayer.currentTracks()
+            var success = false
             try {
-                val ok = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
-                if (ok) {
-                    // Publish identity and positions only after the PCM transaction succeeds.
-                    vm.speakerSlots.value = nextSlots.toList()
-                    vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, nextSlots.lastIndex.coerceAtLeast(0))
+                success = multiPlayer.loadSpeakers(nextSlots, mediaEngine)
+                if (!success) Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
+            } finally {
+                // withContext may be cancelled after committing PCM but before
+                // returning. Reconcile from the actual published track identity.
+                val current = multiPlayer.currentTracks()
+                if (success || (current !== previous && current.isNotEmpty() &&
+                        current.map { it.speakerId } == nextSlots.take(current.size).map { it.id })) {
+                    vm.speakerSlots.value = nextSlots.take(current.size)
+                    vm.selectedSpeakerIndex.value = selectIndex.coerceIn(0, (current.size - 1).coerceAtLeast(0))
                     vm.loadedLayers.value = emptyList()
                     vm.loadedStemSource.value = null
                     exportedPath = null
-                } else {
-                    if (multiPlayer.currentTracks().isEmpty()) {
-                        vm.speakerSlots.value = emptyList()
-                        vm.loadedLayers.value = emptyList()
-                    }
-                    Toast.makeText(context, "Không thể nạp tệp cho loa mới", Toast.LENGTH_LONG).show()
+                } else if (current.isEmpty()) {
+                    vm.speakerSlots.value = emptyList()
+                    vm.loadedLayers.value = emptyList()
+                    vm.loadedStemSource.value = null
+                    exportedPath = null
                 }
-            } finally {
                 vm.isLoadingSpeakers.value = false
             }
         }

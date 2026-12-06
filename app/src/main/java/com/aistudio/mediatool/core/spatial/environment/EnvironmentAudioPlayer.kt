@@ -37,6 +37,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.CancellationException
 
 /**
  * Real-time multi-device + spatial 3D SFX environment audio engine backed by [SteamAudioEnvironmentBridge].
@@ -146,6 +151,9 @@ class EnvironmentAudioPlayer(
     private val released = AtomicBoolean(false)
     private val globalPlaying = AtomicBoolean(false)
     private val deviceLock = Any()
+    private val importMutex = Mutex()
+    private val retiringSlots = mutableSetOf<Int>()
+    private val slotOwners = arrayOfNulls<String>(MAX_DEVICES)
     private val slotIoLocks = Array(MAX_DEVICES) { Any() }
     private val sfxLock = Any()
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -597,7 +605,7 @@ class EnvironmentAudioPlayer(
         val sanitized = options.copy(
             directMix = options.directMix.coerceIn(0.5f, 1.5f),
             reflectionsMix = options.reflectionsMix.coerceIn(0.0f, 1.5f),
-            enableReflections = options.reflectionsMix > 0.001f,
+            enableReflections = options.enableReflections && options.reflectionsMix > 0.001f,
         )
         simulationOptions = sanitized
         bridge?.updateSimulationOptions(sanitized)
@@ -610,7 +618,9 @@ class EnvironmentAudioPlayer(
         y: Float,
         z: Float,
         autoPlay: Boolean = false,
-    ): Result<PlacedAudioDevice> = addDeviceInternal(
+    ): Result<PlacedAudioDevice> = importMutex.withLock {
+        if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
+        addDeviceInternal(
         sourcePath = file.absolutePath,
         deleteSourceAfterDecode = false,
         displayName = displayName,
@@ -618,7 +628,8 @@ class EnvironmentAudioPlayer(
         y = y,
         z = z,
         autoPlay = autoPlay,
-    )
+        )
+    }
 
     suspend fun addDeviceAt(
         uri: Uri,
@@ -629,6 +640,8 @@ class EnvironmentAudioPlayer(
         autoPlay: Boolean = false,
         yawDeg: Float = 180.0f,
     ): Result<PlacedAudioDevice> = withContext(Dispatchers.IO) {
+        importMutex.withLock {
+            if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_src_$tempId.tmp")
         val copied = runCatching {
@@ -638,8 +651,9 @@ class EnvironmentAudioPlayer(
         }
         if (copied.isFailure) {
             runCatching { srcCopy.delete() }
-            return@withContext Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
+            return@withLock Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
         }
+        try {
         addDeviceInternal(
             sourcePath = srcCopy.absolutePath,
             deleteSourceAfterDecode = true,
@@ -650,6 +664,8 @@ class EnvironmentAudioPlayer(
             autoPlay = autoPlay,
             yawDeg = yawDeg,
         )
+        } finally { srcCopy.delete() }
+        }
     }
 
     private suspend fun addDeviceInternal(
@@ -665,7 +681,8 @@ class EnvironmentAudioPlayer(
         runCatching {
             val slotIndex = synchronized(deviceLock) {
                 if (devices.size >= MAX_DEVICES) error("Đã đạt tối đa $MAX_DEVICES loa")
-                (0 until MAX_DEVICES).first { idx -> devices.none { it.slotIndex == idx } }
+                (0 until MAX_DEVICES).firstOrNull { idx -> idx !in retiringSlots && devices.none { it.slotIndex == idx } }
+                    ?: error("Không còn vị trí loa trống")
             }
 
             val id = "dev_${UUID.randomUUID().toString().take(8)}"
@@ -682,6 +699,11 @@ class EnvironmentAudioPlayer(
                 }
             }
 
+            if (released.get() || !currentCoroutineContext().isActive) {
+                pcmFile.delete()
+                currentCoroutineContext().ensureActive()
+                error("Môi trường 3D đã đóng")
+            }
             val frames = pcmFile.length() / 4L
             val clampedSrc = EnvironmentSource(
                 index = slotIndex,
@@ -708,6 +730,7 @@ class EnvironmentAudioPlayer(
             synchronized(slotIoLocks[slotIndex]) {
                 runCatching { deviceReaders[slotIndex]?.close() }
                 deviceReaders[slotIndex] = BufferedPcmReader(RandomAccessFile(pcmFile, "r"))
+                slotOwners[slotIndex] = id
                 deviceCursorFrames[slotIndex].set(0L)
                 pendingSeekFrames[slotIndex].set(-1L)
             }
@@ -733,6 +756,8 @@ class EnvironmentAudioPlayer(
         listenerPose: ListenerPose,
         autoPlay: Boolean = false,
     ): Result<Pair<PlacedAudioDevice, PlacedAudioDevice>> = withContext(Dispatchers.IO) {
+        importMutex.withLock {
+            if (released.get()) return@withLock Result.failure(IllegalStateException("Môi trường 3D đã đóng"))
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_stereo_src_$tempId.tmp")
         val copied = runCatching {
@@ -742,12 +767,13 @@ class EnvironmentAudioPlayer(
         }
         if (copied.isFailure) {
             runCatching { srcCopy.delete() }
-            return@withContext Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
+            return@withLock Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
         }
 
+        try {
         runCatching {
             val freeSlots = synchronized(deviceLock) {
-                val avail = (0 until MAX_DEVICES).filter { idx -> devices.none { it.slotIndex == idx } }
+                val avail = (0 until MAX_DEVICES).filter { idx -> idx !in retiringSlots && devices.none { it.slotIndex == idx } }
                 if (avail.size < 2) error("Cần ít nhất 2 vị trí loa trống để đặt cặp Stereo")
                 avail.take(2)
             }
@@ -772,6 +798,11 @@ class EnvironmentAudioPlayer(
                 runCatching { srcCopy.delete() }
             }
 
+            if (released.get() || !currentCoroutineContext().isActive) {
+                pcmFileL.delete(); pcmFileR.delete()
+                currentCoroutineContext().ensureActive()
+                error("Môi trường 3D đã đóng")
+            }
             val frames = minOf(pcmFileL.length(), pcmFileR.length()) / 4L
             val yawRad = Math.toRadians(listenerPose.yawDeg.toDouble())
             val fwdX = sin(yawRad).toFloat()
@@ -833,12 +864,14 @@ class EnvironmentAudioPlayer(
             synchronized(slotIoLocks[slotL]) {
                 runCatching { deviceReaders[slotL]?.close() }
                 deviceReaders[slotL] = BufferedPcmReader(RandomAccessFile(pcmFileL, "r"))
+                slotOwners[slotL] = idL
                 deviceCursorFrames[slotL].set(0L)
                 pendingSeekFrames[slotL].set(-1L)
             }
             synchronized(slotIoLocks[slotR]) {
                 runCatching { deviceReaders[slotR]?.close() }
                 deviceReaders[slotR] = BufferedPcmReader(RandomAccessFile(pcmFileR, "r"))
+                slotOwners[slotR] = idR
                 deviceCursorFrames[slotR].set(0L)
                 pendingSeekFrames[slotR].set(-1L)
             }
@@ -856,6 +889,8 @@ class EnvironmentAudioPlayer(
                 tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
             }
             devL to devR
+        }
+        } finally { srcCopy.delete() }
         }
     }
 
@@ -946,6 +981,7 @@ class EnvironmentAudioPlayer(
             } else {
                 listOf(target)
             }
+            retiringSlots.addAll(toRemove.map { it.slotIndex })
             devices.removeAll { rem -> toRemove.any { it.id == rem.id } }
             _placedDevices.value = devices.toList()
             syncAllSourcesLocked()
@@ -960,6 +996,7 @@ class EnvironmentAudioPlayer(
             synchronized(slotIoLocks[removed.slotIndex]) {
                 runCatching { deviceReaders[removed.slotIndex]?.close() }
                 deviceReaders[removed.slotIndex] = null
+                slotOwners[removed.slotIndex] = null
                 deviceCursorFrames[removed.slotIndex].set(0L)
                 pendingSeekFrames[removed.slotIndex].set(-1L)
             }
@@ -976,6 +1013,7 @@ class EnvironmentAudioPlayer(
                 ),
             )
         }
+        synchronized(deviceLock) { retiringSlots.removeAll(removedList.map { it.slotIndex }.toSet()) }
         return removedList.firstOrNull { it.id == deviceId } ?: removedList.firstOrNull()
     }
 
@@ -1157,6 +1195,7 @@ class EnvironmentAudioPlayer(
                         if (dev.totalFrames <= 0L) continue
                         val slot = dev.slotIndex
                         synchronized(slotIoLocks[slot]) {
+                            if (slotOwners[slot] != dev.id) return@synchronized
                             val reader = deviceReaders[slot] ?: return@synchronized
                             val pendingSeek = pendingSeekFrames[slot].getAndSet(-1L)
                             if (pendingSeek >= 0L) {
@@ -1283,10 +1322,12 @@ class EnvironmentAudioPlayer(
         }
         tailHoldBlocksRemaining = 0
         playbackJob?.cancelAndJoin()
+        importMutex.withLock {
         for (i in 0 until MAX_DEVICES) {
             synchronized(slotIoLocks[i]) {
                 runCatching { deviceReaders[i]?.close() }
                 deviceReaders[i] = null
+                slotOwners[i] = null
             }
         }
         synchronized(deviceLock) {
@@ -1296,5 +1337,6 @@ class EnvironmentAudioPlayer(
         bridge?.close()
         scope.cancel()
         runCatching { cacheDir.deleteRecursively() }
+        }
     }
 }

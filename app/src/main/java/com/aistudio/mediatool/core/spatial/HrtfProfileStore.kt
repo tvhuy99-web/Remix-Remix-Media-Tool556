@@ -91,7 +91,7 @@ internal class HrtfProfileStore internal constructor(private val file: File) {
 
     suspend fun load(): HrtfProfileSnapshot = withContext(Dispatchers.IO) { mutex.withLock { read() } }
 
-    suspend fun save(profile: HrtfProfile, replacing: Boolean = false): HrtfProfileSnapshot =
+    suspend fun save(profile: HrtfProfile, replacing: Boolean = false, select: Boolean = false): HrtfProfileSnapshot =
         change { state ->
             val exists = state.profiles.any { it.id == profile.id }
             require(exists == replacing) { "Hồ sơ đã thay đổi. Hãy mở lại danh sách." }
@@ -99,7 +99,7 @@ internal class HrtfProfileStore internal constructor(private val file: File) {
             // Recalibration does not silently change the current selection.
             state.copy(profiles = (state.profiles.filterNot { it.id == profile.id } + profile)
                 .sortedByDescending { it.calibratedAt },
-                selectedId = state.selectedId.takeUnless { it == profile.id })
+                selectedId = if (select) profile.id else state.selectedId.takeUnless { it == profile.id })
         }
 
     suspend fun rename(id: String, name: String): HrtfProfileSnapshot = change { state ->

@@ -1,0 +1,9 @@
+# P2-HRTF-04/05: Personal HRTF
+
+One entry point: Soundstage > advanced > HRTF cá nhân. The full-screen calibration flow has setup, listening, and result pages. The prior v1 blind scoring protocol is unchanged. Candidate choice is collapsed by default, and the next action is fixed below the scrollable content. Setup checks both ears; route/volume changes or backgrounding during the trial require restarting. Final scores are from held-out comparisons; they are not individually measured HRIRs. The result can be saved without applying, or saved and explicitly selected.
+
+Profiles are kept in an app-private no-backup AtomicFile, up to 64, with versioned schema, reference and finalist SHA-256 IDs, score summaries, date, a user name, and headphone type/product-name hints. No raw answers, addresses, or persistent Android route IDs are stored. No cloud sync. Corrupt storage is reported, not replaced with an empty database. SOFA files remain in the existing library and are reverified before apply. Recalibration keeps the profile identity, but clears the selection when saved without apply. Deleting/renaming a profile does not delete SOFA or change playback settings.
+
+The profile hub shows advisory matches on headphone connection while open; device names/types are not unique and there is no auto-apply. Explicit apply pauses existing playback and uses the existing customSofaPath setting. The selected marker means configuration selection, not native render confirmation. BRIR is unchanged. Default trials use Steam Audio Default, which differs from OpenAL's default. EQ is not calibrated or stored in these profiles because dry tests bypass EQ. Full native engine/profile activation parity and system-wide route behavior remain P2-HRTF-06.
+
+Tests: HrtfProfileStoreTest instrumentation covers persistence, rename, replacement, deleting profile without deleting SOFA and corruption. Android device UX/TalkBack and listening tests remain required.

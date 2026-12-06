@@ -679,7 +679,7 @@ fun SpatialSoundstageScreen(
     val canExport = canPlay
 
     if (showHrtfLibrary) {
-        HrtfLibraryDialog(
+        HrtfProfilesDialog(
             currentPath = config.customSofaPath,
             onSelect = { path ->
                 val latest = vm.config.value
@@ -765,7 +765,7 @@ fun SpatialSoundstageScreen(
                             enabled = !isSeparating && !isExporting && !isLoadingSpeakers,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(if (config.customSofaPath == null) "Thư viện HRTF — Mặc định" else "Thư viện HRTF — Đang dùng SOFA")
+                            Text("HRTF cá nhân")
                         }
                     }
 

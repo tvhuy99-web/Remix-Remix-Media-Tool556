@@ -636,11 +636,16 @@ class MultiLayerAudioPlayer(
             var activePitch = appliedConfig.pitchSemitones
 
             fun applyAudioTrackPlaybackParams(cfg: SoundstageConfig) {
-                runCatching {
-                    val params = audioTrack.playbackParams
-                    params.speed = cfg.playbackSpeed
-                    params.pitch = cfg.pitchFactor()
+                val params = audioTrack.playbackParams
+                params.speed = cfg.playbackSpeed
+                params.pitch = cfg.pitchFactor()
+                try {
                     audioTrack.playbackParams = params
+                    val actual = audioTrack.playbackParams
+                    check(kotlin.math.abs(actual.speed - cfg.playbackSpeed) <= 0.005f &&
+                        kotlin.math.abs(actual.pitch - cfg.pitchFactor()) <= 0.005f)
+                } catch (error: Exception) {
+                    throw IllegalStateException("Thiết bị không áp dụng được tốc độ hoặc cao độ đã chọn; đã dừng phát.", error)
                 }
             }
 

@@ -199,7 +199,7 @@ class SoundstageExporter(
             } else {
                 "-c:v copy"
             }
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat)
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config, renderRate), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat, renderRate)
             val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = if (hasVideo) {
                 "-y -i \"${localSource.absolutePath}\" -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
@@ -444,18 +444,18 @@ class SoundstageExporter(
     companion object {
         private const val TAG = "SoundstageExporter"
 
-        internal fun buildSpeedPitchAudioFilter(config: SoundstageConfig): String? {
+        internal fun buildSpeedPitchAudioFilter(config: SoundstageConfig, renderRate: Int = 48000): String? {
             val v = config.normalized()
             val speed = v.playbackSpeed.toDouble()
             val pitch = v.pitchFactor().toDouble()
             if (kotlin.math.abs(speed - 1.0) < 0.005 && kotlin.math.abs(pitch - 1.0) < 0.003) {
                 return null
             }
-            // Normalize source rate before changing pitch; asetrate assumes 48 kHz.
-            val filters = mutableListOf("aresample=48000")
-            val pitchedRate = kotlin.math.round(48_000.0 * pitch).toInt().coerceAtLeast(8_000)
+            require(renderRate in 8000..192000)
+            val filters = mutableListOf("aresample=$renderRate")
+            val pitchedRate = kotlin.math.round(renderRate * pitch).toInt()
             filters += "asetrate=$pitchedRate"
-            filters += "aresample=48000"
+            filters += "aresample=$renderRate"
             var remaining = (speed / pitch).coerceIn(0.25, 4.0)
             while (remaining > 2.0) {
                 filters += "atempo=2.0"

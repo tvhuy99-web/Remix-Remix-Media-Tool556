@@ -21,9 +21,18 @@ internal object SpatialExportFilters {
         SoundstageExportFormat.FLAC16 -> AudioOutputFormat.FLAC16
     }
 
-    fun finalChain(speedPitch: String?, format: AudioOutputFormat): String = buildList {
+    fun outputRate(renderRate: Int, format: AudioOutputFormat): Int {
+        require(renderRate in 8000..192000)
+        if (format.lossless) return renderRate
+        val supported = if (format == AudioOutputFormat.MP3)
+            listOf(8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+        else listOf(8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000)
+        return supported.minByOrNull { kotlin.math.abs(it - renderRate) }!!
+    }
+
+    fun finalChain(speedPitch: String?, format: AudioOutputFormat, renderRate: Int = 48000): String = buildList {
         speedPitch?.let { add(it) }
-        add(PEAK_GUARD)
+        add(PEAK_GUARD.substringBeforeLast("aresample=48000") + "aresample=${outputRate(renderRate, format)}")
         when(format) {
             AudioOutputFormat.WAV24, AudioOutputFormat.FLAC24, AudioOutputFormat.FLAC_AUTO -> add(DITHER_24)
             AudioOutputFormat.WAV16, AudioOutputFormat.FLAC16 -> add(DITHER_16)

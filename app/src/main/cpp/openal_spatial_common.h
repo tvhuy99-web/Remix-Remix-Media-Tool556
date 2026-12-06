@@ -19,10 +19,10 @@ namespace mediatool_openal {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kBassCrossoverHz = 120.0f;
-constexpr float kSoftKneeThreshold = 0.92f;
-constexpr float kTargetPeak = 0.985f;
+constexpr float kSoftKneeThreshold = 0.82f;
+constexpr float kTargetPeak = 0.841395f; // Shared -1.5 dBFS headroom for live and offline.
 constexpr float kExportSoftKneeThreshold = 0.82f;
-constexpr float kExportTargetPeak = 0.89125f; // -1.0 dBFS sample peak (not a true-peak guarantee)
+constexpr float kExportTargetPeak = kTargetPeak; // Sample peak, not a true-peak guarantee.
 constexpr int kCallbackLookaheadFrames = 64;
 
 inline float clampFinite(float v, float lo, float hi, float fallback) {

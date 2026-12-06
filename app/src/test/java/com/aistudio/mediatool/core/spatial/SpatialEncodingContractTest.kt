@@ -32,6 +32,18 @@ class SpatialEncodingContractTest {
         }
     }
 
+    @Test fun preservesLosslessRenderRateAndNegotiatesLossyRate() {
+        for (rate in listOf(44100, 48000, 96000, 192000)) {
+            for (format in listOf(AudioOutputFormat.WAV24, AudioOutputFormat.WAV_FLOAT32, AudioOutputFormat.FLAC24)) {
+                assertEquals(rate, SpatialExportFilters.outputRate(rate, format))
+                assertTrue(SpatialExportFilters.finalChain(null, format, rate).contains("aresample=$rate"))
+            }
+        }
+        assertEquals(48000, SpatialExportFilters.outputRate(96000, AudioOutputFormat.MP3))
+        assertEquals(96000, SpatialExportFilters.outputRate(96000, AudioOutputFormat.M4A))
+        assertTrue(SoundstageExporter.buildSpeedPitchAudioFilter(SoundstageConfig(pitchSemitones = 12f), 96000)!!.contains("asetrate=192000"))
+    }
+
     @Test fun globalSettingsKeepStableFormatAndFloatDoesNotQuantize() {
         for (global in AudioOutputFormat.entries) {
             val actual = SpatialExportFilters.resolveFormat(SoundstageExportFormat.DEFAULT, global)

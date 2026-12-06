@@ -64,6 +64,53 @@ class EnvironmentDryParityTest {
         assertTrue(abs(diff.levelDeltaDb)<=.15 && abs(diff.ildDeltaDb)<=.15 && diff.correlation>=.999)
     }
 
+    @Test fun sixSourceDirectFieldPreservesLinearMixAndPhase() {
+        val block=512
+        val count=6
+        val tier=EnvironmentQualityTier.HIGH_FIDELITY
+        val room=RoomDimensions()
+        val sources=List(count) { i ->
+            EnvironmentSource(index=i,label="Source $i",x=if(i%2==0) -1.2f else 1.2f,
+                y=-1f+(i/2)*1f,z=1.4f,gain=.4f).clampedTo(room)
+        }
+        val signals=List(count) { i -> FloatArray(block*8) { j ->
+            (.012*kotlin.math.sin(2*kotlin.math.PI*(80+i*40)*j/48000) +
+             .01*kotlin.math.sin(2*kotlin.math.PI*(763+i*229)*j/48000)).toFloat()
+        } }
+        val options=EnvironmentSimulationOptions(qualityTier=tier,enableReflections=false,
+            enableOcclusion=false,enableTransmission=false,enableAirAbsorption=false)
+        val bridge=checkNotNull(SteamAudioEnvironmentBridge.create(sampleRate=48000,frameSize=block,
+            maxSources=count,maxOrder=tier.reflectionCapacityOrder,maxDurationSec=2.5f,
+            sofaPath=HrtfSelection.STEAM_DEFAULT,qualityTier=tier))
+        bridge.use {
+            assertTrue(it.applyConfig(AcousticEnvironmentConfig(room=room,sources=sources,
+                listener=ListenerPose(x=0f,y=0f),options=options),runSync=true))
+            fun render(selected:Int?):FloatArray {
+                it.resetAudioState()
+                val input=FloatArray(count*block)
+                val out=FloatArray(block*2)
+                repeat(16){assertTrue(bridge.processMultiSourcePlanar(input,count,out,block))}
+                val pcm=FloatArray(block*40*2)
+                repeat(40){b ->
+                    input.fill(0f)
+                    if(b<8) for(s in 0 until count) if(selected==null||s==selected)
+                        signals[s].copyInto(input,s*block,b*block,(b+1)*block)
+                    assertTrue(bridge.processMultiSourcePlanar(input,count,out,block))
+                    out.copyInto(pcm,b*block*2)
+                }
+                return pcm
+            }
+            val combined=render(null)
+            val expected=FloatArray(combined.size)
+            repeat(count){s -> val isolated=render(s); for(i in expected.indices) expected[i]+=isolated[i]}
+            val diff=SpatialQualityMetrics.compare(expected,combined)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2,Bundle().apply {
+                putString("spatial_quality","environment_six_source_linear_mix=$diff")
+            })
+            assertTrue("Environment direct mix changed relative phase or gain: $diff",diff.relativeRmsError<=.02)
+        }
+    }
+
     @Test fun ultraDoesNotChangeTheDirectHrtfOrPropagationPath() {
         val random = Random(882)
         val signal = FloatArray(512*8) { (random.nextFloat()-.5f)*.08f }

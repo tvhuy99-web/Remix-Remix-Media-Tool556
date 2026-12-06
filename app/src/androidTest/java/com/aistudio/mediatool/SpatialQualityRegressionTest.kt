@@ -348,6 +348,108 @@ class SpatialQualityRegressionTest {
         assertTrue(abs(diff.ildDeltaDb) <= .15)
     }
 
+    @Test fun fullBandBrirMatchesAnalyticConvolutionAcrossFrequencyAndRates() = work { dir ->
+        val frequencies = listOf(40, 80, 120, 200, 1000, 4000, 10000)
+        val normalization = 1.0 / kotlin.math.sqrt(.5*.5 + .25*.25)
+        val fullBand = cfg.copy(mode = SoundstageMode.BRIR_ROOM, customSofaPath = null,
+            brirWet = 1f, preserveBass = true, brirPreserveBass = false, brirSurroundUpmix = false)
+        for (sr in listOf(44100,48000,96000)) {
+            val delay = sr / 1000
+            val irFrames = delay+1
+            val bytes = irFrames*16
+            val wav = ByteBuffer.allocate(44+bytes).order(ByteOrder.LITTLE_ENDIAN)
+            wav.put("RIFF".toByteArray()).putInt(36+bytes).put("WAVE".toByteArray())
+            wav.put("fmt ".toByteArray()).putInt(16).putShort(3.toShort()).putShort(4.toShort())
+            wav.putInt(sr).putInt(sr*16).putShort(16.toShort()).putShort(32.toShort())
+            wav.put("data".toByteArray()).putInt(bytes)
+            repeat(irFrames) { i ->
+                val tap = if (i == 0) .5f else if (i == delay) -.25f else 0f
+                wav.putFloat(tap).putFloat(0f).putFloat(0f).putFloat(tap)
+            }
+            val ir = File(dir,"analytic-$sr.wav").apply { writeBytes(wav.array()) }
+            val input = FloatArray(frames*2) { i ->
+                val t = (i/2).toDouble()/sr
+                (frequencies.sumOf { hz -> .012*kotlin.math.sin(2*kotlin.math.PI*hz*t + (i%2)*.4) }).toFloat()
+            }
+            val expected = FloatArray(input.size) { i ->
+                (normalization*(.5*input[i] - .25*(if (i >= delay*2) input[i-delay*2] else 0f))).toFloat()
+            }
+            val source = write(File(dir,"multitone-$sr.f32"),input)
+            val offline = File(dir,"fullband-$sr.f32")
+            RealtimeSpatialBridge.renderFile(source,offline,fullBand,brirPath=ir.path,sampleRate=sr,flushTail=false)
+            val actual = read(offline)
+            val diff = SpatialQualityMetrics.compare(expected,actual)
+            report("BRIR analytic phase/frequency sr=$sr diff=$diff")
+            assertTrue("Measured full-band transfer altered at $sr: $diff",diff.relativeRmsError <= .02)
+            RealtimeSpatialBridge.createSession(sr,block,ir.path).use { session ->
+                session.updateParams(fullBand); session.reset()
+                val live = realtime(listOf(input),session.latencyFrames()) { x,y -> session.processInterleaved(x,y,block) }
+                assertDryParity("analytic full-band BRIR $sr",live,actual)
+            }
+            val bass = File(dir,"preserved-bass-$sr.f32")
+            RealtimeSpatialBridge.renderFile(source,bass,fullBand.copy(brirPreserveBass=true),brirPath=ir.path,sampleRate=sr,flushTail=false)
+            val alternative = SpatialQualityMetrics.compare(actual,read(bass))
+            assertTrue("BRIR bass choice had no audible transfer difference",alternative.relativeRmsError > .05)
+        }
+    }
+
+    @Test fun sixSourceMixIsLinearBelowLimiterAndRetainsSignedPhase() = work { dir ->
+        val config = cfg.copy(mode=SoundstageMode.MULTI_SPEAKER,preserveBass=true,roomPreset=AcousticRoomPreset.OFF)
+        val poses = List(6) { i -> LayerSpatialPose(azimuthDeg=-150f+i*60f,
+            widthPercent=35f,elevationDeg=if(i%2==0) 15f else -10f,distanceM=1.5f) }
+        val inputs = List(6) { s -> FloatArray(frames*2) { i ->
+            val t=(i/2).toDouble()/rate
+            (.012*kotlin.math.sin(2*kotlin.math.PI*(80+s*40)*t) +
+             .009*kotlin.math.sin(2*kotlin.math.PI*(733+s*257)*t+(i%2)*.6)).toFloat()
+        } }
+        val files=inputs.mapIndexed { i,pcm -> write(File(dir,"source-$i.f32"),pcm) }
+        val silence=write(File(dir,"silence.f32"),FloatArray(frames*2))
+        fun render(selected: List<File>, chosen: List<LayerSpatialPose>, name:String): FloatArray {
+            val file=File(dir,name+".f32")
+            RealtimeSpatialBridge.renderCustomObjects(selected,chosen,file,config,flushTail=false)
+            return read(file)
+        }
+        val combined=render(files,poses,"combined")
+        val expected=FloatArray(combined.size)
+        for(s in inputs.indices) {
+            val solo=render(files.indices.map { if(it==s) files[it] else silence },poses,"isolated-$s")
+            for(i in solo.indices) expected[i]+=solo[i]
+        }
+        val diff=SpatialQualityMetrics.compare(expected,combined)
+        report("six-source superposition=$diff")
+        assertTrue("Unexpected phase or gain change in mix: $diff",diff.relativeRmsError<=.02)
+        val inverse=write(File(dir,"opposite.f32"),FloatArray(inputs[0].size){-inputs[0][it]})
+        val cancelled=render(listOf(files[0],inverse),listOf(poses[0],poses[0]),"opposite-phase")
+        assertTrue("Opposite-polarity coincident sources failed cancellation",
+            SpatialQualityMetrics.measure(cancelled).energy < 1e-5*SpatialQualityMetrics.measure(combined).energy)
+    }
+
+    @Test fun sixSourceOverloadHasIdenticalNativeHeadroomAndStereoLink() = work { dir ->
+        val config=cfg.copy(mode=SoundstageMode.MULTI_SPEAKER,enabled=false)
+        val poses=List(6){LayerSpatialPose()}
+        val signal=FloatArray(frames*2) { i ->
+            val x=.65*kotlin.math.sin(2*kotlin.math.PI*997*(i/2)/rate)
+            (if(i%2==0)x else x*.5).toFloat()
+        }
+        val source=write(File(dir,"overload.f32"),signal)
+        val file=File(dir,"limited.f32")
+        RealtimeSpatialBridge.renderCustomObjects(List(6){source},poses,file,config,flushTail=false)
+        val offline=read(file)
+        RealtimeSpatialBridge.createMultiSession(rate,6,block,config.customSofaPath).use { session ->
+            session.updateGlobal(config)
+            poses.forEachIndexed { i,p -> session.updateObject(i,p) }
+            session.reset()
+            val live=realtime(List(6){signal},session.latencyFrames()) { x,y -> session.processMultiInterleaved(x,y,block) }
+            val peak=SpatialQualityMetrics.measure(live).peak
+            assertTrue("Limiter must activate and respect shared ceiling: $peak",peak in .70..0.84141)
+            assertTrue(SpatialQualityMetrics.measure(offline).peak<=.84141)
+            val diff=SpatialQualityMetrics.compare(live,offline)
+            report("six-source overload peak=$peak parity=$diff")
+            assertTrue(diff.relativeRmsError<=.02)
+            assertTrue(abs(SpatialQualityMetrics.measure(live).ildDb-6.0206)<.02)
+        }
+    }
+
     @Test fun everyCalibrationDirectionProducesFiniteBinauralSignal() {
         val specs = HrtfDirection.standard.map { HrtfTrialSpec(it, HrtfStimulus.BROADBAND, 89) }
         val raw = specs.chunked(HrtfTrialSignals.MAX_BATCH).flatMap { HrtfTrialNative.renderBatch(null, it) }

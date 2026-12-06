@@ -38,7 +38,14 @@ class StemQualityInspectorTest {
         val dir = kotlin.io.path.createTempDirectory("stem-check").toFile()
         try {
             val rng = Random(11)
-            val original = FloatArray(144000*2) { rng.nextFloat()*.2f-.1f }
+            // Broadband but band-limited enough for the coarse decimator;
+            // exact integer refinement must recover a non-multiple of 24.
+            val memory = FloatArray(2)
+            val original = FloatArray(144000*2) { i ->
+                val ch=i%2
+                memory[ch]=.85f*memory[ch]+(rng.nextFloat()*.2f-.1f)
+                memory[ch]
+            }
             val shifted = FloatArray(original.size+274)
             original.copyInto(shifted,274)
             val silent = FloatArray(48000*2)

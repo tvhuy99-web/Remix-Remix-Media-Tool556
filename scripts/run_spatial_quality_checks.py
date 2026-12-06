@@ -22,10 +22,10 @@ CLASSES = {
     "SteamAudioQualityTest": 3,
     "UltraConvolutionIntegrationTest": 3,
     "EnvironmentPropagationTest": 3,
-    "SpatialQualityRegressionTest": 7,
+    "SpatialQualityRegressionTest": 14,
     "EnvironmentRenderBudgetTest": 1,
     "EnvironmentRealtimeOutputTest": 2,
-    "EnvironmentDryParityTest": 2,
+    "EnvironmentDryParityTest": 3,
     "SpatialExportEncodingTest": 1,
     "AudioAnalyzerIntegrationTest": 1,
 }

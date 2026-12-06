@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -18,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -47,12 +51,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/** Minimal functional protocol UI; the full guided calibration wizard is P2-HRTF-04. */
+/** Full-screen guided calibration. The protocol and signal engine remain unchanged. */
 @Composable
 internal fun HrtfCalibrationDialog(
     entries: List<HrtfLibraryEntry>,
     currentPath: String?,
     onPreviewStart: () -> Unit,
+    initialName: String? = null,
+    onSave: suspend (String, HrtfTrialPlayer.RouteSnapshot, HrtfCalibrationSession.Result, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -64,8 +70,7 @@ internal fun HrtfCalibrationDialog(
     val legacy = currentPath != null && currentEntry == null
     val reference = currentEntry?.id
     var selected by remember(entries, reference) {
-        mutableStateOf(if (entries.size <= 8) entries.map { it.id }.toSet()
-            else listOfNotNull(reference).toSet())
+        mutableStateOf((listOfNotNull(reference) + entries.map { it.id }).distinct().take(8).toSet())
     }
     var route by remember { mutableStateOf<HrtfTrialPlayer.RouteSnapshot?>(null) }
     var checkedLeft by remember { mutableStateOf(false) }
@@ -83,6 +88,11 @@ internal fun HrtfCalibrationDialog(
     var outside by remember { mutableStateOf(0) }
     var naturalness by remember { mutableStateOf(0) }
     var confirmExit by remember { mutableStateOf(false) }
+    var showCandidates by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    var profileName by remember { mutableStateOf(initialName.orEmpty()) }
+    var restartRequired by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
 
     fun resetAnswers() { answerIndex = -1; outside = 0; naturalness = 0 }
     fun reset() {
@@ -95,7 +105,8 @@ internal fun HrtfCalibrationDialog(
         loadedGroup = -1
         clips = emptyList()
         resetAnswers()
-        status = "Hãy kiểm tra lại hai kênh trước khi bắt đầu."
+        restartRequired = false
+        status = "Kiểm tra lại hai kênh."
     }
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -103,8 +114,11 @@ internal fun HrtfCalibrationDialog(
                 job?.cancel()
                 // A background interruption can alter routing/volume. Do not
                 // silently resume a previously calibrated session.
-                session?.invalidatePlayback()
-                revision++
+                if (session?.result == null) {
+                    session?.invalidatePlayback()
+                    if (session != null) restartRequired = true
+                    revision++
+                }
             }
         }
         owner.lifecycle.addObserver(observer)
@@ -124,8 +138,9 @@ internal fun HrtfCalibrationDialog(
                 status = "Không nạp được engine kiểm tra HRTF."
             } catch (error: Exception) {
                 // Avoid exposing a candidate name or file path during a blind session.
-                status = if (session != null) "Bài nghe chưa hoàn tất. Kiểm tra tai nghe, âm lượng và RAM, rồi thử lại hoặc khởi động lại."
-                    else error.message ?: "Không thể chuẩn bị bài nghe."
+                status = if (session?.result != null || session == null) error.message ?: "Không thể thực hiện thao tác."
+                    else if (restartRequired) "Tai nghe hoặc âm lượng đã thay đổi. Hãy làm lại."
+                    else "Chưa phát xong. Kiểm tra tai nghe hoặc RAM rồi thử lại."
             } finally { busy = false }
         }
     }
@@ -154,6 +169,7 @@ internal fun HrtfCalibrationDialog(
         perform("Đang kiểm tra điều kiện hiệu chuẩn…") {
             check(player.captureRoute() == calibratedRoute) { "Tai nghe hoặc âm lượng đã thay đổi. Kiểm tra lại hai kênh." }
             onPreviewStart()
+            if (profileName.isBlank()) profileName = calibratedRoute.productName.ifBlank { "Tai nghe" }.take(80)
             session = HrtfCalibrationSession(ids, reference, Random.nextInt())
             clips = emptyList()
             loadedGroup = -1
@@ -163,16 +179,28 @@ internal fun HrtfCalibrationDialog(
         }
     }
 
+    suspend fun requireSameRoute(expected: HrtfTrialPlayer.RouteSnapshot) {
+        val actual = try { player.captureRoute() } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+        if (actual != expected) {
+            restartRequired = true
+            session?.invalidatePlayback()
+            revision++
+            error("Tai nghe hoặc âm lượng đã thay đổi.")
+        }
+    }
+
     fun playCurrent() {
         val active = session ?: return
         val group = active.currentGroup ?: return
         val trialIndex = active.currentIndex
         val calibratedRoute = route ?: return
+        if (restartRequired) return
         active.invalidatePlayback()
         resetAnswers()
         revision++
         perform("Đang chuẩn bị mẫu ẩn danh…") {
-            check(player.captureRoute() == calibratedRoute)
+            requireSameRoute(calibratedRoute)
             onPreviewStart()
             if (loadedGroup != group.number) {
                 clips = emptyList()
@@ -183,7 +211,14 @@ internal fun HrtfCalibrationDialog(
             // No live-region announcement during sound playback; the user's
             // explicit button is the trigger. Never reveal target or candidate.
             status = ""
-            player.play(clips[trialIndex].stereo, calibratedRoute)
+            try {
+                player.play(clips[trialIndex].stereo, calibratedRoute)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                // Any interruption invalidates this trial; a route change requires restart.
+                requireSameRoute(calibratedRoute)
+                throw error
+            }
             active.markPlayed(group.number, trialIndex)
             revision++
             status = "Đã phát hết. Hãy chọn câu trả lời."
@@ -192,12 +227,12 @@ internal fun HrtfCalibrationDialog(
 
     fun submit() {
         val active = session ?: return
-        if (!active.played || answerIndex < 0 || outside !in 1..5 || naturalness !in 1..5 || busy) return
+        if (restartRequired || !active.played || answerIndex < 0 || outside !in 1..5 || naturalness !in 1..5 || busy) return
         val heard = HrtfDirection.standard.getOrNull(answerIndex)
         val before = active.currentGroup?.number
         val calibratedRoute = route ?: return
         perform("Đang ghi nhận…") {
-            check(player.captureRoute() == calibratedRoute)
+            requireSameRoute(calibratedRoute)
             active.submit(HrtfCalibrationScoring.Answer(heard, outside, naturalness))
             resetAnswers()
             if (active.currentGroup?.number != before) { clips = emptyList(); loadedGroup = -1 }
@@ -213,121 +248,154 @@ internal fun HrtfCalibrationDialog(
     fun name(id: String?): String = if (id == null) "Steam Audio Default" else entries.firstOrNull { it.id == id }?.name ?: "SOFA"
     fun requestExit() {
         if (busy) { job?.cancel(); return }
-        if (active != null && result == null) confirmExit = true else onDismiss()
+        if (active != null) confirmExit = true else onDismiss()
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) requestExit() },
-        title = { Text("Kiểm tra HRTF ẩn danh") },
-        text = {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (status.isNotBlank()) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                when {
-                    active == null -> {
-                        Text("Đeo tai nghe stereo, giảm âm lượng trước khi phát, tắt EQ và spatial audio bên ngoài. Giữ đầu cố định và giữ nguyên tai nghe, âm lượng trong cả buổi.")
-                        Text("Bài kiểm tra không đo thính lực. Mẫu âm khô có thể khác cảm nhận trong phòng thật.")
-                        if (legacy) {
-                            Text("HRTF hiện tại chưa nằm trong thư viện đã kiểm tra. Hãy lưu nó vào thư viện rồi áp dụng bản đã xác minh trước khi hiệu chuẩn.")
+    val total = (selected.size + 1) * 4 + minOf(selected.size + 1, 4) * 4 + 12
+    val stageLabel = when (state) {
+        HrtfCalibrationSession.Stage.SCREEN -> "1/3 · Sàng lọc"
+        HrtfCalibrationSession.Stage.REFINE -> "2/3 · Chọn ứng viên"
+        HrtfCalibrationSession.Stage.CONFIRM -> "3/3 · Xác nhận"
+        else -> ""
+    }
+    val trialKey = remember(active, revision) { active?.answered ?: 0 }
+    LaunchedEffect(active, state, trialKey) { scroll.scrollTo(0) }
+
+    HrtfFullScreen(
+        title = when { result != null -> "Kết quả hiệu chuẩn"; active == null -> "Hiệu chuẩn tai nghe"; else -> "Kiểm tra định vị" },
+        onClose = ::requestExit,
+        closeLabel = if (busy) "Hủy" else "Đóng",
+    ) {
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else if (active != null && result == null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stageLabel, style = MaterialTheme.typography.labelLarge)
+                Text("${active.answered + 1}/$total", style = MaterialTheme.typography.labelLarge)
+            }
+            LinearProgressIndicator(progress = { active.answered.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+        }
+
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (status.isNotBlank()) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodyMedium)
+            when {
+                active == null -> {
+                    Text("Âm thanh của riêng bạn", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                    Text("Đeo tai nghe, hạ âm lượng và tắt hiệu ứng âm thanh bên ngoài. Giữ đầu cố định.")
+                    if (legacy) Text("Hãy nhập HRTF đang dùng vào thư viện trước.", color = MaterialTheme.colorScheme.error)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = { checkChannel(true) }, enabled = !busy,
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                            Text(if (checkedLeft) "Tai trái ✓" else "Tai trái")
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { checkChannel(true) }, enabled = !busy, modifier = Modifier.weight(1f)) {
-                                Text(if (checkedLeft) "Trái — đã phát" else "Kiểm tra trái")
-                            }
-                            OutlinedButton(onClick = { checkChannel(false) }, enabled = !busy, modifier = Modifier.weight(1f)) {
-                                Text(if (checkedRight) "Phải — đã phát" else "Kiểm tra phải")
-                            }
+                        OutlinedButton(onClick = { checkChannel(false) }, enabled = !busy,
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                            Text(if (checkedRight) "Tai phải ✓" else "Tai phải")
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = channelsConfirmed, onCheckedChange = { channelsConfirmed = it },
-                                enabled = !busy && checkedLeft && checkedRight)
-                            Text("Tôi nghe đúng hai kênh, âm lượng dễ chịu.")
-                        }
-                        Text("Chọn tối đa 8 SOFA đã lưu. Steam Audio Default luôn được thử; không tải thêm tệp.", style = MaterialTheme.typography.titleSmall)
-                        Text("Mốc đối chiếu: ${name(reference)}")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = channelsConfirmed, onCheckedChange = { channelsConfirmed = it },
+                            enabled = !busy && checkedLeft && checkedRight)
+                        Text("Tôi nghe đúng hai kênh, âm lượng dễ chịu.")
+                    }
+                    Text("Ứng viên: ${selected.size + 1} · $total mẫu", style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { showCandidates = !showCandidates }, enabled = !busy) {
+                        Text(if (showCandidates) "Thu gọn" else "Chọn HRTF tham gia")
+                    }
+                    if (showCandidates) {
+                        Text("Mốc: ${name(reference)}")
+                        Text("Mặc định luôn tham gia. Tối đa 8 SOFA.")
                         for (entry in entries) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(checked = entry.id in selected,
-                                    onCheckedChange = { checked ->
-                                        if (checked && selected.size < 8) selected = selected + entry.id
-                                        else if (!checked && entry.id != reference) selected = selected - entry.id
-                                    },
-                                    enabled = !busy && entry.id != reference && (entry.id in selected || selected.size < 8))
+                                Checkbox(checked = entry.id in selected, onCheckedChange = { checked ->
+                                    if (checked && selected.size < 8) selected = selected + entry.id
+                                    else if (!checked && entry.id != reference) selected = selected - entry.id
+                                }, enabled = !busy && entry.id != reference && (entry.id in selected || selected.size < 8))
                                 Text(entry.name + if (entry.id == reference) " (mốc)" else "")
                             }
                         }
-                        Text("Đã chọn ${selected.size} SOFA. Sẽ nghe khoảng ${(selected.size + 1) * 4 + minOf(selected.size + 1, 4) * 4 + 12} mẫu; có thể dừng bất kỳ lúc nào.")
-                        OutlinedButton(onClick = ::start, enabled = !busy && !legacy && selected.isNotEmpty() && channelsConfirmed,
-                            modifier = Modifier.fillMaxWidth()) { Text("Bắt đầu kiểm tra ẩn danh") }
                     }
-                    state == HrtfCalibrationSession.Stage.COMPLETE && result != null -> {
-                        Text(if (result.decision.recommend) "Ứng viên có lợi thế trong vòng xác nhận" else "Chưa đủ bằng chứng để đổi HRTF",
-                            style = MaterialTheme.typography.titleMedium)
-                        Text("Mốc: ${name(result.reference)}")
-                        Text("Ứng viên: ${name(result.finalist)}")
-                        Text("Đã trả lời ${result.answered} mẫu. Chỉ dùng 6 cặp hướng chưa thử để quyết định.")
-                        Text("Điểm vòng xác nhận: ${fmt(result.referenceScore.score * 100)} → ${fmt(result.finalistScore.score * 100)} /100")
-                        Text("Sai số góc trung bình: ${fmt(result.referenceScore.angularError)}° → ${fmt(result.finalistScore.angularError)}°")
-                        Text("Trước/sau: ${percent(result.referenceScore.frontBackAccuracy)} → ${percent(result.finalistScore.frontBackAccuracy)}")
-                        Text("Sai số độ cao: ${fmt(result.referenceScore.elevationError)}° → ${fmt(result.finalistScore.elevationError)}°")
-                        Text("Thoát âm ngoài đầu: ${fmt(result.referenceScore.externalization)} → ${fmt(result.finalistScore.externalization)} /5")
-                        Text("Âm sắc tự nhiên: ${fmt(result.referenceScore.naturalness)} → ${fmt(result.finalistScore.naturalness)} /5")
-                        Text("Số cặp ứng viên thắng: ${result.decision.pairedWins}/${result.decision.pairs}")
-                        Text(if (result.decision.recommend) "Bạn có thể quay lại thư viện để tự chọn ứng viên, sau đó nghe thử trong môi trường thật."
-                            else "Khuyến nghị giữ HRTF hiện tại. Bạn có thể kiểm tra lại nếu muốn.")
-                        Text("Đây là điểm sàng lọc theo giao thức v${HrtfCalibrationScoring.VERSION}, không phải chứng nhận HRTF đo riêng hay ý nghĩa thống kê. Steam Audio Default không đồng nhất với OpenAL mặc định. Không tự động áp dụng hoặc lưu hồ sơ.")
-                        OutlinedButton(onClick = ::reset, modifier = Modifier.fillMaxWidth()) { Text("Kiểm tra lại") }
+                }
+                result != null -> {
+                    val chosen = if (result.decision.recommend) result.finalist else result.reference
+                    val score = if (result.decision.recommend) result.finalistScore else result.referenceScore
+                    Text(if (result.decision.recommend) "HRTF được đề xuất" else "Giữ HRTF tham chiếu",
+                        style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                    Text(name(chosen), style = MaterialTheme.typography.headlineSmall)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Tham chiếu")
+                            Text(fmt(result.referenceScore.score * 100), style = MaterialTheme.typography.headlineMedium)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Đề xuất")
+                            Text(fmt(score.score * 100), style = MaterialTheme.typography.headlineMedium)
+                        }
                     }
-                    else -> {
-                        val stageLabel = when (state) {
-                            HrtfCalibrationSession.Stage.SCREEN -> "1/3 — Sàng lọc"
-                            HrtfCalibrationSession.Stage.REFINE -> "2/3 — Chọn ứng viên"
-                            else -> "3/3 — Xác nhận độc lập"
-                        }
-                        Text(stageLabel, style = MaterialTheme.typography.titleMedium)
-                        Text("Mẫu ${active.stageTrial}/${active.stageTrials} của vòng hiện tại; đã trả lời ${active.answered} mẫu.")
-                        OutlinedButton(onClick = ::playCurrent, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (active.played) "Nghe lại mẫu" else "Phát mẫu ẩn danh")
-                        }
-                        if (active.played) {
-                            Text("Bạn nghe âm thanh từ hướng nào?")
-                            CompactDropdown(label = "Hướng cảm nhận",
-                                values = listOf("Chưa chọn") + HrtfDirection.standard.map { it.label } + "Không xác định được",
-                                selectedIndex = answerIndex + 1,
-                                onSelected = { if (!busy) answerIndex = it - 1 },
-                                modifier = Modifier.fillMaxWidth())
-                            Text("Âm thanh thoát ra ngoài đầu đến mức nào?")
-                            CompactDropdown(label = "Cảm giác ngoài đầu",
-                                values = listOf("Chưa chọn", "1 — Trong đầu", "2 — Hơi ngoài đầu", "3 — Trung bình", "4 — Khá rõ bên ngoài", "5 — Rất rõ bên ngoài"),
-                                selectedIndex = outside, onSelected = { if (!busy) outside = it }, modifier = Modifier.fillMaxWidth())
-                            Text("Âm sắc tự nhiên đến mức nào?")
-                            CompactDropdown(label = "Âm sắc",
-                                values = listOf("Chưa chọn", "1 — Rất không tự nhiên", "2 — Kém", "3 — Trung bình", "4 — Tự nhiên", "5 — Rất tự nhiên"),
-                                selectedIndex = naturalness, onSelected = { if (!busy) naturalness = it }, modifier = Modifier.fillMaxWidth())
-                            OutlinedButton(onClick = ::submit, enabled = !busy && answerIndex >= 0 && outside > 0 && naturalness > 0,
-                                modifier = Modifier.fillMaxWidth()) { Text("Ghi nhận và sang mẫu tiếp theo") }
-                        }
-                        Text("Không có đáp án hoặc tên HRTF trong lúc kiểm tra. Nếu không chắc, chọn Không xác định được.")
-                        TextButton(onClick = { confirmExit = true }, enabled = !busy) { Text("Dừng và làm lại") }
+                    Text(if (result.decision.recommend) "Thắng ${result.decision.pairedWins}/6 cặp xác nhận."
+                        else "Chưa đủ bằng chứng để đổi HRTF.")
+                    HrtfScoreRows(result.referenceScore, score)
+                    TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) "Thu gọn" else "Chi tiết kết quả") }
+                    if (showDetails) {
+                        Text("Ứng viên cuối: ${name(result.finalist)} · ${result.answered} mẫu.")
+                        Text("Điểm nghe thử theo giao thức v${HrtfCalibrationScoring.VERSION}, không phải phép đo HRTF cá nhân. Mốc mặc định là Steam Audio, khác OpenAL mặc định.")
+                    }
+                    OutlinedTextField(value = profileName, onValueChange = { profileName = it.take(80) },
+                        label = { Text("Tên hồ sơ tai nghe") }, singleLine = true,
+                        enabled = !busy, modifier = Modifier.fillMaxWidth())
+                }
+                else -> {
+                    Text("Âm thanh đến từ đâu?", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                    Button(onClick = ::playCurrent, enabled = !busy && !restartRequired,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                        Text(if (active.played) "Nghe lại" else "Phát âm thanh")
+                    }
+                    if (active.played && !restartRequired) {
+                        CompactDropdown(label = "Hướng cảm nhận",
+                            values = listOf("Chưa chọn") + HrtfDirection.standard.map { it.label } + "Không xác định được",
+                            selectedIndex = answerIndex + 1, onSelected = { if (!busy) answerIndex = it - 1 },
+                            modifier = Modifier.fillMaxWidth())
+                        CompactDropdown(label = "Cảm giác ngoài đầu",
+                            values = listOf("Chưa chọn", "1 — Trong đầu", "2 — Hơi ngoài đầu", "3 — Trung bình", "4 — Khá rõ bên ngoài", "5 — Rất rõ bên ngoài"),
+                            selectedIndex = outside, onSelected = { if (!busy) outside = it }, modifier = Modifier.fillMaxWidth())
+                        CompactDropdown(label = "Âm sắc",
+                            values = listOf("Chưa chọn", "1 — Rất không tự nhiên", "2 — Kém", "3 — Trung bình", "4 — Tự nhiên", "5 — Rất tự nhiên"),
+                            selectedIndex = naturalness, onSelected = { if (!busy) naturalness = it }, modifier = Modifier.fillMaxWidth())
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = ::requestExit) { Text(if (busy) "Hủy thao tác" else "Đóng") }
-        },
-    )
+        }
+
+        when {
+            active == null -> Button(onClick = ::start, enabled = !busy && !legacy && selected.isNotEmpty() && channelsConfirmed,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Bắt đầu hiệu chuẩn") }
+            result != null -> {
+                val savedRoute = route
+                Button(onClick = {
+                    if (savedRoute != null) perform("Đang lưu…") { onSave(profileName, savedRoute, result, true) }
+                }, enabled = !busy && profileName.isNotBlank() && savedRoute != null,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Lưu và sử dụng") }
+                OutlinedButton(onClick = {
+                    if (savedRoute != null) perform("Đang lưu…") { onSave(profileName, savedRoute, result, false) }
+                }, enabled = !busy && profileName.isNotBlank() && savedRoute != null,
+                    modifier = Modifier.fillMaxWidth()) { Text("Chỉ lưu hồ sơ") }
+            }
+            restartRequired -> Button(onClick = ::reset, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Kiểm tra lại từ đầu") }
+            else -> Button(onClick = ::submit,
+                enabled = !busy && active.played && answerIndex >= 0 && outside > 0 && naturalness > 0,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Tiếp theo") }
+        }
+    }
     if (confirmExit) {
         AlertDialog(onDismissRequest = { confirmExit = false },
-            title = { Text("Dừng bài kiểm tra?") },
-            text = { Text("Câu trả lời của phiên này không được lưu và HRTF hiện tại không thay đổi.") },
+            title = { Text(if (result != null) "Bỏ kết quả chưa lưu?" else "Dừng hiệu chuẩn?") },
+            text = { Text("HRTF hiện tại không thay đổi.") },
             confirmButton = { TextButton(onClick = { confirmExit = false; reset(); onDismiss() }) { Text("Dừng và đóng") } },
             dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("Tiếp tục") } })
     }
 }
 
 private fun fmt(value: Double): String = String.format(Locale.US, "%.1f", value)
-private fun percent(value: Double?): String = value?.let { "${fmt(it * 100)}%" } ?: "Không áp dụng"

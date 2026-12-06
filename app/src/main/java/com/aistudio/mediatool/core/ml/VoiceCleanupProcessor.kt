@@ -143,7 +143,9 @@ class VoiceCleanupProcessor(
 
             checkpoint("encode", 0.93f)
             emit(VoiceCleanupState.Progress(0.93f, "Đang áp dụng âm lượng và mã hóa"))
-            val extension = SettingsManager.getAudioFormatExt(context)
+            val audioFormat = SettingsManager.getAudioOutputFormat(context)
+            val encodingArgs = audioFormat.encodingArgs(SettingsManager.getAudioBitrateInt(context))
+            val extension = audioFormat.extension
             val target = FileExportManager.resultFile(context, "giong_noi_da_lam_sach", extension)
             outputFile = target
             val encodeStartedAt = SystemClock.elapsedRealtime()
@@ -154,7 +156,7 @@ class VoiceCleanupProcessor(
                 val encode = executeFfmpeg(
                     "-y -f f32le -ar ${MossFormer2Dsp.SAMPLE_RATE} -ac 1 " +
                         "-i \"${rawEnhanced.absolutePath}\" -af \"$outputFilter\" " +
-                        "${SettingsManager.getAudioEncodingArgs(context)} \"${target.absolutePath}\"",
+                        "$encodingArgs \"${target.absolutePath}\"",
                     "voice_encode",
                 )
                 require(ReturnCode.isSuccess(encode.returnCode)) { "Không thể mã hóa kết quả" }

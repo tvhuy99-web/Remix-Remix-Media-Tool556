@@ -415,7 +415,8 @@ fun OtherScreen(navController: NavController) {
                 val peakCeiling = truePeakCeiling.toDouble()
                 val sourceRate = if (supportsAudioFilters && (enableSpeedPitch || applyTruePeak || useAdvancedEq)) {
                     runCatching {
-                        FFprobeKit.getMediaInformation(inputSaf)?.mediaInformation?.streams
+                        val probeInput = mediaEngine.getSafParameter(sourceUri) ?: error("Không mở được nguồn để đo sample rate")
+                        FFprobeKit.getMediaInformation(probeInput)?.mediaInformation?.streams
                             ?.firstOrNull { it.type == "audio" }?.sampleRate?.toIntOrNull()
                     }.getOrNull()?.takeIf { it in 8_000..192_000 }
                 } else null
@@ -611,10 +612,11 @@ fun OtherScreen(navController: NavController) {
 
                 var measuredPeak: Double? = null
                 var attempt = 0
+                var renderCommand = buildCommand()
                 while (true) {
                     var succeeded = false
                     mediaEngine.executeFFmpegCommand(
-                        buildCommand(),
+                        renderCommand,
                         diagnosticPhase = if (isVideoMode) "other_video_mode_$modeIndex" else "other_audio_mode_$modeIndex",
                     ).collect { state ->
                         when (state) {
@@ -641,9 +643,13 @@ fun OtherScreen(navController: NavController) {
                     require(attempt == 0) { "Đầu ra vẫn vượt trần true peak. Hãy giảm gain hoặc chọn codec lossless." }
                     attempt++
                     // Re-render from the original, never transcode a lossy candidate.
-                    while (audioFilters.size > peakStart) audioFilters.removeAt(audioFilters.lastIndex)
-                    audioFilters += TruePeakLimiter.filters(peakRate, peakCeiling,
-                        TruePeakLimiter.correctionMargin(peak, peakCeiling))
+                    val oldLimiter = audioFilters.drop(peakStart).joinToString(",")
+                    val revisedLimiter = TruePeakLimiter.filters(peakRate, peakCeiling,
+                        TruePeakLimiter.correctionMargin(peak, peakCeiling)).joinToString(",")
+                    val retryInput = mediaEngine.getSafParameter(sourceUri)
+                        ?: error("Không mở lại được nguồn để hiệu chỉnh true peak")
+                    renderCommand = renderCommand.replace(oldLimiter,revisedLimiter)
+                        .replace("-i \"$inputSaf\"", "-i \"$retryInput\"")
                     output.delete()
                     withContext(Dispatchers.Main) { statusText = "Đang hiệu chỉnh trần true peak..." }
                 }

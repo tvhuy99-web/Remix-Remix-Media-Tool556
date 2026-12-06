@@ -79,6 +79,10 @@ fun RecordScreen(navController: NavController) {
     val options = if (selectedSource == SOURCE_INTERNAL) RecordingProfile.entries.drop(1) else RecordingProfile.entries
     val profile = RecordingProfile.entries.getOrElse(if (selectedSource == SOURCE_INTERNAL) internalProfile else microphoneProfile) { RecordingProfile.WAV16 }
     val signal by WavRecorder.signal.collectAsStateWithLifecycle()
+    val activeProfile by RecordingManager.recordingProfile.collectAsStateWithLifecycle()
+    val activeInternal by RecordingManager.recordingInternal.collectAsStateWithLifecycle()
+    val displayProfile = if (isRecording || isStarting || isFinalizing) activeProfile else profile
+    val displayInternal = if (isRecording || isStarting || isFinalizing) activeInternal else selectedSource == SOURCE_INTERNAL
 
     val projectionManager = remember {
         context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -183,10 +187,10 @@ fun RecordScreen(navController: NavController) {
             }
 
             Text(
-                text = if (profile == RecordingProfile.AAC) {
+                text = if (displayProfile == RecordingProfile.AAC) {
                     "AAC ${SettingsManager.getAudioBitrateInt(context) / 1_000} kbps • M4A"
                 } else {
-                    "${profile.label} • ${if (selectedSource == SOURCE_INTERNAL) "stereo 44,1 kHz" else "mono 48 kHz"}"
+                    "${displayProfile.label} • ${if (displayInternal) "stereo 44,1 kHz" else "mono 48 kHz"}"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -256,7 +260,7 @@ fun RecordScreen(navController: NavController) {
             }
 
             if (isRecording) {
-                if (profile != RecordingProfile.AAC && !isPaused) {
+                if (displayProfile != RecordingProfile.AAC && !isPaused) {
                     signal?.let { level ->
                         Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -273,7 +277,7 @@ fun RecordScreen(navController: NavController) {
                             }
                         }
                     }
-                } else if (profile == RecordingProfile.AAC) {
+                } else if (displayProfile == RecordingProfile.AAC) {
                     Text("Đồng hồ Peak/RMS đầy đủ có trong chế độ PCM lossless.", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(

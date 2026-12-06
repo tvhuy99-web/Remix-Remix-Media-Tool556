@@ -148,6 +148,15 @@ fun JoinScreen(navController: NavController) {
                     } ?: requireNotNull(outputFile).absolutePath
 
                     val totalDurationMs = plan.expectedDurationMs
+                    if (directOutput == null && totalDurationMs > 0L) {
+                        val channelCount = if (plan.outputLayout == "mono") 1 else if (plan.outputLayout == "stereo") 2
+                            else sources.maxOf { it.channels }
+                        val pcmEstimate = (totalDurationMs.toDouble() * plan.inputRate * channelCount * 4 / 1000).toLong()
+                        val reserve = 128L*1024*1024
+                        require(android.os.StatFs(context.cacheDir.absolutePath).availableBytes >= pcmEstimate + reserve) {
+                            "Không đủ dung lượng tạm để tạo bản nối; hãy chọn thư mục lưu hoặc giải phóng dung lượng."
+                        }
+                    }
                     val allDurationsKnown = totalDurationMs > 0
                     val safPaths = if (mode == JoinAudioMode.COPY) sources.map { it.path }
                         else inputUris.map { mediaEngine.getSafParameter(it) ?: error("Không đọc được nguồn") }
@@ -188,7 +197,9 @@ fun JoinScreen(navController: NavController) {
                         }
                         hash("-y $inputs -filter_complex ${MixRenderPlan.quoted(refGraph)} -map ${MixRenderPlan.quoted("[verify]")} -c:a $codec -f md5 ${MixRenderPlan.quoted(expected.absolutePath)}",expected)
                         hash("-y -i ${MixRenderPlan.quoted(output.absolutePath)} -map 0:a:0 -c:a $codec -f md5 ${MixRenderPlan.quoted(actual.absolutePath)}",actual)
-                        require(expected.readText().trim() == actual.readText().trim()) {
+                        val referenceHash = expected.readText().trim()
+                        val outputHash = actual.readText().trim()
+                        require(referenceHash.matches(Regex("MD5=[0-9a-fA-F]{32}")) && referenceHash == outputHash) {
                             "Stream copy không khớp PCM nối nguyên bản; hãy chọn Nối lossless"
                         }
                     }

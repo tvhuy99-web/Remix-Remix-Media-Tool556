@@ -24,6 +24,7 @@ internal fun VoiceComparisonPlayer(choice: AudioResultChoice, gain: Float) {
     LaunchedEffect(choice.id, choice.uri) {
         val resume = loadedId != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED
         val start = if (loadedId == null) 0L else player.currentPosition.coerceAtLeast(0)
+        player.volume = gain.coerceIn(0f,1f)
         player.setMediaItem(MediaItem.fromUri(choice.uri), start)
         player.prepare()
         player.playWhenReady = resume

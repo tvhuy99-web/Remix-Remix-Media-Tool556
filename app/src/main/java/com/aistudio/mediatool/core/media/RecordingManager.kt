@@ -30,6 +30,10 @@ object RecordingManager {
     private var usingWav = false
     private var activeInternal = false
     private var activeProfile = RecordingProfile.AAC
+    private val _recordingProfile = MutableStateFlow(RecordingProfile.AAC)
+    val recordingProfile = _recordingProfile.asStateFlow()
+    private val _recordingInternal = MutableStateFlow(false)
+    val recordingInternal = _recordingInternal.asStateFlow()
     private var timerJob: Job? = null
     private var taskId: String? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -104,6 +108,8 @@ object RecordingManager {
 
     fun startRecording(context: Context, profile: RecordingProfile = RecordingProfile.AAC) {
         if (!canStartNewRecording()) return
+        _recordingProfile.value = profile
+        _recordingInternal.value = false
         prepareStartingState(context, captureMode = "microphone")
         try {
             ContextCompat.startForegroundService(
@@ -119,6 +125,8 @@ object RecordingManager {
     fun startInternalRecording(context: Context, resultCode: Int, permissionData: Intent,
                                profile: RecordingProfile = RecordingProfile.WAV16) {
         if (!canStartNewRecording() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        _recordingProfile.value = RecordingProfile.fromName(profile.name,true)
+        _recordingInternal.value = true
         prepareStartingState(context, captureMode = "internal_audio")
         try {
             ContextCompat.startForegroundService(
@@ -167,6 +175,8 @@ object RecordingManager {
         if (_isRecording.value) return
         activeInternal = false
         activeProfile = profile
+        _recordingProfile.value = profile
+        _recordingInternal.value = false
         usingWav = profile != RecordingProfile.AAC
         if (usingWav) {
             val target = newRecordingFile(context, "wav")
@@ -212,12 +222,14 @@ object RecordingManager {
                                       profile: RecordingProfile = RecordingProfile.WAV16, onCaptureEnded: () -> Unit = {}) {
         if (_isRecording.value || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         activeInternal = true
-        activeProfile = profile
+        activeProfile = RecordingProfile.fromName(profile.name,true)
+        _recordingProfile.value = activeProfile
+        _recordingInternal.value = true
         usingWav = true
         val target = newRecordingFile(context, "wav")
         try {
             persistRecordingTarget(context, target)
-            WavRecorder.startInternal(mediaProjection, target, profile, onCaptureEnded)
+            WavRecorder.startInternal(mediaProjection, target, activeProfile, onCaptureEnded)
             onCaptureStarted(context, target)
         } catch (error: Exception) {
             runCatching { WavRecorder.stopRecording() }

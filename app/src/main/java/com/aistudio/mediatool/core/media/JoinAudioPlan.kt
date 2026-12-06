@@ -89,6 +89,10 @@ internal data class JoinAudioPlan(
             val changedRateOrLayout = sources.any { it.sampleRate != rate || it.layout != layout }
             val useFade = mode != JoinAudioMode.COPY && globalFadeSeconds > 0 && totalMs > 0
             val processed = changedRateOrLayout || mode == JoinAudioMode.CROSSFADE || useFade
+            if (mode == JoinAudioMode.CROSSFADE) require(maxBits <= 32 &&
+                sources.none { !it.floating && it.precision > 24 }) {
+                "Crossfade float32 không bảo toàn toàn bộ độ chính xác PCM nguyên >24-bit hoặc float64."
+            }
             val output = when (mode) {
                 JoinAudioMode.SETTINGS -> preferred
                 JoinAudioMode.CROSSFADE -> {

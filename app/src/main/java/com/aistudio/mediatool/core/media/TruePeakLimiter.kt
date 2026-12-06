@@ -27,7 +27,7 @@ internal object TruePeakLimiter {
         return raw.toDoubleOrNull()?.takeIf { it.isFinite() }
     }
 
-    fun exceedsCeiling(measured: Double, ceiling: Double): Boolean = measured > ceiling + 0.05
+    fun exceedsCeiling(measured: Double, ceiling: Double): Boolean = measured > ceiling + 0.005
 
     fun correctionMargin(measured: Double, ceiling: Double): Double =
         (measured - ceiling + 0.3).coerceIn(0.0, 18.0)

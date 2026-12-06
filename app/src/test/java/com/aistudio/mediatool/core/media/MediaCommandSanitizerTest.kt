@@ -57,8 +57,9 @@ class MediaCommandSanitizerTest {
         assertFalse(result.command.contains("apulsator=hz=0.2:enable="))
         assertFalse(result.command.contains("acompressor=ratio=4:enable="))
         assertTrue(result.command.contains("-filter_complex"))
-        assertTrue(result.command.contains("volume=0:enable='between(t,0,1)'"))
-        assertTrue(result.command.contains("volume=0:enable='not(between(t,0,1))'"))
+        assertTrue(result.command.contains("aeval=exprs='val(ch)*(1-("))
+        assertTrue(result.command.contains("aeval=exprs='val(ch)*("))
+        assertTrue(result.command.contains("clip((1.0-t)/0.005,0,1)"))
         assertTrue(result.command.contains("amix=inputs=2:duration=first:dropout_transition=0:normalize=0"))
         assertTrue("unsupported_timeline_preserved" in result.adjustments)
     }
@@ -70,6 +71,21 @@ class MediaCommandSanitizerTest {
         )
 
         assertTrue(result.command.contains("afftdn=nr=25.00,afftdn=nf=-40,agate="))
+    }
+
+    @Test
+    fun gatePrefilterUsesTheGateTimeline() {
+        val result = MediaCommandSanitizer.sanitize(
+            "-af \"afftdn=nf=-40,agate=threshold=0.03:enable='between(t,2,3)'\" out.wav",
+        )
+        assertTrue(result.command.contains("afftdn=nf=-40:enable='between(t,2,3)'"))
+        assertTrue("gate_prefilter_timeline_preserved" in result.adjustments)
+    }
+
+    @Test
+    fun timelineEnvelopeMergesTouchingIntervals() {
+        val envelope = MediaCommandSanitizer.wetEnvelope("between(t,0,1)+between(t,1,2)")
+        assertEquals("(1)*(clip((2.0-t)/0.005,0,1))", envelope)
     }
 
     @Test

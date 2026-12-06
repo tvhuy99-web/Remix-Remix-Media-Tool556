@@ -46,6 +46,8 @@ object RecordingManager {
     val outputFile: StateFlow<File?> = _outputFile.asStateFlow()
     private val _hasUnsavedFile = MutableStateFlow(false)
     val hasUnsavedFile: StateFlow<Boolean> = _hasUnsavedFile.asStateFlow()
+    private val _isPlaybackReady = MutableStateFlow(false)
+    val isPlaybackReady: StateFlow<Boolean> = _isPlaybackReady.asStateFlow()
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
@@ -56,6 +58,7 @@ object RecordingManager {
         val file = state.outputPaths.firstOrNull()?.let(::File)
         if (state.status == PersistentTaskStatus.SUCCESS && file?.isFile == true && file.length() > 0L) {
             _outputFile.value = file
+            _isPlaybackReady.value = true
             _hasUnsavedFile.value = true
             _recordingTimeSec.value = 0
             _lastError.value = state.message
@@ -68,7 +71,8 @@ object RecordingManager {
                     try {
                         val recovered = withContext(Dispatchers.IO) { recoverRecording(file) }
                         _outputFile.value = file
-                        _hasUnsavedFile.value = recovered
+                        _isPlaybackReady.value = recovered
+                        _hasUnsavedFile.value = true
                         if (recovered) {
                             _lastError.value = "Đã khôi phục phần âm thanh ghi được từ phiên trước. Hãy lưu bản ghi."
                             _recordingTimeSec.value = withContext(Dispatchers.IO) { recordingDurationSeconds(file) }
@@ -77,7 +81,7 @@ object RecordingManager {
                                 message = _lastError.value,
                             ))
                         } else {
-                            _lastError.value = "Không thể hoàn thiện bản ghi trước. Tệp gốc vẫn được giữ lại."
+                            _lastError.value = "Không thể hoàn thiện bản ghi trước. Bạn có thể lưu tệp gốc để thử khôi phục sau."
                         }
                     } finally {
                         _isFinalizing.value = false
@@ -159,6 +163,7 @@ object RecordingManager {
         val target = newRecordingFile(context, "m4a")
         var recorder: MediaRecorder? = null
         try {
+            persistRecordingTarget(context, target)
             val activeRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
             } else {
@@ -179,7 +184,6 @@ object RecordingManager {
             if (mediaRecorder === recorder) mediaRecorder = null
             runCatching { recorder?.reset() }
             runCatching { recorder?.release() }
-            target.delete()
             onCaptureFailed(context, error)
         }
     }
@@ -190,11 +194,11 @@ object RecordingManager {
         usingWav = true
         val target = newRecordingFile(context, "wav")
         try {
+            persistRecordingTarget(context, target)
             WavRecorder.startRecording(mediaProjection, target, onCaptureEnded)
             onCaptureStarted(context, target)
         } catch (error: Exception) {
             runCatching { WavRecorder.stopRecording() }
-            target.delete()
             onCaptureFailed(context, error)
         }
     }
@@ -202,11 +206,24 @@ object RecordingManager {
     private fun newRecordingFile(context: Context, extension: String): File =
         File(File(context.filesDir, "recordings").apply { mkdirs() }, "record_${System.currentTimeMillis()}_${UUID.randomUUID()}.$extension")
 
+    private fun persistRecordingTarget(context: Context, target: File) {
+        _outputFile.value = target
+        // Persist the target before the recorder can write data, even if the
+        // process is killed between prepare/start and onCaptureStarted.
+        TaskStateStore.save(
+            context,
+            PersistentTaskState(taskId ?: UUID.randomUUID().toString(), TASK_TYPE,
+                PersistentTaskStatus.RUNNING, outputPaths = listOf(target.absolutePath)),
+            durable = true,
+        )
+    }
+
     private fun onCaptureStarted(context: Context, target: File) {
         _outputFile.value = target
         _isStarting.value = false
         _isRecording.value = true
         _isPaused.value = false
+        _isPlaybackReady.value = false
         _hasUnsavedFile.value = false
         TaskStateStore.save(
             context,
@@ -224,23 +241,38 @@ object RecordingManager {
         )
     }
 
+    @Synchronized
     internal fun onCaptureFailed(context: Context, error: Throwable) {
         runCatching { mediaRecorder?.release() }
         mediaRecorder = null
         runCatching { WavRecorder.stopRecording() }
         _isStarting.value = false
-        _isFinalizing.value = false
         _isRecording.value = false
         _isPaused.value = false
-        _hasUnsavedFile.value = false
-        _outputFile.value?.delete()
-        _outputFile.value = null
+        val file = _outputFile.value
+        val pendingWriter = WavRecorder.hasPendingWriter
+        val keep = file != null && (pendingWriter || (file.isFile && file.length() > 0L))
+        val recovered = keep && !pendingWriter && recoverRecording(requireNotNull(file))
+        _isPlaybackReady.value = recovered
+        _hasUnsavedFile.value = keep && !pendingWriter
+        if (!keep) {
+            file?.delete()
+            _outputFile.value = null
+        }
         _lastError.value = error.message ?: "Không thể bắt đầu ghi âm"
+        if (keep) _lastError.value = "${_lastError.value}. Tệp gốc vẫn được giữ lại."
         timerJob?.cancel()
         TaskStateStore.save(
             context,
-            PersistentTaskState(taskId ?: "recording", TASK_TYPE, PersistentTaskStatus.FAILED, message = _lastError.value),
+            PersistentTaskState(
+                taskId ?: "recording", TASK_TYPE,
+                if (recovered) PersistentTaskStatus.SUCCESS else if (keep) PersistentTaskStatus.INTERRUPTED else PersistentTaskStatus.FAILED,
+                progress = if (recovered) 1f else 0f, message = _lastError.value,
+                outputPaths = if (keep) listOf(requireNotNull(file).absolutePath) else emptyList(),
+            ),
         )
+        _isFinalizing.value = false
+        if (pendingWriter) recoverAfterWriter(context)
         DiagnosticLogger.error(
             component = TAG,
             event = "recording_start_failed",
@@ -294,6 +326,7 @@ object RecordingManager {
 
     @Synchronized
     internal fun finishCapture(context: Context) {
+        if (!_isRecording.value && !_isStarting.value) return
         val finishStartedAt = android.os.SystemClock.elapsedRealtime()
         _isFinalizing.value = true
         _isStarting.value = false
@@ -320,30 +353,34 @@ object RecordingManager {
         _isPaused.value = false
         val file = _outputFile.value
         val nonEmpty = file?.isFile == true && file.length() > 0L
-        val recovered = !success && nonEmpty && !WavRecorder.hasPendingWriter &&
+        val pendingWriter = WavRecorder.hasPendingWriter
+        val keep = nonEmpty || (file != null && pendingWriter)
+        val recovered = !success && nonEmpty && !pendingWriter &&
             recoverRecording(requireNotNull(file))
         val minimumBytes = if (usingWav) WavHeader.HEADER_SIZE.toLong() else 0L
-        val fileIsValid = !WavRecorder.hasPendingWriter && file?.isFile == true && file.length() > minimumBytes
-        _hasUnsavedFile.value = (success || recovered) && fileIsValid
+        val fileIsValid = !pendingWriter && file?.isFile == true && file.length() > minimumBytes
+        val playable = (success || recovered) && fileIsValid
+        _isPlaybackReady.value = playable
+        _hasUnsavedFile.value = keep && !pendingWriter
         if (recovered) {
             _lastError.value = "Ghi âm bị gián đoạn; đã giữ và khôi phục phần âm thanh ghi được. Hãy lưu bản ghi."
             _recordingTimeSec.value = recordingDurationSeconds(requireNotNull(file))
         }
-        if (!_hasUnsavedFile.value) {
+        if (!playable) {
             // Never discard non-empty audio just because finalization failed.
-            if (!nonEmpty) {
+            if (!keep) {
                 file?.delete()
                 _outputFile.value = null
             }
             if (_lastError.value == null) _lastError.value = "Bản ghi không chứa dữ liệu hợp lệ"
-            if (nonEmpty) _lastError.value = "${_lastError.value}. Tệp gốc vẫn được giữ lại."
+            if (keep) _lastError.value = "${_lastError.value}. Tệp gốc vẫn được giữ lại."
             TaskStateStore.save(
                 context,
                 PersistentTaskState(
                     taskId ?: "recording", TASK_TYPE,
-                    if (nonEmpty) PersistentTaskStatus.INTERRUPTED else PersistentTaskStatus.FAILED,
+                    if (keep) PersistentTaskStatus.INTERRUPTED else PersistentTaskStatus.FAILED,
                     message = _lastError.value,
-                    outputPaths = if (nonEmpty) listOf(requireNotNull(file).absolutePath) else emptyList(),
+                    outputPaths = if (keep) listOf(requireNotNull(file).absolutePath) else emptyList(),
                 ),
             )
             DiagnosticLogger.error(
@@ -385,6 +422,15 @@ object RecordingManager {
             )
         }
         _isFinalizing.value = false
+        if (pendingWriter) recoverAfterWriter(context)
+    }
+
+    private fun recoverAfterWriter(context: Context) {
+        val appContext = context.applicationContext
+        scope.launch {
+            while (WavRecorder.hasPendingWriter) delay(500)
+            restore(appContext)
+        }
     }
 
     private fun recoverRecording(file: File): Boolean = runCatching {
@@ -428,6 +474,7 @@ object RecordingManager {
     fun clearOutputFile(context: Context? = null, deleteFile: Boolean = true) {
         val removed = if (deleteFile) _outputFile.value?.let { !it.exists() || it.delete() } else null
         _outputFile.value = null
+        _isPlaybackReady.value = false
         _hasUnsavedFile.value = false
         _recordingTimeSec.value = 0
         _lastError.value = null

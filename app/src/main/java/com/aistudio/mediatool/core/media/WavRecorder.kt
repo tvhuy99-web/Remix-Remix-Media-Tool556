@@ -90,7 +90,7 @@ object WavRecorder {
             audioRecord = null
             recordingThread = null
             outputFile = null
-            target.delete()
+            if (target.length() == 0L) target.delete()
             throw error
         }
     }

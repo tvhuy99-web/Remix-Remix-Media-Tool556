@@ -26,7 +26,7 @@ object TaskStateStore {
     private const val KNOWN_TYPES_KEY = "known_types"
 
     @Synchronized
-    fun save(context: Context, state: PersistentTaskState) {
+    fun save(context: Context, state: PersistentTaskState, durable: Boolean = false) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val prefix = prefix(state.type)
         val knownTypes = prefs.getStringSet(KNOWN_TYPES_KEY, emptySet()).orEmpty().toMutableSet()
@@ -53,7 +53,8 @@ object TaskStateStore {
         }
         prefs.all.keys.filter { it.startsWith("${prefix}namedOutput.") }.forEach(editor::remove)
         state.namedOutputs.forEach { (role, path) -> editor.putString("${prefix}namedOutput.$role", path) }
-        editor.apply()
+        if (durable) check(editor.commit()) { "Không thể lưu trạng thái tác vụ" }
+        else editor.apply()
     }
 
     @Synchronized

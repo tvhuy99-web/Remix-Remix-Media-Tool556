@@ -72,6 +72,10 @@ class VoiceCleanupService : Service() {
             DiagnosticLogger.warn(TAG, "duplicate_start_ignored", sessionId = currentTaskId)
             return
         }
+        if (AiWorkerGate.shared.ownsType(VoiceCleanupTask.TYPE)) {
+            stopSelf()
+            return
+        }
         val uri = intent.getStringExtra(EXTRA_URI)?.let(Uri::parse)
         val modelFile = intent.getStringExtra(EXTRA_MODEL_FILE)?.let(::File)
         if (uri == null || modelFile?.isFile != true || modelFile.length() <= 0L) {

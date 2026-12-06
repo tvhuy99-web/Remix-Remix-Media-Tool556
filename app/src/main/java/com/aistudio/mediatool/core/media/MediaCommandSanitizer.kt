@@ -55,10 +55,12 @@ object MediaCommandSanitizer {
                 val wet = "[p0_wet_$index]"
                 val dryOut = "[p0_dry_out_$index]"
                 val wetOut = "[p0_wet_out_$index]"
-                val format = if (effect.startsWith("pan=stereo")) "aformat=channel_layouts=stereo," else ""
+                val format = if (effect.startsWith("pan=stereo") || effect.startsWith("apulsator="))
+                    "aformat=channel_layouts=stereo," else ""
                 graph += "${input}${format}asplit=2$dry$wet"
-                graph += "${dry}volume=0:enable='$expression'$dryOut"
-                graph += "${wet}$effect,volume=0:enable='not($expression)'$wetOut"
+                val envelope = wetEnvelope(expression)
+                graph += "${dry}aeval=exprs='val(ch)*(1-($envelope))':c=same$dryOut"
+                graph += "${wet}$effect,aeval=exprs='val(ch)*($envelope)':c=same$wetOut"
                 graph += "$dryOut${wetOut}amix=inputs=2:duration=first:dropout_transition=0:normalize=0$output"
             } else {
                 graph += "$input$filter$output"
@@ -70,6 +72,42 @@ object MediaCommandSanitizer {
         return graph.joinToString(";")
     }
 
+    private data class Interval(val start: Double, val end: Double?)
+
+    // 5 ms linear transition, fully inside the selected intervals, evaluated
+    // per sample to avoid discontinuities at arbitrary audio frame boundaries.
+    internal fun wetEnvelope(expression: String): String {
+        val rangePattern = Regex("""between\(t,([^,()]+),([^,()]+)\)""")
+        val openPattern = Regex("""gte\(t,([^,()]+)\)""")
+        val intervals = expression.split('+').map { term ->
+            val range = rangePattern.matchEntire(term)
+            val open = openPattern.matchEntire(term)
+            val start = (range?.groupValues?.get(1) ?: open?.groupValues?.get(1))?.toDoubleOrNull()
+            val end = range?.groupValues?.get(2)?.toDoubleOrNull()
+            if (start == null || !start.isFinite() || start < 0 ||
+                (range != null && (end == null || !end.isFinite() || end <= start))) {
+                return "if(gt($expression,0),1,0)"
+            }
+            Interval(start, end)
+        }.sortedBy { it.start }
+        val merged = mutableListOf<Interval>()
+        intervals.forEach { next ->
+            val previous = merged.lastOrNull()
+            if (previous != null && (previous.end == null || next.start <= previous.end)) {
+                val end = if (previous.end == null || next.end == null) null else maxOf(previous.end, next.end)
+                merged[merged.lastIndex] = Interval(previous.start, end)
+            } else {
+                merged += next
+            }
+        }
+        return merged.map { interval ->
+            val fade = minOf(0.005, interval.end?.let { (it - interval.start) / 2.0 } ?: 0.005)
+            val fadeIn = if (interval.start == 0.0) "1" else "clip((t-${interval.start})/$fade,0,1)"
+            val fadeOut = interval.end?.let { "clip(($it-t)/$fade,0,1)" } ?: "1"
+            "($fadeIn)*($fadeOut)"
+        }.reduce { a, b -> "max($a,$b)" }
+    }
+
     private fun convertDenoiseParameter(
         filters: MutableList<String>,
         adjustments: MutableSet<String>,
@@ -77,7 +115,14 @@ object MediaCommandSanitizer {
         val gateNoiseFloorIndices = filters.indices
             .filter { filters[it].startsWith("agate=") }
             .mapNotNull { gateIndex ->
-                (gateIndex - 1).takeIf { it >= 0 && filters[it].startsWith("afftdn=nf=") }
+                (gateIndex - 1).takeIf { it >= 0 && filters[it].startsWith("afftdn=nf=") }?.also { floorIndex ->
+                    // The gate's auxiliary denoiser must respect the same time range.
+                    val timeline = timelineOption.find(filters[gateIndex])?.value
+                    if (timeline != null && !timelineOption.containsMatchIn(filters[floorIndex])) {
+                        filters[floorIndex] += timeline
+                        adjustments += "gate_prefilter_timeline_preserved"
+                    }
+                }
             }
             .toSet()
 

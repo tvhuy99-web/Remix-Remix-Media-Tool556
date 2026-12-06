@@ -67,6 +67,7 @@ fun RecordScreen(navController: NavController) {
     val recordingTimeSec by RecordingManager.recordingTimeSec.collectAsStateWithLifecycle()
     val outputFile by RecordingManager.outputFile.collectAsStateWithLifecycle()
     val hasUnsavedFile by RecordingManager.hasUnsavedFile.collectAsStateWithLifecycle()
+    val isPlaybackReady by RecordingManager.isPlaybackReady.collectAsStateWithLifecycle()
     val lastError by RecordingManager.lastError.collectAsStateWithLifecycle()
     var selectedSource by rememberSaveable { mutableIntStateOf(SOURCE_MICROPHONE) }
 
@@ -190,7 +191,8 @@ fun RecordScreen(navController: NavController) {
                     isFinalizing -> "Đang hoàn tất và ghi header..."
                     isRecording && isPaused -> "Đã tạm dừng"
                     isRecording -> "Đang ghi âm"
-                    hasUnsavedFile -> "Bản ghi đã sẵn sàng"
+                    hasUnsavedFile && isPlaybackReady -> "Bản ghi đã sẵn sàng"
+                    hasUnsavedFile -> "Đã giữ tệp ghi âm bị gián đoạn"
                     else -> "Sẵn sàng ghi âm"
                 },
                 textAlign = TextAlign.Center,
@@ -263,18 +265,22 @@ fun RecordScreen(navController: NavController) {
             }
 
             val recordedFile = outputFile
-            if (hasUnsavedFile && recordedFile != null) {
+            if (hasUnsavedFile && recordedFile != null && !isFinalizing && !isRecording && !isStarting) {
                 Column(
                     modifier = Modifier.padding(top = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text("Nghe lại", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
-                            VideoPlayer(uri = Uri.fromFile(recordedFile))
+                    if (isPlaybackReady) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text("Nghe lại", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
+                                VideoPlayer(uri = Uri.fromFile(recordedFile))
+                            }
                         }
+                    } else {
+                        Text("Tệp chưa thể phát. Hãy lưu bản gốc nếu muốn khôi phục bằng công cụ khác.")
                     }
-                    ResultFileActions(file = recordedFile)
+                    ResultFileActions(file = recordedFile, saveLabel = if (isPlaybackReady) "Lưu" else "Lưu tệp gốc")
                     OutlinedButton(
                         onClick = { RecordingManager.clearOutputFile(context) },
                         modifier = Modifier

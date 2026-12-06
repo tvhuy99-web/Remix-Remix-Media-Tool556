@@ -75,6 +75,10 @@ class StemService : Service() {
             )
             return
         }
+        if (AiWorkerGate.shared.ownsType(TASK_TYPE)) {
+            stopSelf()
+            return
+        }
         currentTaskId = UUID.randomUUID().toString()
         val uri = intent.getStringExtra(EXTRA_URI)?.let(Uri::parse)
         val model = intent.getStringExtra(EXTRA_MODEL_FILE)?.let(::File)

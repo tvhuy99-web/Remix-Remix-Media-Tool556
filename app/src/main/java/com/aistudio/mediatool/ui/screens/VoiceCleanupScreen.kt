@@ -47,6 +47,10 @@ import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.diagnostics.DiagnosticRedactor
 import com.aistudio.mediatool.core.ml.DownloadState
 import com.aistudio.mediatool.core.ml.VoiceCleanupConfig
+import com.aistudio.mediatool.core.ml.VoiceDetailProtection
+import com.aistudio.mediatool.core.ml.VoiceCleanupPreset
+import com.aistudio.mediatool.core.ml.VoicePreservationPolicy
+import com.aistudio.mediatool.ui.components.VoiceComparisonPlayer
 import com.aistudio.mediatool.core.ml.VoiceCleanupLoudnessMode
 import com.aistudio.mediatool.core.ml.VoiceCleanupService
 import com.aistudio.mediatool.core.ml.VoiceCleanupState
@@ -85,6 +89,9 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
     var selectedName by rememberSaveable { mutableStateOf<String?>(null) }
     var windowModeName by rememberSaveable { mutableStateOf(VoiceCleanupWindowMode.BALANCED_10S.name) }
     var cleanupStrength by rememberSaveable { mutableFloatStateOf(65f) }
+    var detailProtectionName by rememberSaveable { mutableStateOf(VoiceDetailProtection.OFF.name) }
+    var presetIndex by rememberSaveable { mutableIntStateOf(1) }
+    var matchedComparison by rememberSaveable { mutableStateOf(true) }
     var loudnessModeName by rememberSaveable { mutableStateOf(VoiceCleanupLoudnessMode.MATCH_SOURCE.name) }
     var targetLufs by rememberSaveable { mutableFloatStateOf(-16f) }
     var outputGainDb by rememberSaveable { mutableFloatStateOf(0f) }
@@ -106,6 +113,7 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
         outputGainDb = outputGainDb,
         limiterEnabled = limiterEnabled,
         limiterCeilingDb = -1f,
+        detailProtection = VoiceDetailProtection.fromName(detailProtectionName),
     )
 
     LaunchedEffect(Unit) {
@@ -158,6 +166,7 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
             putExtra(VoiceCleanupService.EXTRA_OUTPUT_GAIN_DB, start.config.outputGainDb)
             putExtra(VoiceCleanupService.EXTRA_LIMITER_ENABLED, start.config.limiterEnabled)
             putExtra(VoiceCleanupService.EXTRA_LIMITER_CEILING_DB, start.config.limiterCeilingDb)
+            putExtra(VoiceCleanupService.EXTRA_DETAIL_PROTECTION, start.config.detailProtection.name)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -269,6 +278,14 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
                         resultSelectionId = choices.firstOrNull()?.id.orEmpty()
                     }
                 }
+                val report = (serviceState as? VoiceCleanupState.Success)?.report
+                val gains = VoicePreservationPolicy.comparisonGains(report?.source?.integratedLufs, report?.finalOutput?.integratedLufs)
+                if (gains != null && selectedUri != null) {
+                    com.aistudio.mediatool.ui.components.AccessibleCheckboxRow(
+                        checked = matchedComparison, onCheckedChange = { matchedComparison = it },
+                        text = "Cân bằng âm lượng A/B (ước tính từ tín hiệu mono)",
+                    )
+                }
                 AudioResultContent(
                     choices = choices,
                     selectedId = resultSelectionId,
@@ -279,7 +296,19 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
                         picker.launch(arrayOf("audio/*", "video/*"))
                     },
                     onNavigateBack = onNavigateBack,
+                    playerContent = { choice ->
+                        val gain = if (!matchedComparison || gains == null) 1f
+                            else if (choice.id == "source") gains.first else gains.second
+                        VoiceComparisonPlayer(choice, gain)
+                    },
                 )
+                report?.let {
+                    Text("Gain đã áp dụng: ${formatSigned(it.appliedGainDb, "dB")} • ${it.segmentCount} đoạn", style = MaterialTheme.typography.bodySmall)
+                    it.finalOutput.truePeakDbfs?.let { peak ->
+                        Text("True peak đầu ra: ${"%.2f".format(Locale.US, peak)} dBTP", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("A/B giữ vị trí phát. Chỉ giảm âm lượng bản lớn hơn; bản xuất không bị thay đổi.", style = MaterialTheme.typography.bodySmall)
+                }
             } else {
                 MediaInputCard(
                     fileName = selectedName,
@@ -301,6 +330,32 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
                 )
 
                 ToolSectionCard(title = "Điều chỉnh âm thanh") {
+                    Text("MossFormer2 xử lý mono 48 kHz; không giữ trường stereo của nguồn. Chế độ giọng hát là thử nghiệm.", style = MaterialTheme.typography.bodySmall)
+                    CompactDropdown(
+                        label = "Preset bảo toàn giọng",
+                        values = VoiceCleanupPreset.entries.map { it.label } + "Tùy chỉnh",
+                        selectedIndex = presetIndex,
+                        onSelected = { index ->
+                            presetIndex = index
+                            VoiceCleanupPreset.entries.getOrNull(index)?.let { preset ->
+                                cleanupStrength = preset.strength.toFloat()
+                                detailProtectionName = preset.protection.name
+                                loudnessModeName = VoiceCleanupLoudnessMode.MATCH_SOURCE.name
+                                outputGainDb = 0f
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CompactDropdown(
+                        label = "Bảo vệ chi tiết (có thể giữ thêm nhiễu)",
+                        values = VoiceDetailProtection.entries.map { it.label },
+                        selectedIndex = VoiceDetailProtection.fromName(detailProtectionName).ordinal,
+                        onSelected = { index ->
+                            detailProtectionName = VoiceDetailProtection.entries[index].name
+                            presetIndex = VoiceCleanupPreset.entries.size
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     CompactDropdown(
                         label = "Độ dài xử lý AI",
                         values = windowOptions,
@@ -320,7 +375,10 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
                         value = cleanupStrength,
                         valueRange = 1f..100f,
                         steps = 98,
-                        onValueChange = { cleanupStrength = it.roundToInt().toFloat() },
+                        onValueChange = {
+                            cleanupStrength = it.roundToInt().toFloat()
+                            presetIndex = VoiceCleanupPreset.entries.size
+                        },
                     )
                     CompactDropdown(
                         label = "Giữ âm lượng",

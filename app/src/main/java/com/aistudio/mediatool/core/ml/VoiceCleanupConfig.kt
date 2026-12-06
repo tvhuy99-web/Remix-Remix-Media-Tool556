@@ -71,6 +71,7 @@ data class VoiceCleanupConfig(
     val outputGainDb: Float = 0f,
     val limiterEnabled: Boolean = true,
     val limiterCeilingDb: Float = -1f,
+    val detailProtection: VoiceDetailProtection = VoiceDetailProtection.OFF,
 ) {
     init {
         require(cleanupStrengthPercent in 1..100) { "Mức làm sạch phải nằm trong khoảng 1 đến 100" }
@@ -99,6 +100,7 @@ data class VoiceCleanupConfig(
         "target_lufs" to targetLufs,
         "output_gain_db" to outputGainDb,
         "limiter_enabled" to limiterEnabled,
-        "limiter_ceiling_dbfs" to limiterCeilingDb,
+        "limiter_ceiling_dbtp" to limiterCeilingDb,
+        "detail_protection" to detailProtection.name,
     )
 }

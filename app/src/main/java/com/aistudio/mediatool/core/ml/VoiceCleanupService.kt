@@ -95,6 +95,7 @@ class VoiceCleanupService : Service() {
                 outputGainDb = intent.getFloatExtra(EXTRA_OUTPUT_GAIN_DB, 0f),
                 limiterEnabled = intent.getBooleanExtra(EXTRA_LIMITER_ENABLED, true),
                 limiterCeilingDb = intent.getFloatExtra(EXTRA_LIMITER_CEILING_DB, -1f),
+                detailProtection = VoiceDetailProtection.fromName(intent.getStringExtra(EXTRA_DETAIL_PROTECTION)),
             )
         }.getOrElse { error ->
             failAndStop(error.message ?: "Thiết lập làm sạch giọng không hợp lệ")
@@ -479,6 +480,7 @@ class VoiceCleanupService : Service() {
         const val EXTRA_OUTPUT_GAIN_DB = "extra_output_gain_db"
         const val EXTRA_LIMITER_ENABLED = "extra_limiter_enabled"
         const val EXTRA_LIMITER_CEILING_DB = "extra_limiter_ceiling_db"
+        const val EXTRA_DETAIL_PROTECTION = "extra_detail_protection"
         private const val MAX_DURATION_MS = 3L * 60L * 60L * 1_000L
         private const val STORAGE_RESERVE_BYTES = 256L * 1024L * 1024L
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1_000L

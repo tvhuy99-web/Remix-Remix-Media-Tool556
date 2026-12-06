@@ -759,7 +759,7 @@ fun SpatialSoundstageScreen(
                         )
                     }
 
-                    if (!isBrirActive) {
+                    if (!isBrirActive && !isEnvironmentMode) {
                         CompactDropdown(
                             label = "Chế độ vận động 3D (8D)",
                             values = SoundstageMotionMode.entries.map { it.label },
@@ -785,54 +785,59 @@ fun SpatialSoundstageScreen(
                         )
                     }
 
-                    AccessibleSwitchRow(
-                        checked = config.preserveBass,
-                        onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                        label = "Giữ Bass gốc",
-                    )
+                    if (!isEnvironmentMode) {
+                        AccessibleSwitchRow(
+                            checked = config.preserveBass,
+                            onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
+                            label = "Giữ Bass gốc",
+                        )
 
-                    CompactDropdown(
-                        label = "Định dạng xuất âm thanh",
-                        values = SoundstageExportFormat.entries.map { it.label },
-                        selectedIndex = config.exportFormat.ordinal,
-                        onSelected = { idx ->
-                            updateConfig(config.copy(exportFormat = SoundstageExportFormat.entries[idx]), preservePreset = true)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        CompactDropdown(
+                            label = "Định dạng xuất âm thanh",
+                            values = SoundstageExportFormat.entries.map { it.label },
+                            selectedIndex = config.exportFormat.ordinal,
+                            onSelected = { idx ->
+                                updateConfig(config.copy(exportFormat = SoundstageExportFormat.entries[idx]), preservePreset = true)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
 
-                    AccessibleSwitchRow(
-                        checked = config.autoPlayOnSelect,
-                        onCheckedChange = { updateConfig(config.copy(autoPlayOnSelect = it), preservePreset = true) },
-                        label = "Tự động phát khi chọn tệp",
-                    )
-
-                    OutlinedButton(
-                        onClick = {
-                            selectedPresetId = null
-                            updateConfig(
-                                SoundstageConfig(
-                                    mode = config.mode,
-                                    customBrirPath = config.customBrirPath,
-                                    selectedBrirRoomId = config.selectedBrirRoomId,
-                                    preferredStemModelId = config.preferredStemModelId,
-                                    exportFormat = config.exportFormat,
-                                    autoPlayOnSelect = config.autoPlayOnSelect,
-                                    customEqPath = config.customEqPath,
-                                ),
+                        if (!isSpeakerRoomMode) {
+                            AccessibleSwitchRow(
+                                checked = config.autoPlayOnSelect,
+                                onCheckedChange = { updateConfig(config.copy(autoPlayOnSelect = it), preservePreset = true) },
+                                label = "Tự động phát khi chọn tệp",
                             )
-                            if (speakerSlots.isNotEmpty()) {
-                                val resetSlots = speakerSlots.mapIndexed { idx, slot ->
-                                    val defPreset = SpeakerPositionPreset.defaultForIndex(idx)
-                                    slot.copy(positionPreset = defPreset, pose = defPreset.toPose())
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                selectedPresetId = null
+                                updateConfig(
+                                    SoundstageConfig(
+                                        mode = config.mode,
+                                        customBrirPath = config.customBrirPath,
+                                        selectedBrirRoomId = config.selectedBrirRoomId,
+                                        selectedEnvironmentPresetId = config.selectedEnvironmentPresetId,
+                                        preferredStemModelId = config.preferredStemModelId,
+                                        exportFormat = config.exportFormat,
+                                        autoPlayOnSelect = config.autoPlayOnSelect,
+                                        customEqPath = config.customEqPath,
+                                    ),
+                                )
+                                if (speakerSlots.isNotEmpty()) {
+                                    val resetSlots = speakerSlots.mapIndexed { idx, slot ->
+                                        val defPreset = SpeakerPositionPreset.defaultForIndex(idx)
+                                        slot.copy(positionPreset = defPreset, pose = defPreset.toPose())
+                                    }
+                                    vm.speakerSlots.value = resetSlots
+                                    multiPlayer.updateSpeakerPoses(resetSlots.map { it.pose })
                                 }
-                                vm.speakerSlots.value = resetSlots
-                                multiPlayer.updateSpeakerPoses(resetSlots.map { it.pose })
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Đặt lại mặc định")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Đặt lại mặc định")
+                        }
                     }
                 }
             }

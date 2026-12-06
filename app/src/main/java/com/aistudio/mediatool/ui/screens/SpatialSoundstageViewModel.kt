@@ -5,6 +5,8 @@ import android.content.Context
 import androidx.annotation.OptIn as AndroidxOptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -83,7 +85,15 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
                 .setAudioProcessors(arrayOf(spatialProcessor))
                 .build()
         }
-        ExoPlayer.Builder(appContext, renderersFactory).build().apply {
+        val mediaAudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        ExoPlayer.Builder(appContext, renderersFactory)
+            .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .apply {
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     _exoPlaying.value = playing

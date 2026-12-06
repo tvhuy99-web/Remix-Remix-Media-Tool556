@@ -1,10 +1,17 @@
 package com.aistudio.mediatool.core.spatial
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.Uri
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
 import com.arthenica.ffmpegkit.FFmpegKit
@@ -49,9 +56,145 @@ class MultiLayerAudioPlayer(
         val sourceUriText: String? = null,
     )
 
+    private class BufferedStereoPcmReader(private val raf: RandomAccessFile) {
+        private val buffer = ByteArray(65536) // 64 KB = 8,192 stereo float32 frames
+        private val byteBuf = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN)
+        private var bufPos = 0
+        private var bufLimit = 0
+        private var nextFramePos = 0L
+
+        fun seekFrame(frame: Long) {
+            if (frame == nextFramePos) return
+            bufPos = 0
+            bufLimit = 0
+            raf.seek(frame * BYTES_PER_FRAME)
+            nextFramePos = frame
+        }
+
+        fun readFrames(dstFlat: FloatArray, dstFloatOffset: Int, maxFrames: Int): Int {
+            var totalRead = 0
+            while (totalRead < maxFrames) {
+                val availBytes = bufLimit - bufPos
+                if (availBytes < BYTES_PER_FRAME) {
+                    if (availBytes > 0) {
+                        System.arraycopy(buffer, bufPos, buffer, 0, availBytes)
+                    }
+                    val n = raf.read(buffer, availBytes, buffer.size - availBytes)
+                    if (n <= 0) break
+                    bufPos = 0
+                    bufLimit = availBytes + n
+                }
+                val availFrames = (bufLimit - bufPos) / BYTES_PER_FRAME
+                if (availFrames <= 0) break
+                val take = minOf(maxFrames - totalRead, availFrames)
+                byteBuf.position(bufPos)
+                var dstIdx = dstFloatOffset + totalRead * 2
+                for (i in 0 until take) {
+                    dstFlat[dstIdx++] = byteBuf.float
+                    dstFlat[dstIdx++] = byteBuf.float
+                }
+                bufPos += take * BYTES_PER_FRAME
+                totalRead += take
+                nextFramePos += take.toLong()
+            }
+            return totalRead
+        }
+
+        fun close() {
+            raf.close()
+        }
+    }
+
     private val context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val released = AtomicBoolean(false)
+    private val audioManager = this.context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    @Volatile private var hasAudioFocus = false
+    @Volatile private var focusDuckGain = 1.0f
+    private var noisyReceiverRegistered = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> {
+                hasAudioFocus = false
+                focusDuckGain = 1.0f
+                pause()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusDuckGain = 0.25f
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                focusDuckGain = 1.0f
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                pause()
+            }
+        }
+    }
+
+    init {
+        runCatching {
+            ContextCompat.registerReceiver(
+                this.context,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            noisyReceiverRegistered = true
+        }
+    }
+
+    private fun requestPlaybackAudioFocus() {
+        val am = audioManager ?: return
+        if (hasAudioFocus) return
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+                .also { focusRequest = it }
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+        if (granted) {
+            hasAudioFocus = true
+            focusDuckGain = 1.0f
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() {
+        val am = audioManager ?: return
+        if (!hasAudioFocus) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusListener) }
+        }
+        hasAudioFocus = false
+        focusDuckGain = 1.0f
+    }
     private val desiredConfig = AtomicReference(initialConfig.normalized())
     private val customSpeakerPoses = AtomicReference<List<LayerSpatialPose>?>(null)
     @Volatile private var desiredYawDeg = 0f
@@ -226,6 +369,7 @@ class MultiLayerAudioPlayer(
 
     fun play() {
         if (loadedTracks.isEmpty() || playing.get()) return
+        requestPlaybackAudioFocus()
         playing.set(true)
         _isPlaying.value = true
         if (playbackJob?.isActive != true) {
@@ -236,6 +380,7 @@ class MultiLayerAudioPlayer(
     fun pause() {
         playing.set(false)
         _isPlaying.value = false
+        abandonPlaybackAudioFocus()
     }
 
     fun seekTo(ms: Long) {
@@ -250,6 +395,11 @@ class MultiLayerAudioPlayer(
         released.set(true)
         playing.set(false)
         _isPlaying.value = false
+        abandonPlaybackAudioFocus()
+        if (noisyReceiverRegistered) {
+            noisyReceiverRegistered = false
+            runCatching { context.unregisterReceiver(becomingNoisyReceiver) }
+        }
         val activeJob = playbackJob
         playbackJob = null
         if (activeJob != null && activeJob.isActive) {
@@ -288,12 +438,11 @@ class MultiLayerAudioPlayer(
     }
 
     private fun readTrackBlock(
-        raf: RandomAccessFile,
+        reader: BufferedStereoPcmReader,
         trackFrames: Long,
         startFrame: Long,
         framesToRead: Int,
         loop: Boolean,
-        rawBytes: ByteArray,
         dstFlat: FloatArray,
         dstFloatOffset: Int,
     ) {
@@ -307,15 +456,11 @@ class MultiLayerAudioPlayer(
             }
             val want = minOf((framesToRead - filled).toLong(), trackFrames - cursor).toInt()
             if (want <= 0) break
-            val bytes = want * BYTES_PER_FRAME
-            raf.seek(cursor * BYTES_PER_FRAME)
-            raf.readFully(rawBytes, 0, bytes)
-            val fb = ByteBuffer.wrap(rawBytes, 0, bytes)
-                .order(ByteOrder.LITTLE_ENDIAN)
-                .asFloatBuffer()
-            fb.get(dstFlat, dstFloatOffset + filled * 2, want * 2)
-            filled += want
-            cursor += want
+            reader.seekFrame(cursor)
+            val got = reader.readFrames(dstFlat, dstFloatOffset + filled * 2, want)
+            if (got <= 0) break
+            filled += got
+            cursor += got.toLong()
         }
     }
 
@@ -370,7 +515,7 @@ class MultiLayerAudioPlayer(
             }
 
             var nativeSession: MultiSpatialSessionHandle? = null
-            val files = mutableListOf<RandomAccessFile>()
+            val readers = mutableListOf<BufferedStereoPcmReader>()
             try {
                 val activeSession = RealtimeSpatialBridge.createMultiSession(
                     sampleRate = SAMPLE_RATE,
@@ -397,9 +542,8 @@ class MultiLayerAudioPlayer(
                 pushAllParams(appliedConfig, appliedCustomPoses)
 
                 for (t in tracks) {
-                    files += RandomAccessFile(t.pcmFile, "r")
+                    readers += BufferedStereoPcmReader(RandomAccessFile(t.pcmFile, "r"))
                 }
-                val rawBytes = ByteArray(BLOCK_FRAMES * BYTES_PER_FRAME)
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
                 var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
@@ -482,19 +626,25 @@ class MultiLayerAudioPlayer(
                         val trackFrames = tracks[obj].frames.takeIf { it > 0L } ?: totalFrames
                         val pose = currentPoseFor(obj, appliedConfig, appliedCustomPoses)
                         readTrackBlock(
-                            raf = files[obj],
+                            reader = readers[obj],
                             trackFrames = trackFrames,
                             startFrame = currentFrame,
                             framesToRead = framesToRead,
                             loop = pose.loop,
-                            rawBytes = rawBytes,
                             dstFlat = flatInputs,
                             dstFloatOffset = obj * BLOCK_FRAMES * 2,
                         )
                     }
 
                     activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
-                    audioTrack.write(mixedOutput, 0, framesToRead * 2, AudioTrack.WRITE_BLOCKING)
+                    val duck = focusDuckGain
+                    val outSamples = framesToRead * 2
+                    if (duck < 0.999f) {
+                        for (i in 0 until outSamples) {
+                            mixedOutput[i] *= duck
+                        }
+                    }
+                    audioTrack.write(mixedOutput, 0, outSamples, AudioTrack.WRITE_BLOCKING)
 
                     currentFrame += framesToRead
                     _positionMs.value = currentFrame * 1_000L / SAMPLE_RATE
@@ -502,7 +652,8 @@ class MultiLayerAudioPlayer(
             } finally {
                 playing.set(false)
                 _isPlaying.value = false
-                files.forEach { runCatching { it.close() } }
+                abandonPlaybackAudioFocus()
+                readers.forEach { runCatching { it.close() } }
                 runCatching { nativeSession?.close() }
                 runCatching {
                     audioTrack.stop()

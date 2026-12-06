@@ -519,6 +519,8 @@ object BrirAssetStore {
                 "soundstage_multilayer_",
                 "soundstage_speakers_",
                 "spatial_",
+                "env_audio_",
+                "env_export_",
             )
             app.cacheDir.listFiles()?.forEach { entry ->
                 if (entry.isDirectory &&

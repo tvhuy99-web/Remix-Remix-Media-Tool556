@@ -41,7 +41,7 @@ internal class HrtfTrialPlayer(context: Context) {
     }
 
     /** Process-local identity; do not persist device IDs as headphone profiles. */
-    data class RouteSnapshot(val id: Int, val type: Int, val mediaVolume: Int)
+    data class RouteSnapshot(val id: Int, val type: Int, val mediaVolume: Int, val productName: String = "")
 
     private fun route(manager: AudioManager): Pair<AudioDeviceInfo, RouteSnapshot> {
         val headphones = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isHeadphone)
@@ -49,7 +49,7 @@ internal class HrtfTrialPlayer(context: Context) {
             "Hãy kết nối đúng một tai nghe stereo để kiểm tra."
         }
         val device = headphones.single()
-        return device to RouteSnapshot(device.id, device.type, manager.getStreamVolume(AudioManager.STREAM_MUSIC))
+        return device to RouteSnapshot(device.id, device.type, manager.getStreamVolume(AudioManager.STREAM_MUSIC), device.productName.toString().trim().take(100))
     }
 
     suspend fun captureRoute(): RouteSnapshot = withContext(Dispatchers.IO) {

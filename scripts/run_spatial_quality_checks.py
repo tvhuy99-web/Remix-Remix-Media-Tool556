@@ -19,7 +19,7 @@ CLASSES = {
     "HrtfEngineIntegrationTest": 2,
     "HrtfProfileStoreTest": 2,
     "SteamAudioQualityTest": 3,
-    "SpatialQualityRegressionTest": 6,
+    "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,
 }
 

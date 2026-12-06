@@ -608,36 +608,54 @@ public:
 
     bool setSofaHrtf(const char* sofaFilePath, std::string& errorOut) {
         std::lock_guard<std::mutex> audioLock(audioMutex_);
-        const bool ok = createHrtfLocked(sofaFilePath, errorOut);
-        if (ok) {
-            IPLBinauralEffectSettings binSettings{};
-            binSettings.hrtf = hrtf_;
-            for (auto& slot : sources_) {
-                IPLBinauralEffect nextBin = nullptr;
-                if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &nextBin) == IPL_STATUS_SUCCESS && nextBin) {
-                    if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
-                    slot.binauralEffect = nextBin;
-                    slot.binauralTail = false;
-                } else if (slot.binauralEffect) {
-                    iplBinauralEffectReset(slot.binauralEffect);
-                    slot.binauralTail = false;
-                }
+        // This is an idle-only operation. Never cut a pending DSP/FIFO tail.
+        if (!initialized_ || tailPending_ || inputFifoFill_ > 0 || outputFifoReadPos_ < outputFifo_.size()) {
+            errorOut = "HRTF switch requires a drained idle room";
+            return false;
+        }
+        IPLHRTF nextHrtf = nullptr;
+        if (!buildHrtfLocked(sofaFilePath, nextHrtf, errorOut)) return false;
+        std::vector<IPLBinauralEffect> nextEffects(sources_.size(), nullptr);
+        IPLAmbisonicsDecodeEffect nextAmbi = nullptr;
+        auto discard = [&]() {
+            for (auto& effect : nextEffects) {
+                if (effect) iplBinauralEffectRelease(&effect);
             }
-            IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
-            ambiDecSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
-            ambiDecSettings.hrtf = hrtf_;
-            ambiDecSettings.maxOrder = maxOrder_;
-            IPLAmbisonicsDecodeEffect nextAmbi = nullptr;
-            if (iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &nextAmbi) == IPL_STATUS_SUCCESS && nextAmbi) {
-                if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
-                ambiDecodeEffect_ = nextAmbi;
-                decodeTail_ = false;
-            } else if (ambiDecodeEffect_) {
-                iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
-                decodeTail_ = false;
+            if (nextAmbi) iplAmbisonicsDecodeEffectRelease(&nextAmbi);
+            if (nextHrtf) iplHRTFRelease(&nextHrtf);
+        };
+        IPLBinauralEffectSettings binSettings{};
+        binSettings.hrtf = nextHrtf;
+        for (auto& effect : nextEffects) {
+            if (iplBinauralEffectCreate(context_, &audioSettings_, &binSettings, &effect) != IPL_STATUS_SUCCESS || !effect) {
+                errorOut = "Cannot allocate requested binaural effects; existing HRTF retained";
+                discard();
+                return false;
             }
         }
-        return ok;
+        IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
+        ambiDecSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+        ambiDecSettings.hrtf = nextHrtf;
+        ambiDecSettings.maxOrder = maxOrder_;
+        if (iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &nextAmbi) != IPL_STATUS_SUCCESS || !nextAmbi) {
+            errorOut = "Cannot allocate requested Ambisonics decoder; existing HRTF retained";
+            discard();
+            return false;
+        }
+        // Commit only after every candidate effect has been allocated.
+        for (size_t i = 0; i < sources_.size(); ++i) {
+            auto& slot = sources_[i];
+            if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
+            slot.binauralEffect = nextEffects[i];
+            nextEffects[i] = nullptr;
+            slot.binauralTail = false;
+        }
+        if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
+        ambiDecodeEffect_ = nextAmbi;
+        decodeTail_ = false;
+        if (hrtf_) iplHRTFRelease(&hrtf_);
+        hrtf_ = nextHrtf;
+        return true;
     }
 
     void setHeadphoneEq(float preampDb, const int* types, const float* freqs, const float* gains, const float* qs, int count) {
@@ -1270,6 +1288,14 @@ private:
     }
 
     bool createHrtfLocked(const char* sofaFilePath, std::string& errorOut) {
+        IPLHRTF next = nullptr;
+        if (!buildHrtfLocked(sofaFilePath, next, errorOut)) return false;
+        if (hrtf_) iplHRTFRelease(&hrtf_);
+        hrtf_ = next;
+        return true;
+    }
+
+    bool buildHrtfLocked(const char* sofaFilePath, IPLHRTF& newHrtf, std::string& errorOut) {
         IPLHRTFSettings hrtfSettings{};
         if (sofaFilePath && sofaFilePath[0] != '\0') {
             hrtfSettings.type = IPL_HRTFTYPE_SOFA;
@@ -1282,7 +1308,7 @@ private:
             hrtfSettings.normType = IPL_HRTFNORMTYPE_NONE;
         }
 
-        IPLHRTF newHrtf = nullptr;
+        newHrtf = nullptr;
         IPLerror err = iplHRTFCreate(context_, &audioSettings_, &hrtfSettings, &newHrtf);
         if (err != IPL_STATUS_SUCCESS || !newHrtf) {
             if (newHrtf) iplHRTFRelease(&newHrtf);
@@ -1290,10 +1316,6 @@ private:
             return false;
         }
 
-        if (hrtf_) {
-            iplHRTFRelease(&hrtf_);
-        }
-        hrtf_ = newHrtf;
         return true;
     }
 

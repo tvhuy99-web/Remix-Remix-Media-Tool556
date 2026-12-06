@@ -14,3 +14,8 @@ Release and instrumentation compilation are separate from physical device accept
 - The single-mix/BRIR export stages decoded Float32 PCM rather than using a blocking FIFO. This intentionally trades disk space (preflight plus exact post-decode estimate) for bounded file I/O and failure handling. No new audio compression or quality reduction. At 48 kHz stereo, staging requires about 1.38 GB/hour; 8-channel PCM requires about 5.53 GB/hour. On insufficient space the operation refuses to export.
 - Environment stereo imports require exactly equal and frame-aligned decoded channels. Native source state is published before the corresponding UI/render snapshot. Pause/start during stem separation or speaker loading is gated at the screen.
 - Calibration's Steam reference is explicitly distinguished from the legacy OpenAL default when saving, including when no challenger is recommended.
+
+## Native lifecycle and EOF
+- The binaural bank measures direct delay and tail capacity across the full SDK impulse drain at initialization. Realtime EOF budgets use the measured capacity even if the final partial block has not yet entered DSP; offline export still queries actual pending tail. Alignment beyond the existing 8192-sample delay-line capacity fails explicitly.
+- The environment's optional in-place HRTF setter now requires a drained idle engine and commits the HRTF, all binaural effects and the Ambisonics decoder as a single transaction. No partial update or tail reset on allocation failure. Normal UI profile changes still rebuild while paused.
+- Additional ARM tests exercise precomputed drain budget, idle-only replacement and dry rear spectral parity against the calibration engine. These are regression gates pending device execution.

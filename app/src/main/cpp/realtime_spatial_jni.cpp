@@ -1412,7 +1412,8 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             if (brirConvolver_.isLoaded() && params_.brirWet > 0.001f) acoustic = std::max(acoustic, brirTailFrames());
         }
-        return latencyFrames() + frameSize_ + std::max(hrtfTailFrames(), std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
+        const int hrtfBudget = std::max(hrtfTailFrames(), sofaBank_.tailCapacityFrames());
+        return latencyFrames() + frameSize_ + std::max(hrtfBudget, std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
     }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);

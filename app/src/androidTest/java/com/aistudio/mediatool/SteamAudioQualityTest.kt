@@ -91,6 +91,7 @@ class SteamAudioQualityTest {
             input[511] = 0.2f
             assertTrue(bridge.processMultiSourcePlanar(input, 1, output, 512))
             assertTrue("Last input frame must schedule a drain", bridge.hasPendingTail())
+            assertFalse("HRTF replacement must not cut an active tail", bridge.setSofaHrtf(null))
             if (remove) {
                 bridge.updateSource(source.copy(active = false, gain = 0f))
                 bridge.runSimulationSync()
@@ -114,6 +115,7 @@ class SteamAudioQualityTest {
             assertFalse(bridge.hasSourceTail(0))
             bridge.resetAudioState()
             assertFalse(bridge.hasPendingTail())
+            assertTrue("Idle HRTF replacement must succeed atomically", bridge.setSofaHrtf(null))
             return Drained(blocks, energy, late)
         }
     }

@@ -19,14 +19,20 @@ class HrtfEngineIntegrationTest {
         RealtimeSpatialBridge.createSession(48_000, 512, sofaPath = path).use { session ->
             assertTrue(session.isSofaLoaded())
             session.updateParams(cfg)
+            session.reset()
+            val idleDrainBudget = session.drainFrames()
             session.processInterleaved(input, out, 512)
+            assertTrue("Final input exceeds precomputed drain budget", idleDrainBudget >= session.drainFrames())
             assertTrue(out.all { it.isFinite() })
             assertTrue(session.drainFrames() >= session.latencyFrames())
         }
         RealtimeSpatialBridge.createMultiSession(48_000, 1, 512, path).use { session ->
             assertTrue(session.isSofaLoaded())
             session.updateGlobal(cfg)
+            session.reset()
+            val idleDrainBudget = session.drainFrames()
             session.processMultiInterleaved(input, out, 512)
+            assertTrue("Final input exceeds precomputed drain budget", idleDrainBudget >= session.drainFrames())
             assertTrue(out.all { it.isFinite() })
             assertTrue(session.drainFrames() >= session.latencyFrames())
         }

@@ -367,7 +367,8 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             
         }
-        return latencyFrames() + frameSize_ + std::max(hrtfTailFrames(), std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
+        const int hrtfBudget = std::max(hrtfTailFrames(), sofaBank_.tailCapacityFrames());
+        return latencyFrames() + frameSize_ + std::max(hrtfBudget, std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
     }
     int numObjects() const { return numObjects_; }
     bool hasTail() const {

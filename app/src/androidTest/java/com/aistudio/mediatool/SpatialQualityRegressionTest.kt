@@ -189,6 +189,26 @@ class SpatialQualityRegressionTest {
         }
     }
 
+    @Test fun dryRearProductionRetainsCalibratedHrtfSpectrum() = work { dir ->
+        val spec = HrtfTrialSpec(HrtfDirection.standard[4], HrtfStimulus.BROADBAND, 37)
+        val mono = HrtfTrialSignals.generate(spec.stimulus, spec.seed)
+        val source = FloatArray(mono.size * 2) { mono[it / 2] }
+        val expectedRaw = HrtfTrialNative.renderBatch(null, listOf(spec)).single()
+        val output = File(dir, "rear.f32")
+        val config = cfg.copy(widthPercent = 0f, azimuthDeg = 180f, elevationDeg = 0f,
+            distanceM = 1f, roomWet = 0f, preserveBass = false)
+        RealtimeSpatialBridge.renderFile(write(File(dir, "rear-input.f32"), source), output, config, flushTail = true)
+        val actual = read(output)
+        // Two coincident sources at reference distance, fixed documented gain
+        // 0.78 per source. Export removes only limiter latency, not HRIR delay.
+        val length = maxOf(actual.size, expectedRaw.size)
+        val expected = FloatArray(length) { i -> if (i < expectedRaw.size) expectedRaw[i] * 1.56f else 0f }
+        val diff = SpatialQualityMetrics.compare(expected, actual.copyOf(length))
+        report("rear_hrtf_preservation=$diff")
+        assertTrue("Rear spectrum differs from the calibrated HRTF: $diff", diff.relativeRmsError <= .02)
+        assertTrue(abs(diff.ildDeltaDb) <= .15)
+    }
+
     @Test fun everyCalibrationDirectionProducesFiniteBinauralSignal() {
         val specs = HrtfDirection.standard.map { HrtfTrialSpec(it, HrtfStimulus.BROADBAND, 89) }
         val raw = specs.chunked(HrtfTrialSignals.MAX_BATCH).flatMap { HrtfTrialNative.renderBatch(null, it) }

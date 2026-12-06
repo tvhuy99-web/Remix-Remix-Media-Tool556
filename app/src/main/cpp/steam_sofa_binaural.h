@@ -81,6 +81,12 @@ public:
 
         // Measure exact HRTF direct impulse peak delay so LR4 bass & dry crossfade stay phase-aligned.
         directDelaySamples_ = measureDirectDelaySamplesLocked();
+        if (directDelaySamples_ < 0 || directDelaySamples_ > 8192) {
+            // The shared dry/bass delay lines support up to 8192 samples.
+            // Reject unsupported alignment instead of silently clamping it.
+            clear();
+            return false;
+        }
         reset();
         loaded_ = true;
         return true;
@@ -95,6 +101,7 @@ public:
     void clear() {
         loaded_ = false;
         directDelaySamples_ = 0;
+        tailCapacityFrames_ = 0;
         for (auto& eff : effects_) {
             if (eff) iplBinauralEffectRelease(&eff);
         }
@@ -118,6 +125,7 @@ public:
 
     bool isLoaded() const { return loaded_; }
     int directDelaySamples() const { return directDelaySamples_; }
+    int tailCapacityFrames() const { return tailCapacityFrames_; }
 
     int tailFrames() const {
         int frames = 0;
@@ -234,17 +242,31 @@ private:
         binParams.hrtf = hrtf_;
         binParams.peakDelays = nullptr;
 
-        iplBinauralEffectApply(effects_[0], &binParams, &monoInBuf_, &binTempBuf_);
+        auto state = iplBinauralEffectApply(effects_[0], &binParams, &monoInBuf_, &binTempBuf_);
+        tailCapacityFrames_ = std::max(0, static_cast<int>(iplBinauralEffectGetTailSize(effects_[0])));
         int peakIdx = 0;
         float peakVal = 0.0f;
-        for (int i = 0; i < frameSize_; ++i) {
-            const float mag = 0.5f * (std::fabs(binTempBuf_.data[0][i]) + std::fabs(binTempBuf_.data[1][i]));
-            if (mag > peakVal) {
-                peakVal = mag;
-                peakIdx = i;
+        int block = 0;
+        for (;;) {
+            for (int i = 0; i < frameSize_; ++i) {
+                const float l = binTempBuf_.data[0][i];
+                const float r = binTempBuf_.data[1][i];
+                if (!std::isfinite(l) || !std::isfinite(r)) return -1;
+                const float mag = 0.5f * (std::fabs(l) + std::fabs(r));
+                if (mag > peakVal) {
+                    peakVal = mag;
+                    peakIdx = block * frameSize_ + i;
+                }
             }
+            if (state == IPL_AUDIOEFFECTSTATE_TAILCOMPLETE) break;
+            if (++block > 128) return -1;
+            std::memset(binTempBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            std::memset(binTempBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            state = iplBinauralEffectGetTail(effects_[0], &binTempBuf_);
         }
-        return (peakVal > 0.01f) ? peakIdx : 0;
+        // Also cover a final partial input block not yet submitted by Media3.
+        tailCapacityFrames_ = std::max(tailCapacityFrames_, block * frameSize_);
+        return peakVal > 1e-8f ? peakIdx : -1;
     }
 
     bool loaded_ = false;
@@ -252,6 +274,7 @@ private:
     int frameSize_ = 512;
     int numSources_ = 0;
     int directDelaySamples_ = 0;
+    int tailCapacityFrames_ = 0;
 
     IPLContext context_ = nullptr;
     IPLAudioSettings audioSettings_{};

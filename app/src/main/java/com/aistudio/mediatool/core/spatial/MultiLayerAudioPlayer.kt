@@ -16,7 +16,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MediaProcessingForegroundController
-import com.arthenica.ffmpegkit.FFmpegKit
+import com.aistudio.mediatool.core.media.OwnedFfmpeg
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.RandomAccessFile
@@ -41,6 +41,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Sample-accurate multi-object real-time 3D player.
@@ -158,9 +163,9 @@ class MultiLayerAudioPlayer(
         }
     }
 
-    private fun requestPlaybackAudioFocus() {
-        val am = audioManager ?: return
-        if (hasAudioFocus) return
+    private fun requestPlaybackAudioFocus(): Boolean {
+        val am = audioManager ?: return false
+        if (hasAudioFocus) return true
         val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -186,6 +191,7 @@ class MultiLayerAudioPlayer(
             hasAudioFocus = true
             focusDuckGain = 1.0f
         }
+        return granted
     }
 
     private fun abandonPlaybackAudioFocus() {
@@ -216,8 +222,11 @@ class MultiLayerAudioPlayer(
     private val _durationMs = MutableStateFlow(0L)
     val durationMs: StateFlow<Long> = _durationMs.asStateFlow()
 
-    private var loadedTracks: List<LoadedStemTrack> = emptyList()
-    private var totalFrames: Long = 0L
+    private val loadMutex = Mutex()
+    private val playbackLock = Any()
+    private var loading = false // guarded by playbackLock
+    @Volatile private var loadedTracks: List<LoadedStemTrack> = emptyList()
+    @Volatile private var totalFrames: Long = 0L
     private var playbackJob: Job? = null
     private var cacheDir: File? = null
 
@@ -236,17 +245,29 @@ class MultiLayerAudioPlayer(
         desiredPitchDeg = pitchDeg
     }
 
-    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun loadExclusive(action: suspend () -> Boolean): Boolean = withContext(Dispatchers.IO) {
+        loadMutex.withLock {
+            synchronized(playbackLock) {
+                if (released.get()) return@withLock false
+                loading = true
+            }
+            try { action() } finally {
+                synchronized(playbackLock) { loading = false }
+            }
+        }
+    }
+
+    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>): Boolean = loadExclusive {
         stopPlaybackSuspend()
         cleanupCache()
         customSpeakerPoses.set(null)
-        if (stems.isEmpty()) return@withContext false
+        if (stems.isEmpty()) return@loadExclusive false
 
         val decodeTaskId = "soundstage_decode_${System.currentTimeMillis()}"
         MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp lớp âm thanh 3D")
         var committedLoad = false
         try {
-            val workDir = File(context.cacheDir, "soundstage_multilayer_${System.currentTimeMillis()}")
+            val workDir = File(context.cacheDir, "soundstage_multilayer_${java.util.UUID.randomUUID()}")
                 .apply { mkdirs() }
             cacheDir = workDir
             MediaCachePins.pin(workDir)
@@ -255,14 +276,14 @@ class MultiLayerAudioPlayer(
             var minFrames = Long.MAX_VALUE
             for ((index, pair) in stems.withIndex()) {
                 val (layer, source) = pair
-                if (!source.isFile || source.length() <= 0L) return@withContext false
+                if (!source.isFile || source.length() <= 0L) return@loadExclusive false
                 SpatialStorageBudget.requireDecode(source, workDir, 2)
                 val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
                 val cmd = "-y -i \"${source.absolutePath}\" -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
-                val session = FFmpegKit.execute(cmd)
-                if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
+                val session = OwnedFfmpeg.execute(cmd)
+                if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) {
                     cleanupCache()
-                    return@withContext false
+                    return@loadExclusive false
                 }
                 val frames = pcm.length() / BYTES_PER_FRAME
                 if (frames < minFrames) minFrames = frames
@@ -271,11 +292,14 @@ class MultiLayerAudioPlayer(
 
             if (minFrames <= 0L || minFrames == Long.MAX_VALUE) {
                 cleanupCache()
-                return@withContext false
+                return@loadExclusive false
             }
 
-            loadedTracks = decoded
+            currentCoroutineContext().ensureActive()
+            check(!released.get()) { "Trình phát đã đóng" }
+            loadedTracks = decoded.toList()
             totalFrames = minFrames
+            seekTargetFrame.set(-1L)
             _positionMs.value = 0L
             _durationMs.value = minFrames * 1_000L / SAMPLE_RATE
             committedLoad = true
@@ -299,12 +323,12 @@ class MultiLayerAudioPlayer(
     suspend fun loadSpeakers(
         speakers: List<SoundstageSpeakerSlot>,
         mediaEngine: MediaEngine,
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = loadExclusive {
         stopPlaybackSuspend()
         if (speakers.isEmpty()) {
             cleanupCache()
             customSpeakerPoses.set(emptyList())
-            return@withContext true
+            return@loadExclusive true
         }
 
         val decodeTaskId = "soundstage_speakers_${System.currentTimeMillis()}"
@@ -315,7 +339,7 @@ class MultiLayerAudioPlayer(
         try {
             val existingById = loadedTracks.associateBy { it.speakerId }
             val workDir = cacheDir?.takeIf { it.isDirectory }
-                ?: File(context.cacheDir, "soundstage_speakers_${System.currentTimeMillis()}").apply { mkdirs() }
+                ?: File(context.cacheDir, "soundstage_speakers_${java.util.UUID.randomUUID()}").apply { mkdirs() }
                     .also { cacheDir = it; MediaCachePins.pin(it) }
 
             val decoded = mutableListOf<LoadedStemTrack>()
@@ -345,14 +369,14 @@ class MultiLayerAudioPlayer(
                             } ?: error("Không thể mở tệp loa")
                         }
                         localRaw.isFile && localRaw.length() > 0L
-                    }.getOrDefault(false)
-                    if (!copied) return@withContext false
+                    }.getOrThrow()
+                    if (!copied) return@loadExclusive false
                     SpatialStorageBudget.requireDecode(localRaw, workDir, 2)
                     val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
-                    val session = FFmpegKit.execute(cmd)
-                    if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
+                    val session = OwnedFfmpeg.execute(cmd)
+                    if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) {
                         pcm.delete()
-                        return@withContext false
+                        return@loadExclusive false
                     }
                     val frames = pcm.length() / BYTES_PER_FRAME
                     if (frames > maxFrames) maxFrames = frames
@@ -370,16 +394,19 @@ class MultiLayerAudioPlayer(
             }
 
             if (decoded.isEmpty() || maxFrames <= 0L) {
-                return@withContext false
+                return@loadExclusive false
             }
 
+            currentCoroutineContext().ensureActive()
+            check(!released.get()) { "Trình phát đã đóng" }
             val keepPcmPaths = decoded.map { it.pcmFile.absolutePath }.toSet()
             workDir.listFiles()?.forEach { f ->
                 if (f.absolutePath !in keepPcmPaths) MediaCachePins.deleteWhenUnused(f)
             }
 
-            loadedTracks = decoded
+            loadedTracks = decoded.toList()
             totalFrames = maxFrames
+            seekTargetFrame.set(-1L)
             customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
             _positionMs.value = 0L
             _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
@@ -399,17 +426,18 @@ class MultiLayerAudioPlayer(
         }
     }
 
-    fun play() {
-        if (loadedTracks.isEmpty() || playing.get()) return
-        requestPlaybackAudioFocus()
+    fun play() = synchronized(playbackLock) {
+        if (released.get() || loading || loadedTracks.isEmpty() || playing.get()) return@synchronized
+        if (!requestPlaybackAudioFocus()) {
+            onInitError?.invoke("Không thể xin quyền phát âm thanh. Hãy thử lại.")
+            return@synchronized
+        }
         playing.set(true)
         _isPlaying.value = true
-        if (playbackJob?.isActive != true) {
-            startPlaybackLoop()
-        }
+        if (playbackJob?.isActive != true) startPlaybackLoop()
     }
 
-    fun pause() {
+    fun pause() = synchronized(playbackLock) {
         playing.set(false)
         _isPlaying.value = false
         abandonPlaybackAudioFocus()
@@ -424,54 +452,46 @@ class MultiLayerAudioPlayer(
     }
 
     fun release() {
-        released.set(true)
-        playing.set(false)
-        _isPlaying.value = false
-        abandonPlaybackAudioFocus()
+        if (!released.compareAndSet(false, true)) return
+        pause()
         if (noisyReceiverRegistered) {
             noisyReceiverRegistered = false
             runCatching { context.unregisterReceiver(becomingNoisyReceiver) }
         }
-        val activeJob = playbackJob
-        playbackJob = null
-        if (activeJob != null && activeJob.isActive) {
-            val dirToDelete = cacheDir
-            cacheDir = null
-            loadedTracks = emptyList()
-            totalFrames = 0L
-            _positionMs.value = 0L
-            _durationMs.value = 0L
-            activeJob.invokeOnCompletion {
-                runCatching { dirToDelete?.let { MediaCachePins.deleteWhenUnused(it, recursively = true) } }
-                dirToDelete?.let(MediaCachePins::unpin)
-                scope.cancel()
-            }
-            activeJob.cancel()
-        } else {
-            cleanupCache()
-            scope.cancel()
+        // Wait for all load/playback owners before retiring the PCM.
+        scope.launch {
+            try {
+                loadMutex.withLock {
+                    stopPlaybackSuspend()
+                    cleanupCache()
+                }
+            } finally { scope.cancel() }
         }
     }
 
-    /**
-     * Release idle DSP/AudioTrack before model inference without deleting PCM, poses
-     * or the saved playhead. Call only after pause, from the separation workflow.
-     */
+    /** Release idle DSP before heavy work without changing PCM or playhead. */
     suspend fun releaseIdleEngineForHeavyWork() {
-        if (!playing.get()) stopPlaybackSuspend()
+        loadExclusive {
+            if (!playing.get()) stopPlaybackSuspend()
+            true
+        }
     }
 
     private suspend fun stopPlaybackSuspend() {
-        playing.set(false)
-        _isPlaying.value = false
-        val job = playbackJob
-        playbackJob = null
-        job?.cancelAndJoin()
+        val job = synchronized(playbackLock) {
+            playing.set(false)
+            _isPlaying.value = false
+            abandonPlaybackAudioFocus()
+            playbackJob.also { playbackJob = null }
+        }
+        withContext(NonCancellable) { job?.cancelAndJoin() }
+        currentCoroutineContext().ensureActive()
     }
 
     private fun cleanupCache() {
         loadedTracks = emptyList()
         totalFrames = 0L
+        seekTargetFrame.set(-1L)
         _positionMs.value = 0L
         _durationMs.value = 0L
         cacheDir?.let { dir ->
@@ -501,7 +521,7 @@ class MultiLayerAudioPlayer(
             if (want <= 0) break
             reader.seekFrame(cursor)
             val got = reader.readFrames(dstFlat, dstFloatOffset + filled * 2, want)
-            if (got <= 0) break
+            check(got == want) { "Tệp PCM bị thiếu mẫu; hãy nạp lại nguồn âm thanh." }
             filled += got
             cursor += got.toLong()
         }
@@ -519,7 +539,7 @@ class MultiLayerAudioPlayer(
                 AudioFormat.ENCODING_PCM_FLOAT,
             ).coerceAtLeast(BLOCK_FRAMES * BYTES_PER_FRAME * 4)
 
-            val audioTrack = AudioTrack.Builder()
+            val audioTrack = try { AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -542,6 +562,13 @@ class MultiLayerAudioPlayer(
                 .setBufferSizeInBytes(if (Build.VERSION.SDK_INT >= 24) maxOf(minBuf, BLOCK_FRAMES * BYTES_PER_FRAME * 8) else minBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
+            } catch (error: Exception) {
+                playing.set(false)
+                _isPlaying.value = false
+                abandonPlaybackAudioFocus()
+                onInitError?.invoke(error.message ?: "Không thể mở thiết bị phát Float32.")
+                return@launch
+            }
 
             var appliedConfig = desiredConfig.get()
             var appliedCustomPoses = customSpeakerPoses.get()
@@ -580,6 +607,11 @@ class MultiLayerAudioPlayer(
             var nativeSession: MultiSpatialSessionHandle? = null
             val readers = mutableListOf<BufferedStereoPcmReader>()
             try {
+                check(audioTrack.state == AudioTrack.STATE_INITIALIZED &&
+                    audioTrack.sampleRate == SAMPLE_RATE && audioTrack.channelCount == 2 &&
+                    audioTrack.audioFormat == AudioFormat.ENCODING_PCM_FLOAT) {
+                    "Thiết bị không mở được đường phát Float32 stereo 48 kHz."
+                }
                 var activeSession = RealtimeSpatialBridge.createMultiSession(
                     sampleRate = SAMPLE_RATE,
                     numObjects = numObjects,
@@ -606,7 +638,16 @@ class MultiLayerAudioPlayer(
                 applyAudioTrackPlaybackParams(appliedConfig)
 
                 for (t in tracks) {
-                    readers += BufferedStereoPcmReader(RandomAccessFile(t.pcmFile, "r"))
+                    val reader = RandomAccessFile(t.pcmFile, "r")
+                    try {
+                        check(reader.length() == Math.multiplyExact(t.frames, BYTES_PER_FRAME.toLong())) {
+                            "Dữ liệu PCM không đầy đủ."
+                        }
+                        readers += BufferedStereoPcmReader(reader)
+                    } catch (error: Throwable) {
+                        reader.close()
+                        throw error
+                    }
                 }
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
@@ -662,8 +703,8 @@ class MultiLayerAudioPlayer(
                 }
                 var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
 
-                audioTrack.play()
-                while (isActive) {
+                if (playing.get() && !released.get()) audioTrack.play()
+                while (isActive && !released.get()) {
                     if (!playing.get()) {
                         if (audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
                             audioTrack.pause()
@@ -853,10 +894,8 @@ class MultiLayerAudioPlayer(
                 nativeSession?.let { preparation.retire(PreparedMulti(it, activeEqKey)) }
                 preparation.close()
                 eqPreparation.close()
-                runCatching {
-                    audioTrack.stop()
-                    audioTrack.release()
-                }
+                runCatching { audioTrack.stop() }
+                runCatching { audioTrack.release() }
             }
         }
     }

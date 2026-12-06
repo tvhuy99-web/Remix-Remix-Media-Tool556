@@ -295,13 +295,24 @@ enum class EnvironmentQualityTier(
         numRays = 4096,
         numBounces = 12,
         durationSec = 2.5f,
-        ambisonicsOrder = 2,
+        ambisonicsOrder = 3,
         occlusionSamples = 64,
         numTransmissionRays = 4,
         hybridTransitionSec = 1.2f,
         hybridOverlap = 0.25f,
         fullConvolution = true,
-    ),
+    );
+
+    val ambisonicsChannels: Int get() = (ambisonicsOrder + 1) * (ambisonicsOrder + 1)
+
+    /** Balanced/High share the existing capacity; only Ultra allocates order 3. */
+    val reflectionCapacityOrder: Int get() = maxOf(2, ambisonicsOrder)
+    val reflectionCapacityChannels: Int get() = (reflectionCapacityOrder + 1) * (reflectionCapacityOrder + 1)
+
+    companion object {
+        // Steam Audio 4.8.1's binaural HRTF decoder supports at most third order.
+        const val MAX_AMBISONICS_ORDER = 3
+    }
 }
 
 data class EnvironmentSimulationOptions(

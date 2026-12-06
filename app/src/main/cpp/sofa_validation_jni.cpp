@@ -99,18 +99,25 @@ struct Probe {
 
         IPLAmbisonicsDecodeEffectSettings ads{};
         ads.hrtf = hrtf;
-        ads.maxOrder = 2;
+        ads.maxOrder = 3;
         ads.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
         if (iplAmbisonicsDecodeEffectCreate(context, &as, &ads, &ambi) != IPL_STATUS_SUCCESS || !ambi)
-            return "Could not create order-2 Ambisonics decoder";
-        if (iplAudioBufferAllocate(context, 9, kFrames, &field) != IPL_STATUS_SUCCESS)
+            return "Could not create order-3 Ambisonics decoder";
+        if (iplAudioBufferAllocate(context, 16, kFrames, &field) != IPL_STATUS_SUCCESS)
             return "Could not allocate Ambisonics validation buffer";
-        for (int order : {1,2}) {
+        // Mixed order-1/2 cases, then individually excite every degree-3
+        // coefficient with no lower-order signal to mask a missing decoder.
+        for (int trial = 0; trial < 9; ++trial) {
+            const int order = trial < 2 ? trial + 1 : 3;
             iplAmbisonicsDecodeEffectReset(ambi);
             zero(field); zero(stereo);
-            field.data[0][kFrames - 1] = .1f;
-            field.data[1][kFrames - 1] = .035f;
-            if (order == 2) field.data[4][kFrames - 1] = .02f;
+            if (order < 3) {
+                field.data[0][kFrames - 1] = .1f;
+                field.data[1][kFrames - 1] = .035f;
+                if (order == 2) field.data[4][kFrames - 1] = .02f;
+            } else {
+                field.data[9 + trial - 2][kFrames - 1] = .1f;
+            }
             IPLAmbisonicsDecodeEffectParams ap{};
             ap.order = order;
             ap.hrtf = hrtf;
@@ -128,7 +135,8 @@ struct Probe {
                 state = iplAmbisonicsDecodeEffectGetTail(ambi, &stereo);
                 if (!measure(l, r)) return "Non-finite Ambisonics tail";
             }
-            if (state != IPL_AUDIOEFFECTSTATE_TAILCOMPLETE || l < 1e-14 || r < 1e-14)
+            if (state != IPL_AUDIOEFFECTSTATE_TAILCOMPLETE ||
+                (order < 3 ? (l < 1e-14 || r < 1e-14) : l + r < 1e-16))
                 return "Invalid Ambisonics response or tail";
         }
         return nullptr;

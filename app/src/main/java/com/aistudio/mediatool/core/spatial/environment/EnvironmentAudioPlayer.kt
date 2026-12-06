@@ -210,7 +210,7 @@ class EnvironmentAudioPlayer(
         sampleRate = SAMPLE_RATE,
         frameSize = FRAME_SIZE,
         maxSources = TOTAL_BRIDGE_SOURCES,
-        maxOrder = 2,
+        maxOrder = EnvironmentQualityTier.MAX_AMBISONICS_ORDER,
         maxDurationSec = 2.5f,
         sofaPath = sofaHrtfPath,
         lazyMusicSlots = MAX_DEVICES,
@@ -668,7 +668,8 @@ class EnvironmentAudioPlayer(
                 val next = EnvironmentMixPolicy.options(options)
                 val old = simulationOptions
                 if (next == old) return@withLock
-                if (old.qualityTier.fullConvolution != next.qualityTier.fullConvolution) {
+                if (old.qualityTier.fullConvolution != next.qualityTier.fullConvolution ||
+                    old.qualityTier.reflectionCapacityOrder != next.qualityTier.reflectionCapacityOrder) {
                     EnvironmentQualityAdmission.requireSwitchMemory(appContext, next.qualityTier, TOTAL_BRIDGE_SOURCES)
                 }
                 pauseAll()
@@ -681,8 +682,12 @@ class EnvironmentAudioPlayer(
                 simulationOptions = next
                 _performanceWarning.value = null
                 check(engine.isFullConvolution() == next.qualityTier.fullConvolution)
+                val field = checkNotNull(engine.readAmbisonicsDiagnostics())
+                check(field.activeOrder == next.qualityTier.ambisonicsOrder &&
+                    field.capacityChannels == next.qualityTier.reflectionCapacityChannels)
                 DiagnosticLogger.info("EnvironmentAudioPlayer", "quality_applied", fields = mapOf(
                     "tier" to next.qualityTier.name, "full_convolution" to next.qualityTier.fullConvolution,
+                    "ambisonics_order" to field.activeOrder, "ambisonics_capacity_channels" to field.capacityChannels,
                 ))
             } finally {
                 qualityChanging.set(false)
@@ -1265,6 +1270,8 @@ class EnvironmentAudioPlayer(
                         component = "SpatialPerformance", event = "simulation_window",
                         fields = mapOf(
                             "quality_tier" to simulationOptions.qualityTier.name,
+                            "ambisonics_order" to simulationOptions.qualityTier.ambisonicsOrder,
+                            "ambisonics_channels" to simulationOptions.qualityTier.ambisonicsChannels,
                             "direct_runs" to directCount,
                             "direct_mean_ms" to if (directCount > 0) (current[1] - previous[1]).toDouble() / directCount / 1e6 else null,
                             "reflection_runs" to reflectionCount,

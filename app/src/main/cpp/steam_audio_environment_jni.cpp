@@ -316,6 +316,22 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     return session->engine.setQualitySettings(q, fullConvolution == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT void JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeSetAmbisonicsDiagnosticCapture(JNIEnv*, jobject, jlong handle, jboolean enabled) {
+    auto* session = fromHandle(handle);
+    if (session) session->engine.setAmbisonicsDiagnosticCapture(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadAmbisonicsDiagnostics(JNIEnv* env, jobject, jlong handle, jint index, jfloatArray output) {
+    auto* session = fromHandle(handle);
+    if (!session || !output || env->GetArrayLength(output) < 7) return JNI_FALSE;
+    float values[7]{};
+    if (!session->engine.readAmbisonicsDiagnostics(index, values)) return JNI_FALSE;
+    env->SetFloatArrayRegion(output, 0, 7, values);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeIsFullConvolution(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);

@@ -73,7 +73,7 @@ object EnvironmentAudioExporter {
                 sampleRate = SAMPLE_RATE,
                 frameSize = FRAME_SIZE,
                 maxSources = audible.size, // Same quality, compact indices for sources actually exported.
-                maxOrder = 2,
+                maxOrder = simulationOptions.qualityTier.reflectionCapacityOrder,
                 maxDurationSec = 2.5f, // same supported IR capacity as the live engine
                 sofaPath = sofaHrtfPath,
                 qualityTier = simulationOptions.qualityTier,

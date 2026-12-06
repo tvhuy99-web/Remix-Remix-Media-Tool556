@@ -17,12 +17,12 @@
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
 #include "propagation_delay.h"
+#include "environment_ambisonics.h"
 
 namespace mediatool_env {
 
 constexpr int kMaxEnvironmentSources = 8;
 constexpr int kMaxWallObstacles = 32;
-constexpr int kMaxAmbisonicsOrder = 2; // Up to 9 channels (Order 2)
 
 struct RoomDimensions {
     float widthX = 6.0f;   // Left (-X) to Right (+X), meters
@@ -67,7 +67,7 @@ struct QualitySettings {
     int numRays = 2048;
     int numBounces = 6;
     float durationSec = 1.8f;
-    int ambisonicsOrder = 1;       // 1 (4 ch) mobile default, 2 (9 ch) high fidelity
+    int ambisonicsOrder = 1;       // 1/2/3: 4/9/16 ACN channels
     int occlusionSamples = 32;
     int numTransmissionRays = 2;
     float hybridTransitionSec = 0.6f;
@@ -212,9 +212,14 @@ public:
         sampleRate_ = std::max(16000, std::min(96000, sampleRate));
         frameSize_ = std::max(128, std::min(2048, frameSize));
         numSources_ = std::max(1, std::min(kMaxEnvironmentSources, maxSources));
-        maxOrder_ = std::max(1, std::min(kMaxAmbisonicsOrder, maxOrder));
+        if (!supportsAmbisonics(maxOrder)) {
+            errorOut = "Ambisonics order exceeds supported binaural decoder";
+            return false;
+        }
+        maxOrder_ = maxOrder; // requested room capability, not allocated capacity
+        allocatedOrder_ = reflectionCapacityOrder(maxOrder_, fullConvolution ? maxOrder_ : 1);
         maxDurationSec_ = clampF(maxDurationSec, 0.5f, 4.0f, 2.0f);
-        maxAmbisonicChannels_ = (maxOrder_ + 1) * (maxOrder_ + 1);
+        maxAmbisonicChannels_ = ambisonicChannels(allocatedOrder_);
         maxIrSamples_ = static_cast<int>(std::ceil(maxDurationSec_ * static_cast<float>(sampleRate_)));
 
         // ~10 ms 1-pole smoothing coefficient for click-free gain & mix transitions
@@ -255,7 +260,7 @@ public:
         simSettings.maxNumRays = 4096;
         simSettings.numDiffuseSamples = 32;
         simSettings.maxDuration = maxDurationSec_;
-        simSettings.maxOrder = maxOrder_;
+        simSettings.maxOrder = allocatedOrder_;
         simSettings.maxNumSources = numSources_;
         simSettings.numThreads = 2;
         simSettings.samplingRate = sampleRate_;
@@ -295,7 +300,7 @@ public:
         IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
         ambiDecSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
         ambiDecSettings.hrtf = hrtf_;
-        ambiDecSettings.maxOrder = maxOrder_;
+        ambiDecSettings.maxOrder = allocatedOrder_;
         err = iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &ambiDecodeEffect_);
         if (err != IPL_STATUS_SUCCESS || !ambiDecodeEffect_) {
             errorOut = "Không khởi tạo được IPLAmbisonicsDecodeEffect";
@@ -574,8 +579,11 @@ public:
     bool setQualitySettings(const QualitySettings& q, bool fullConvolution) {
         const auto requested = fullConvolution ? IPL_REFLECTIONEFFECTTYPE_CONVOLUTION : IPL_REFLECTIONEFFECTTYPE_HYBRID;
         // Capacity checks are explicit: do not label a clamped configuration Ultra.
-        if (!initialized_ || q.ambisonicsOrder > maxOrder_ || q.durationSec > maxDurationSec_) return false;
-        if (requested != reflectionType_) return switchReflectionType(requested, q);
+        if (!initialized_ || !supportsAmbisonics(q.ambisonicsOrder) ||
+            q.ambisonicsOrder > maxOrder_ || q.durationSec > maxDurationSec_) return false;
+        const int nextCapacity = reflectionCapacityOrder(maxOrder_, q.ambisonicsOrder);
+        if (requested != reflectionType_ || nextCapacity != allocatedOrder_)
+            return switchReflectionType(requested, q, nextCapacity);
         std::lock_guard<std::mutex> audioLock(audioMutex_);
         {
             std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -595,7 +603,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             const QualitySettings previous = quality_;
-            const int nextOrder = std::max(1, std::min(maxOrder_, q.ambisonicsOrder));
+            // All callers validated capacity before changing any resources.
+            const int nextOrder = q.ambisonicsOrder;
             if (nextOrder != quality_.ambisonicsOrder) {
                 reflectionResetPending_.store(true, std::memory_order_release);
             }
@@ -663,7 +672,7 @@ public:
         IPLAmbisonicsDecodeEffectSettings ambiDecSettings{};
         ambiDecSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
         ambiDecSettings.hrtf = nextHrtf;
-        ambiDecSettings.maxOrder = maxOrder_;
+        ambiDecSettings.maxOrder = allocatedOrder_;
         if (iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &ambiDecSettings, &nextAmbi) != IPL_STATUS_SUCCESS || !nextAmbi) {
             errorOut = "Cannot allocate requested Ambisonics decoder; existing HRTF retained";
             discard();
@@ -833,6 +842,8 @@ public:
         headphoneEq_.reset();
         limiter_.reset();
         decodeTail_ = false;
+        lastDecodedOrder_ = 0;
+        lastThirdOrderPeak_ = 0.0f;
         postQuietBlocks_ = kPostQuietBlocks;
         tailPending_ = false;
     }
@@ -957,6 +968,34 @@ public:
         return true;
     }
 
+    // Expose actual capacity and simulator output, not just a Kotlin preset.
+    // Only when explicitly enabled by the test harness scan degree-3 PCM.
+    void setAmbisonicsDiagnosticCapture(bool enabled) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        captureAmbisonicsDiagnostics_ = enabled;
+        lastThirdOrderPeak_ = 0.0f;
+    }
+
+    bool readAmbisonicsDiagnostics(int sourceIndex, float* out) {
+        std::lock_guard<std::mutex> audioLock(audioMutex_);
+        if (!initialized_ || sourceIndex < 0 || sourceIndex >= numSources_) return false;
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            out[0] = static_cast<float>(quality_.ambisonicsOrder);
+        }
+        out[1] = static_cast<float>(allocatedOrder_);
+        out[2] = static_cast<float>(maxAmbisonicChannels_);
+        {
+            std::lock_guard<std::mutex> outLock(outputsMutex_);
+            const auto& r = sources_[static_cast<size_t>(sourceIndex)].latestOutputs.reflections;
+            out[3] = r.ir ? static_cast<float>(r.numChannels) : 0.0f;
+            out[4] = r.ir ? static_cast<float>(r.irSize) : 0.0f;
+        }
+        out[5] = static_cast<float>(lastDecodedOrder_);
+        out[6] = lastThirdOrderPeak_;
+        return true;
+    }
+
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int processingLatencyFrames() const { return limiter_.latencySamples() + kPropagationKernelLatency; }
 
@@ -1002,7 +1041,7 @@ private:
     // Keep the old simulator and effects until all candidate allocations AND
     // the first reflection simulation succeed. Existing source slots, direct
     // effects, HRTF, EQ and room geometry are retained.
-    bool switchReflectionType(IPLReflectionEffectType requested, const QualitySettings& q) {
+    bool switchReflectionType(IPLReflectionEffectType requested, const QualitySettings& q, int nextOrder) {
         std::lock_guard<std::mutex> preparationLock(reflectionPreparationMutex_);
         std::lock_guard<std::mutex> simLock(simRunMutex_);
         std::lock_guard<std::mutex> audioLock(audioMutex_);
@@ -1011,6 +1050,8 @@ private:
 
         auto settings = simulationSettings_;
         settings.reflectionType = requested;
+        settings.maxOrder = nextOrder;
+        const int nextChannels = ambisonicChannels(nextOrder);
         IPLSimulator next = nullptr;
         if (iplSimulatorCreate(context_, &settings, &next) != IPL_STATUS_SUCCESS || !next) {
             if (next) iplSimulatorRelease(&next);
@@ -1019,8 +1060,15 @@ private:
         std::vector<IPLSource> stagedSources(sources_.size(), nullptr);
         std::vector<IPLReflectionEffect> stagedEffects(sources_.size(), nullptr);
         std::vector<bool> stagedRegistered(sources_.size(), false);
-        auto dispose = [](IPLSimulator& sim, std::vector<IPLSource>& src,
+        IPLAudioBuffer stagedTemp{}, stagedMix{};
+        IPLAmbisonicsDecodeEffect stagedDecode = nullptr;
+        const bool capacityChanges = nextOrder != allocatedOrder_;
+        auto dispose = [this, &stagedTemp, &stagedMix, &stagedDecode](
+                          IPLSimulator& sim, std::vector<IPLSource>& src,
                           std::vector<IPLReflectionEffect>& effects, const std::vector<bool>& registered) {
+            if (stagedDecode) iplAmbisonicsDecodeEffectRelease(&stagedDecode);
+            if (stagedTemp.data) iplAudioBufferFree(context_, &stagedTemp);
+            if (stagedMix.data) iplAudioBufferFree(context_, &stagedMix);
             for (size_t i = 0; i < src.size(); ++i) {
                 if (src[i] && registered[i]) iplSourceRemove(src[i], sim);
                 if (src[i]) iplSourceRelease(&src[i]);
@@ -1028,13 +1076,26 @@ private:
             }
             if (sim) iplSimulatorRelease(&sim);
         };
+        if (capacityChanges) {
+            IPLAmbisonicsDecodeEffectSettings decoderSettings{};
+            decoderSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+            decoderSettings.hrtf = hrtf_;
+            decoderSettings.maxOrder = nextOrder;
+            if (iplAudioBufferAllocate(context_, nextChannels, frameSize_, &stagedTemp) != IPL_STATUS_SUCCESS ||
+                iplAudioBufferAllocate(context_, nextChannels, frameSize_, &stagedMix) != IPL_STATUS_SUCCESS ||
+                iplAmbisonicsDecodeEffectCreate(context_, &audioSettings_, &decoderSettings, &stagedDecode) != IPL_STATUS_SUCCESS ||
+                !stagedDecode) {
+                dispose(next, stagedSources, stagedEffects, stagedRegistered);
+                return false;
+            }
+        }
         IPLSourceSettings sourceSettings{};
         sourceSettings.flags = static_cast<IPLSimulationFlags>(
             IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS);
         for (size_t i = 0; i < sources_.size(); ++i) {
             if (iplSourceCreate(next, &sourceSettings, &stagedSources[i]) != IPL_STATUS_SUCCESS ||
                 !stagedSources[i] || (sources_[i].reflectionEffect &&
-                    !createReflectionEffect(stagedEffects[i], requested))) {
+                    !createReflectionEffect(stagedEffects[i], requested, nextChannels))) {
                 dispose(next, stagedSources, stagedEffects, stagedRegistered);
                 return false;
             }
@@ -1076,7 +1137,10 @@ private:
         if (q.enableReflections) {
             std::lock_guard<std::mutex> outLock(outputsMutex_);
             for (const auto& slot : sources_) {
-                if (slot.simRegistered && (!slot.reflectionEffect || !slot.latestOutputs.reflections.ir)) {
+                const auto& reflection = slot.latestOutputs.reflections;
+                if (slot.simRegistered && (!slot.reflectionEffect || !reflection.ir ||
+                    reflection.numChannels != ambisonicChannels(q.ambisonicsOrder) ||
+                    reflection.irSize < static_cast<int>(std::ceil(q.durationSec * sampleRate_)))) {
                     valid = false;
                     break;
                 }
@@ -1105,6 +1169,17 @@ private:
             return false;
         }
         simulationSettings_ = settings;
+        // Commit the matching buffers and decoder only after SDK IR validation.
+        // Staged variables then own the old capacity and dispose() releases it.
+        if (capacityChanges) {
+            std::swap(ambiTempBuf_, stagedTemp);
+            std::swap(ambiMixBuf_, stagedMix);
+            std::swap(ambiDecodeEffect_, stagedDecode);
+            allocatedOrder_ = nextOrder;
+            maxAmbisonicChannels_ = nextChannels;
+        }
+        lastDecodedOrder_ = 0;
+        lastThirdOrderPeak_ = 0.0f;
         // All old tails were drained. Reset only the shared reflection decoder.
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         decodeTail_ = false;
@@ -1130,14 +1205,14 @@ private:
     }
 
     bool createReflectionEffect(IPLReflectionEffect& effect) {
-        return createReflectionEffect(effect, reflectionType_);
+        return createReflectionEffect(effect, reflectionType_, maxAmbisonicChannels_);
     }
 
-    bool createReflectionEffect(IPLReflectionEffect& effect, IPLReflectionEffectType type) {
+    bool createReflectionEffect(IPLReflectionEffect& effect, IPLReflectionEffectType type, int channels) {
         IPLReflectionEffectSettings settings{};
         settings.type = type;
         settings.irSize = maxIrSamples_;
-        settings.numChannels = maxAmbisonicChannels_;
+        settings.numChannels = channels;
         const auto status = iplReflectionEffectCreate(context_, &audioSettings_, &settings, &effect);
         if (status != IPL_STATUS_SUCCESS || !effect) {
             if (effect) iplReflectionEffectRelease(&effect);
@@ -1217,8 +1292,8 @@ private:
             if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
             decodeTail_ = false;
         }
-        const int activeOrder = std::max(1, std::min(maxOrder_, qSnap.ambisonicsOrder));
-        const int activeAmbiCh = (activeOrder + 1) * (activeOrder + 1);
+        const int activeOrder = qSnap.ambisonicsOrder;
+        const int activeAmbiCh = ambisonicChannels(activeOrder);
 
         std::memset(directMixBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(directMixBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
@@ -1404,6 +1479,8 @@ private:
         }
 
         // 4. Decode combined room Ambisonics reflections to binaural stereo (live head rotation).
+        lastDecodedOrder_ = 0;
+        lastThirdOrderPeak_ = 0.0f;
         std::memset(reflStereoBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(reflStereoBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         if (mixedAnyReflection) {
@@ -1418,6 +1495,16 @@ private:
             ambiView.numSamples = frameSize_;
             ambiView.data = ambiMixBuf_.data;
 
+            lastDecodedOrder_ = activeOrder;
+            if (captureAmbisonicsDiagnostics_ && activeOrder == 3) {
+                // Test-only opt-in: prove the actual summed degree-3 field has
+                // signal, rather than merely reporting the requested order.
+                for (int c = 9; c < activeAmbiCh; ++c) {
+                    for (int i = 0; i < frameSize_; ++i) {
+                        lastThirdOrderPeak_ = std::max(lastThirdOrderPeak_, std::fabs(ambiMixBuf_.data[c][i]));
+                    }
+                }
+            }
             decodeTail_ = iplAmbisonicsDecodeEffectApply(ambiDecodeEffect_, &decParams, &ambiView, &reflStereoBuf_)
                 == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
             hadDspActivity = true;
@@ -1791,7 +1878,8 @@ private:
     int sampleRate_ = 48000;
     int frameSize_ = 512;
     int numSources_ = 2;
-    int maxOrder_ = 1;
+    int maxOrder_ = 1; // configured capability
+    int allocatedOrder_ = 1;
     int maxAmbisonicChannels_ = 4;
     float maxDurationSec_ = 2.0f;
     int maxIrSamples_ = 96000;
@@ -1852,6 +1940,9 @@ private:
     static constexpr float kTailSilence = 1e-6f;
     static constexpr int kPostQuietBlocks = 4;
     bool decodeTail_ = false;
+    bool captureAmbisonicsDiagnostics_ = false;
+    int lastDecodedOrder_ = 0;
+    float lastThirdOrderPeak_ = 0.0f;
     int postQuietBlocks_ = kPostQuietBlocks;
     bool tailPending_ = false;
     std::mutex audioMutex_;

@@ -8,7 +8,7 @@ import kotlinx.coroutines.ensureActive
 
 /** Version must be incremented whenever the admission policy or packaged SDK changes. */
 internal object SofaNativeProbe {
-    const val VERSION = 1
+    const val VERSION = 2 // adds isolated degree-3 binaural decoder probes
     val rates = listOf(44_100, 48_000, 96_000)
     private val loaded by lazy { System.loadLibrary("mediatool_spatial"); true }
 

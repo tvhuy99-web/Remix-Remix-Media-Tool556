@@ -8,9 +8,9 @@ import kotlin.math.ceil
 internal object EnvironmentQualityAdmission {
     fun estimatedHeadroomBytes(tier: EnvironmentQualityTier, sources: Int): Long {
         require(sources in 1..8)
-        val channels = (tier.ambisonicsOrder + 1) * (tier.ambisonicsOrder + 1)
-        // Native effects/simulator reserve the room's maximum IR/order capacity.
-        val raw = sources * maxOf(channels, 9) * ceil(maxOf(tier.durationSec, 2.5f) * 48000.0).toLong() * 4L
+        // Estimate the candidate capacity, not just active channels.
+        // The old engine remains allocated until the native transaction commits.
+        val raw = sources * tier.reflectionCapacityChannels * ceil(maxOf(tier.durationSec, 2.5f) * 48000.0).toLong() * 4L
         return 128L * 1024 * 1024 + 4 * raw
     }
 

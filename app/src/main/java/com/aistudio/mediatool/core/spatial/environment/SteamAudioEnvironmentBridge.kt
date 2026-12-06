@@ -390,6 +390,26 @@ class SteamAudioEnvironmentBridge private constructor(
     ): Boolean
 
     private external fun nativeIsFullConvolution(handle: Long): Boolean
+    private external fun nativeSetAmbisonicsDiagnosticCapture(handle: Long, enabled: Boolean)
+    private external fun nativeReadAmbisonicsDiagnostics(handle: Long, index: Int, output: FloatArray): Boolean
+
+    internal data class AmbisonicsDiagnostics(
+        val activeOrder: Int, val capacityOrder: Int, val capacityChannels: Int,
+        val simulatedChannels: Int, val irFrames: Int, val decodedOrder: Int, val thirdOrderPeak: Float,
+    )
+
+    internal fun captureAmbisonicsDiagnostics(enabled: Boolean) = lifetime.read {
+        val h = handleRef.get()
+        if (h != 0L) nativeSetAmbisonicsDiagnosticCapture(h, enabled)
+    }
+
+    internal fun readAmbisonicsDiagnostics(index: Int = 0): AmbisonicsDiagnostics? = lifetime.read {
+        val h = handleRef.get()
+        val out = FloatArray(7)
+        if (h == 0L || !nativeReadAmbisonicsDiagnostics(h, index, out)) null
+        else AmbisonicsDiagnostics(out[0].toInt(), out[1].toInt(), out[2].toInt(),
+            out[3].toInt(), out[4].toInt(), out[5].toInt(), out[6])
+    }
 
     private external fun nativeSetSofaHrtf(handle: Long, sofaPath: String?): Boolean
 
@@ -454,12 +474,14 @@ class SteamAudioEnvironmentBridge private constructor(
             sampleRate: Int = 48000,
             frameSize: Int = 512,
             maxSources: Int = 2,
-            maxOrder: Int = 2,
+            maxOrder: Int = EnvironmentQualityTier.MAX_AMBISONICS_ORDER,
             maxDurationSec: Float = 2.5f,
             sofaPath: String? = null,
             lazyMusicSlots: Int = 0,
             qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
         ): SteamAudioEnvironmentBridge? {
+            if (maxOrder !in 1..EnvironmentQualityTier.MAX_AMBISONICS_ORDER ||
+                qualityTier.ambisonicsOrder > maxOrder || qualityTier.durationSec > maxDurationSec) return null
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = HrtfSelection.withPinned(sofaPath) {

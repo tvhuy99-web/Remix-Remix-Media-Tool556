@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial.environment
 
 import android.content.Context
 import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.MediaResourceManager
 import com.aistudio.mediatool.core.MediaCachePins
 import com.aistudio.mediatool.core.SpatialStorageBudget
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
@@ -52,6 +53,8 @@ object EnvironmentAudioExporter {
         headphoneEq: HeadphoneEqProfile? = null,
         onProgress: (Float) -> Unit = {},
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
+        val lease = MediaResourceManager.acquireOffline(context, "steam_audio_export")
+        try {
         runCatching {
             val unmuted = devices.filter { !it.muted && it.totalFrames > 0L }
             val playingUnmuted = unmuted.filter { it.isPlaying }
@@ -257,6 +260,7 @@ object EnvironmentAudioExporter {
         }.onFailure { err ->
             if (err is CancellationException) throw err
         }
+        } finally { lease.close() }
     }
 
 }

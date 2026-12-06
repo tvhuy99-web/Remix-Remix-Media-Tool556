@@ -1,6 +1,6 @@
 package com.aistudio.mediatool.core.spatial
 
-import android.app.ActivityManager
+import com.aistudio.mediatool.core.MediaResourceManager
 import android.content.Context
 import java.io.Closeable
 import java.util.concurrent.Executors
@@ -134,10 +134,5 @@ internal fun spatialFallbackStereo(input: FloatArray, output: FloatArray, frames
 
 /** Check system memory on the preparation thread, not on the audio thread. */
 internal fun spatialCanOverlapSessions(context: Context): Boolean {
-    val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
-    val info = ActivityManager.MemoryInfo()
-    manager.getMemoryInfo(info)
-    // Keep the active session if Android reports memory pressure. The caller can retry
-    // by changing the asset or restarting playback; never close a working session first.
-    return !info.lowMemory && info.availMem > info.threshold
+    return MediaResourceManager.canOverlapNative(context)
 }

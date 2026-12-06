@@ -169,7 +169,7 @@ class SpectrogramOnnxSeparator(
             val writeScratch = ByteBuffer.allocate(chunkFrames * bytesPerFrame).order(ByteOrder.LITTLE_ENDIAN)
 
             val env = OrtEnvironment.getEnvironment()
-            val requestedThreads = SettingsManager.getNumThreads(context)
+            val requestedThreads = com.aistudio.mediatool.core.MediaResourceManager.inferenceThreads(context, SettingsManager.getNumThreads(context))
             val accelIndex = SettingsManager.getHardwareAccelIndex(context)
             val useXnnpack = accelIndex == 2
 

@@ -1,6 +1,7 @@
 package com.aistudio.mediatool.core.spatial
 
 import java.io.Closeable
+import com.aistudio.mediatool.core.MediaResourceManager
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -21,12 +22,12 @@ object RealtimeSpatialBridge {
         sofaPath: String? = null,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
-        val handle = nativeCreateSession(
+        val handle = MediaResourceManager.createNativeSession { nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             brirPath = brirPath.orEmpty(),
             sofaPath = sofaPath.orEmpty(),
-        )
+        ) }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
         return RealtimeSpatialSessionHandle(handle)
     }
@@ -38,12 +39,12 @@ object RealtimeSpatialBridge {
         sofaPath: String? = null,
     ): MultiSpatialSessionHandle {
         loadResult.getOrThrow()
-        val handle = nativeCreateMultiSession(
+        val handle = MediaResourceManager.createNativeSession { nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             numObjects = numObjects.coerceIn(1, 6),
             sofaPath = sofaPath.orEmpty(),
-        )
+        ) }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
         return MultiSpatialSessionHandle(handle)
     }
@@ -335,6 +336,7 @@ object RealtimeSpatialBridge {
 
 class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
     private val handle = AtomicLong(initialHandle)
+    private val resourceLease = MediaResourceManager.registerNativeSession()
     private val rwLock = ReentrantReadWriteLock()
 
     fun updateParams(config: SoundstageConfig) = rwLock.read {
@@ -392,12 +394,13 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
 
     override fun close() = rwLock.write {
         val ptr = handle.getAndSet(0L)
-        if (ptr != 0L) RealtimeSpatialBridge.destroySession(ptr)
+        if (ptr != 0L) try { RealtimeSpatialBridge.destroySession(ptr) } finally { resourceLease.close() }
     }
 }
 
 class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
     private val handle = AtomicLong(initialHandle)
+    private val resourceLease = MediaResourceManager.registerNativeSession()
     private val rwLock = ReentrantReadWriteLock()
 
     fun updateGlobal(config: SoundstageConfig) = rwLock.read {
@@ -449,6 +452,6 @@ class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Clos
 
     override fun close() = rwLock.write {
         val ptr = handle.getAndSet(0L)
-        if (ptr != 0L) RealtimeSpatialBridge.destroyMultiSession(ptr)
+        if (ptr != 0L) try { RealtimeSpatialBridge.destroyMultiSession(ptr) } finally { resourceLease.close() }
     }
 }

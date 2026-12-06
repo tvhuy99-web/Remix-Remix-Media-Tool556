@@ -279,7 +279,7 @@ class AudioSeparator(
     private fun createSessionOptions(hardwareAccelerationIndex: Int): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            val requestedThreads = SettingsManager.getNumThreads(context)
+            val requestedThreads = com.aistudio.mediatool.core.MediaResourceManager.inferenceThreads(context, SettingsManager.getNumThreads(context))
             val threading = OnnxThreadingPolicy.resolve(hardwareAccelerationIndex, requestedThreads)
             setIntraOpNumThreads(threading.ortIntraOpThreads)
             logInfo(

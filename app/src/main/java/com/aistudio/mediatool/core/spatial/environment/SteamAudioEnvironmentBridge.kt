@@ -1,6 +1,7 @@
 package com.aistudio.mediatool.core.spatial.environment
 
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
+import com.aistudio.mediatool.core.MediaResourceManager
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -21,6 +22,7 @@ class SteamAudioEnvironmentBridge private constructor(
     private val handleRef = AtomicLong(initialHandle)
     private val lifetime = ReentrantReadWriteLock()
     private val renderLock = Any()
+    private var resourceLease: Closeable? = null
     private val telemetryScratch = FloatArray(12)
 
     val isOpen: Boolean
@@ -259,7 +261,10 @@ class SteamAudioEnvironmentBridge private constructor(
     override fun close() {
         lifetime.write {
             val h = handleRef.getAndSet(0L)
-            if (h != 0L) nativeDestroy(h)
+            if (h != 0L) try { nativeDestroy(h) } finally {
+                resourceLease?.close()
+                resourceLease = null
+            }
         }
     }
 
@@ -398,6 +403,7 @@ class SteamAudioEnvironmentBridge private constructor(
             val handle = bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath)
             if (handle == 0L) return null
             bridge.handleRef.set(handle)
+            bridge.resourceLease = MediaResourceManager.registerNativeSession()
             return bridge
         }
     }

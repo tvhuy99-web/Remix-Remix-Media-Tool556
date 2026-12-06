@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.MediaResourceManager
 import com.aistudio.mediatool.core.MediaCachePins
 import com.aistudio.mediatool.core.SpatialStorageBudget
 import com.aistudio.mediatool.core.SettingsManager
@@ -204,7 +205,7 @@ class SoundstageExporter(
             try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
-    }.flowOn(Dispatchers.IO)
+    }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
     fun exportMultiLayer(
         tracks: List<MultiLayerAudioPlayer.LoadedStemTrack>,
@@ -296,7 +297,7 @@ class SoundstageExporter(
             try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
-    }.flowOn(Dispatchers.IO)
+    }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
 
     fun exportMultiSpeakers(
@@ -361,7 +362,7 @@ class SoundstageExporter(
             try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
-    }.flowOn(Dispatchers.IO)
+    }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
     private suspend fun runFfmpeg(command: String): ReturnCode =
         suspendCancellableCoroutine { continuation ->

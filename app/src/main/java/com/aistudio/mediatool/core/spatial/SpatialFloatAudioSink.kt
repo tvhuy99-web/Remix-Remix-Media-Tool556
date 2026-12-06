@@ -104,7 +104,10 @@ internal class SpatialFloatAudioSink(
         trimming = trim
         val converter = if (Util.isEncodingHighResolutionPcm(input.pcmEncoding)) ToFloatPcmAudioProcessor()
             else LowResolutionFloatProcessor()
-        val next = AudioProcessingPipeline(ImmutableList.of<AudioProcessor>(mapping, trim, converter, spatial))
+        val next = AudioProcessingPipeline(ImmutableList.of<AudioProcessor>(
+            OncePerStreamAudioProcessor(mapping), OncePerStreamAudioProcessor(trim),
+            OncePerStreamAudioProcessor(converter), OncePerStreamAudioProcessor(spatial),
+        ))
         val output = next.configure(AudioProcessor.AudioFormat(input))
         check(spatial.isActive && output.encoding == C.ENCODING_PCM_FLOAT && output.channelCount == 2 &&
             output.sampleRate == input.sampleRate) { "Spatial processor cannot be bypassed or change Float32 contract" }
@@ -126,7 +129,9 @@ internal class SpatialFloatAudioSink(
 
     private fun pumpOutput(): Boolean {
         val current = pipeline ?: return true
-        while (true) {
+        // Bound work per renderer call even when many small output buffers are ready.
+        // Returning false retains the upstream input/timestamp and resumes next call.
+        repeat(32) {
             var output = retainedOutput
             if (output == null) {
                 output = current.getOutput()
@@ -142,6 +147,7 @@ internal class SpatialFloatAudioSink(
             checkNotNull(timeline).acceptOutput(retainedOutputFrames)
             retainedOutput = null
         }
+        return false
     }
 
     private fun drain(fullTail: Boolean, discardPadding: Boolean = true): Boolean {

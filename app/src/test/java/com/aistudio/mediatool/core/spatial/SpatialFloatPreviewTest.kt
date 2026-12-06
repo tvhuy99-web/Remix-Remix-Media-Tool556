@@ -73,6 +73,8 @@ class SpatialFloatPreviewTest {
     }
 
     private class TestSpatial : BaseAudioProcessor() {
+        var eosCalls = 0
+            private set
         override fun onConfigure(input: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
             check(input.encoding == C.ENCODING_PCM_FLOAT && input.channelCount == 2)
             return input
@@ -83,8 +85,12 @@ class SpatialFloatPreviewTest {
             output.flip()
         }
         override fun onQueueEndOfStream() {
+            eosCalls++
+            check(eosCalls == 1) { "EOS repeated before flush" }
             replaceOutputBuffer(8).putFloat(.125f).putFloat(-.125f).flip()
         }
+        override fun onFlush() { eosCalls = 0 }
+        override fun onReset() { eosCalls = 0 }
     }
 
     private class FakeOutput {
@@ -108,6 +114,7 @@ class SpatialFloatPreviewTest {
                         assertSame(pendingBuffer, b)
                         assertEquals(pendingPts, pts)
                     } else timestamps += pts
+                    check(samples.size + minOf(b.remaining() / 4, 2) <= 8192) { "Unexpected unbounded output" }
                     repeat(minOf(b.remaining() / 4, 2)) { samples += b.float }
                     pendingBuffer = if (b.hasRemaining()) b else null
                     pendingPts = pts
@@ -132,7 +139,8 @@ class SpatialFloatPreviewTest {
 
     @Test fun floatSinkProcessesHighResolutionPcmAndRetainsPartialWritesAndTail() {
         val output = FakeOutput()
-        val sink = SpatialFloatAudioSink(output.sink, TestSpatial())
+        val dsp = TestSpatial()
+        val sink = SpatialFloatAudioSink(output.sink, dsp)
         val sourceFormat = raw(C.ENCODING_PCM_24BIT).buildUpon().setEncoderDelay(1).setEncoderPadding(1).build()
         sink.configure(sourceFormat, 0, null)
         // Four stereo 24-bit frames: discard start/end; two tiny samples below int16 LSB survive.
@@ -145,6 +153,9 @@ class SpatialFloatPreviewTest {
         assertEquals(0, output.configured!!.encoderPadding)
         repeat(16) { if (!sink.isEnded) sink.playToEndOfStream() }
         assertTrue(sink.isEnded)
+        assertEquals(1, dsp.eosCalls)
+        repeat(3) { sink.playToEndOfStream() }
+        assertEquals(1, dsp.eosCalls)
         assertEquals(6, output.samples.size)
         assertEquals(.5f / 8388608f, output.samples[0], 1e-10f)
         assertEquals(-.5f / 8388608f, output.samples[1], 1e-10f)
@@ -152,6 +163,24 @@ class SpatialFloatPreviewTest {
         assertEquals(-1f / 8388608f, output.samples[3], 1e-10f)
         assertEquals(listOf(.125f, -.125f), output.samples.takeLast(2))
         assertEquals(listOf(1_000_000L, 1_000_041L), output.timestamps)
+    }
+
+    @Test fun eosWrapperDoesNotReplaceUnconsumedTailAndAllowsNewStreamAfterFlush() {
+        val dsp = TestSpatial()
+        val wrapped = OncePerStreamAudioProcessor(dsp)
+        wrapped.configure(AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT))
+        wrapped.flush()
+        wrapped.queueEndOfStream()
+        val heldTail = wrapped.output
+        wrapped.queueEndOfStream()
+        assertEquals(1, dsp.eosCalls)
+        assertEquals(listOf(.125f, -.125f), floats(heldTail))
+        assertFalse(wrapped.output.hasRemaining())
+        wrapped.flush()
+        wrapped.queueEndOfStream()
+        wrapped.queueEndOfStream()
+        assertEquals(1, dsp.eosCalls)
+        assertEquals(listOf(.125f, -.125f), floats(wrapped.output))
     }
 
     @Test fun bothSinksRejectEncodedPassthrough() {

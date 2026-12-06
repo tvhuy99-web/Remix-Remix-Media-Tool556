@@ -133,3 +133,30 @@ internal class SpatialPcmTrimProcessor(
         skipBytes = 0
     }
 }
+
+/** Media3 1.8 can forward EOS more than once from an already-ended stage.
+ * A processor with a generated tail must receive exactly one signal per flush.
+ * Delegation keeps the original configure/queue/getOutput contract intact.
+ */
+@OptIn(UnstableApi::class)
+internal class OncePerStreamAudioProcessor(
+    private val delegate: AudioProcessor,
+) : AudioProcessor by delegate {
+    private var eosSent = false
+
+    override fun queueEndOfStream() {
+        if (eosSent) return
+        eosSent = true
+        delegate.queueEndOfStream()
+    }
+
+    override fun flush() {
+        eosSent = false
+        delegate.flush()
+    }
+
+    override fun reset() {
+        eosSent = false
+        delegate.reset()
+    }
+}

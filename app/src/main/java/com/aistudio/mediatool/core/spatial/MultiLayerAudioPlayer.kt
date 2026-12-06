@@ -506,6 +506,7 @@ class MultiLayerAudioPlayer(
 
     private fun readTrackBlock(
         reader: BufferedStereoPcmReader,
+        seam: SpatialLoopSeam,
         trackFrames: Long,
         startFrame: Long,
         framesToRead: Int,
@@ -526,6 +527,7 @@ class MultiLayerAudioPlayer(
             reader.seekFrame(cursor)
             val got = reader.readFrames(dstFlat, dstFloatOffset + filled * 2, want)
             check(got == want) { "Tệp PCM bị thiếu mẫu; hãy nạp lại nguồn âm thanh." }
+            if (loop) seam.apply(dstFlat, dstFloatOffset + filled * 2, got, cursor, startFrame + filled, totalFrames)
             filled += got
             cursor += got.toLong()
         }
@@ -656,6 +658,18 @@ class MultiLayerAudioPlayer(
                         reader.close()
                         throw error
                     }
+                }
+                // Read endpoint samples once, not at each wrap or render block.
+                val loopSeams = tracks.mapIndexed { idx, track ->
+                    val reader = readers[idx]
+                    val n = minOf(track.frames, 2L).toInt()
+                    val head = FloatArray(n * 2)
+                    val tail = FloatArray(n * 2)
+                    reader.seekFrame(0L)
+                    check(reader.readFrames(head, 0, n) == n)
+                    reader.seekFrame(track.frames - n)
+                    check(reader.readFrames(tail, 0, n) == n)
+                    SpatialLoopSeam(track.frames, SAMPLE_RATE, head, tail)
                 }
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
@@ -877,6 +891,7 @@ class MultiLayerAudioPlayer(
                         val pose = currentPoseFor(obj, appliedConfig, appliedCustomPoses)
                         readTrackBlock(
                             reader = readers[obj],
+                            seam = loopSeams[obj],
                             trackFrames = trackFrames,
                             startFrame = currentFrame,
                             framesToRead = framesToRead,

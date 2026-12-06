@@ -4,6 +4,7 @@
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
 #include "steam_sofa_binaural.h"
+#include "spatial_loop_seam.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1139,6 +1140,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     std::vector<std::ifstream> inputs(static_cast<size_t>(numObjects));
     std::vector<int64_t> objTotalFrames(static_cast<size_t>(numObjects), 0);
     std::vector<int64_t> objCursorFrames(static_cast<size_t>(numObjects), 0);
+    std::vector<SpatialLoopSeam> loopSeams(static_cast<size_t>(numObjects));
     int64_t maxTotalFrames = 0;
     constexpr int64_t kBytesPerStereoFrame = static_cast<int64_t>(2 * sizeof(float));
 
@@ -1150,6 +1152,17 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
         const int64_t frames = static_cast<int64_t>(sz) / kBytesPerStereoFrame;
         objTotalFrames[static_cast<size_t>(i)] = frames;
         if (frames > maxTotalFrames) maxTotalFrames = frames;
+        if (loops[static_cast<size_t>(i)] && frames >= 2) {
+            float head[4], tail[4];
+            auto& input = inputs[static_cast<size_t>(i)];
+            input.seekg(0, std::ios::beg);
+            input.read(reinterpret_cast<char*>(head), sizeof(head));
+            if (!input) return JNI_FALSE;
+            input.seekg((frames - 2) * kBytesPerStereoFrame, std::ios::beg);
+            input.read(reinterpret_cast<char*>(tail), sizeof(tail));
+            if (!input) return JNI_FALSE;
+            loopSeams[static_cast<size_t>(i)] = SpatialLoopSeam(frames, sampleRate, head, tail);
+        }
         inputs[static_cast<size_t>(i)].seekg(0, std::ios::beg);
         if (!inputs[static_cast<size_t>(i)]) return JNI_FALSE;
     }
@@ -1214,6 +1227,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
                 for (int sample = 0; sample < got * 2; ++sample) {
                     if (!std::isfinite(dst[filled * 2 + sample])) return JNI_FALSE;
                 }
+                if (loops[uobj]) loopSeams[uobj].apply(dst + static_cast<size_t>(filled) * 2u, got, cur, renderedFrames + filled, maxTotalFrames);
                 filled += got;
                 objCursorFrames[uobj] = cur + got;
             }

@@ -74,11 +74,13 @@ class VoiceCleanupViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun discardPartialDownload() {
-        downloadJob?.cancel()
-        downloadJob = null
-        viewModelScope.launch(Dispatchers.IO) {
-            downloader.deletePartial(model.modelSpec)
-            _downloadState.value = DownloadState.Idle
+        val previous = downloadJob
+        previous?.cancel()
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+            previous?.join()
+            val deleted = downloader.discardPartial(model.modelSpec)
+            _downloadState.value = if (deleted) DownloadState.Idle
+                else DownloadState.Error("Không thể xóa tệp tải tạm")
         }
     }
 }

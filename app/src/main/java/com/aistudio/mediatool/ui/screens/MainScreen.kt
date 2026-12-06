@@ -58,6 +58,7 @@ fun MainScreen(
     onNavigateToSpatialSoundstage: () -> Unit,
     onNavigateToOther: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onNavigateToAudioAnalyzer: () -> Unit = {},
 ) {
     val tools = listOf(
         ToolEntry("Ghi âm", Icons.Default.Mic, onNavigateToRecord),
@@ -69,6 +70,7 @@ fun MainScreen(
         ToolEntry("Phụ đề", Icons.Default.Subtitles, onNavigateToSub),
         ToolEntry("Tách nhạc", Icons.Default.GraphicEq, onNavigateToStem),
         ToolEntry("Làm sạch giọng", Icons.Default.VolumeUp, onNavigateToVoiceCleanup),
+        ToolEntry("Phân tích âm thanh", Icons.Default.GraphicEq, onNavigateToAudioAnalyzer),
         ToolEntry("Không gian 3D", Icons.Default.Headphones, onNavigateToSpatialSoundstage),
     )
 

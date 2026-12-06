@@ -6,6 +6,62 @@ object VideoCompressionPolicy {
     /** AAC target used by the hardware compressor. Kept explicit so file-size percentages are predictable. */
     const val TARGET_AUDIO_BITRATE = 128_000
 
+    data class SizePlan(
+        val sourceBytes: Long,
+        val targetBytes: Long,
+        val targetTotalBitrate: Int,
+        val videoBitrate: Int,
+        val audioBitrate: Int,
+        val minimumVideoBitrate: Int,
+        val estimatedFromMetadata: Boolean,
+    ) {
+        val feasible: Boolean get() = videoBitrate >= minimumVideoBitrate
+        fun requireFeasible(): SizePlan {
+            require(feasible) {
+                "Dung lượng mục tiêu quá thấp để giữ chất lượng ở độ phân giải này. " +
+                    "Hãy tăng tỷ lệ dung lượng hoặc chọn độ phân giải thấp hơn."
+            }
+            return this
+        }
+    }
+
+    /**
+     * Size-first planning. Reserve 2% of the target for mux overhead; do not inflate
+     * the bitrate beyond the user's budget to satisfy a quality floor.
+     * An impossible quality/size combination must be explicitly changed by the user.
+     */
+    fun plan(
+        sourceBytes: Long, durationMs: Long, sourceBitrate: Int, sourceHeight: Int,
+        outputHeight: Int?, targetPercent: Int, hasAudio: Boolean,
+    ): SizePlan {
+        require(durationMs > 0L) { "Không đọc được thời lượng video" }
+        val sourceSize = if (sourceBytes > 0L) sourceBytes else {
+            require(sourceBitrate > 0) { "Không đọc được dung lượng hoặc bitrate nguồn" }
+            (sourceBitrate.toDouble() * durationMs / 8_000.0).toLong().coerceAtLeast(1L)
+        }
+        val targetSize = (sourceSize.toDouble() * targetPercent.coerceIn(10, 100) / 100.0)
+            .toLong().coerceAtLeast(1L)
+        val payloadRate = (targetSize.toDouble() * 8_000.0 * 0.98 / durationMs)
+            .toLong().coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        val audio = if (hasAudio) TARGET_AUDIO_BITRATE else 0
+        val video = (payloadRate - audio).coerceAtLeast(0)
+        return SizePlan(sourceSize, targetSize, payloadRate, video, audio,
+            minVideoBitrateForHeight((outputHeight ?: sourceHeight).takeIf { it > 0 } ?: 1080),
+            sourceBytes <= 0L)
+    }
+
+    fun resultMessage(sourceBytes: Long, outputBytes: Long, targetBytes: Long): String {
+        if (sourceBytes <= 0L || outputBytes <= 0L) return "Nén video hoàn tất"
+        val ratio = outputBytes.toDouble() * 100.0 / sourceBytes
+        val size = java.lang.String.format(java.util.Locale.US, "%.1f%%", ratio)
+        return when {
+            outputBytes >= sourceBytes -> "Đầu ra $size bản gốc, không tiết kiệm dung lượng. Hãy kiểm tra trước khi lưu."
+            targetBytes > 0L && outputBytes.toDouble() > targetBytes.toDouble() * 1.05 ->
+                "Đầu ra $size bản gốc, vượt mục tiêu dung lượng. Hãy kiểm tra trước khi lưu."
+            else -> "Nén hoàn tất: $size dung lượng bản gốc"
+        }
+    }
+
     fun requestedHeight(resolutionIndex: Int): Int? = when (resolutionIndex) {
         1 -> 720
         2 -> 480

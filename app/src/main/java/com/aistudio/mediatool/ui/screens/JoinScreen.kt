@@ -24,12 +24,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetMultipleContentsWithMimeTypes
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.media.AudioMath
+import com.aistudio.mediatool.core.media.JoinAudioMode
+import com.aistudio.mediatool.core.media.JoinFadeCurve
+import com.aistudio.mediatool.core.media.JoinAudioPlan
+import com.aistudio.mediatool.core.media.JoinAudioInspector
+import com.aistudio.mediatool.core.media.MixRenderPlan
+import com.aistudio.mediatool.core.media.TruePeakAnalyzer
+import com.aistudio.mediatool.core.media.TruePeakLimiter
+import com.aistudio.mediatool.ui.components.CompactDropdown
+import com.aistudio.mediatool.ui.components.AccessibleSliderColumn
 import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.ui.components.AudioPreviewSource
 import com.aistudio.mediatool.ui.components.PendingUriResultActions
@@ -56,6 +66,9 @@ fun JoinScreen(navController: NavController) {
     val selectedUris = rememberSaveable(saver = UriStateListSaver) { mutableStateListOf<Uri>() }
 
     var isProcessing by remember { mutableStateOf(false) }
+    var joinModeIndex by rememberSaveable { mutableIntStateOf(0) }
+    var crossfadeSeconds by rememberSaveable { mutableFloatStateOf(3f) }
+    var curveIndex by rememberSaveable { mutableIntStateOf(1) }
     var progressMsg by remember { mutableStateOf("") }
     var hasOutput by rememberSaveable { mutableStateOf(false) }
     var outputPath by rememberSaveable { mutableStateOf("") }
@@ -92,22 +105,34 @@ fun JoinScreen(navController: NavController) {
             progressMsg = "Đang chuẩn bị nối..."
             clearResultState()
             val inputUris = selectedUris.toList()
+            val mode = JoinAudioMode.entries[joinModeIndex]
+            val fade = crossfadeSeconds.toDouble()
+            val curve = JoinFadeCurve.entries[curveIndex]
+            val preferred = SettingsManager.getAudioOutputFormat(context)
+            val bitrate = SettingsManager.getAudioBitrateInt(context)
 
             coroutineScope.launch(Dispatchers.IO) {
                 var pendingOutput: File? = null
                 var pendingDirectUri: Uri? = null
+                val staged = mutableListOf<File>()
+                var concatList: File? = null
+                var verifyDir: File? = null
                 try {
-                    val safPaths = inputUris.mapNotNull { mediaEngine.getSafParameter(it) }
-                    if (safPaths.size != inputUris.size) {
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(context, "Có lỗi khi đọc đường dẫn file gốc", Toast.LENGTH_SHORT).show()
-                            isProcessing = false
+                    val sources = if (mode == JoinAudioMode.COPY) {
+                        // Local files make concat demuxer reopening/seek deterministic.
+                        inputUris.map { uri ->
+                            mediaEngine.copyUriToCache(uri, "join_original").also(staged::add)
+                                .let { JoinAudioInspector.probe(it.absolutePath) }
                         }
-                        return@launch
+                    } else inputUris.map { uri ->
+                        val probePath = mediaEngine.getSafParameter(uri) ?: error("Không đọc được nguồn")
+                        JoinAudioInspector.probe(probePath)
                     }
-
-                    val ext = SettingsManager.getAudioFormatExt(context)
-                    val directOutput = if (FileExportManager.hasDefaultSaveLocation(context)) {
+                    val globalFadeSec = if (mode == JoinAudioMode.SETTINGS) SettingsManager.getFadeDurationSec(context).toDouble() else 0.0
+                    val plan = JoinAudioPlan.build(sources,mode,preferred,globalFadeSec,fade,curve)
+                    val ext = plan.extension
+                    val verifyLocally = mode == JoinAudioMode.COPY || mode == JoinAudioMode.CROSSFADE
+                    val directOutput = if (!verifyLocally && FileExportManager.hasDefaultSaveLocation(context)) {
                         FileExportManager.createPendingDefaultOutput(context, "joined_audio", ext)
                     } else {
                         null
@@ -123,48 +148,65 @@ fun JoinScreen(navController: NavController) {
                             ?: error("Không thể mở tệp đầu ra trong thư mục mặc định")
                     } ?: requireNotNull(outputFile).absolutePath
 
-                    val durationsMs = inputUris.map { uri ->
-                        runCatching {
-                            val retriever = android.media.MediaMetadataRetriever()
-                            try {
-                                retriever.setDataSource(context, uri)
-                                retriever
-                                    .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                    ?.toLongOrNull()
-                                    ?.takeIf { it > 0L }
-                            } finally {
-                                retriever.release()
-                            }
-                        }.getOrNull()
+                    val totalDurationMs = plan.expectedDurationMs
+                    if (directOutput == null && totalDurationMs > 0L) {
+                        val channelCount = if (plan.outputLayout == "mono") 1 else if (plan.outputLayout == "stereo") 2
+                            else sources.maxOf { it.channels }
+                        val pcmEstimate = (totalDurationMs.toDouble() * plan.inputRate * channelCount * 4 / 1000).toLong()
+                        val reserve = 128L*1024*1024
+                        require(android.os.StatFs(context.cacheDir.absolutePath).availableBytes >= pcmEstimate + reserve) {
+                            "Không đủ dung lượng tạm để tạo bản nối; hãy chọn thư mục lưu hoặc giải phóng dung lượng."
+                        }
                     }
-                    val allDurationsKnown = durationsMs.all { it != null }
-                    val totalDurationMs = if (allDurationsKnown) durationsMs.filterNotNull().sum() else 0L
-                    val totalDurationSec = totalDurationMs / 1000.0
-
-                    val globalFadeSec = SettingsManager.getFadeDurationSec(context).toDouble()
-                    val inputs = safPaths.joinToString(" ") { "-i \"$it\"" }
-                    val filter = StringBuilder()
-                    for (i in safPaths.indices) {
-                        filter.append("[$i:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a$i];")
-                    }
-                    for (i in safPaths.indices) {
-                        filter.append("[a$i]")
-                    }
-                    filter.append("concat=n=${safPaths.size}:v=0:a=1[out_concat];")
-
-                    val applyGlobalFade = AudioMath.canApplyGlobalFade(globalFadeSec, durationsMs)
-                    if (applyGlobalFade) {
-                        val fade = AudioMath.clampedFadeDuration(globalFadeSec, totalDurationSec)
-                        val fadeOutStart = (totalDurationSec - fade).coerceAtLeast(0.0)
-                        filter.append("[out_concat]afade=t=in:st=0:d=$fade,afade=t=out:st=$fadeOutStart:d=$fade[outa]")
+                    val allDurationsKnown = totalDurationMs > 0
+                    val safPaths = if (mode == JoinAudioMode.COPY) sources.map { it.path }
+                        else inputUris.map { mediaEngine.getSafParameter(it) ?: error("Không đọc được nguồn") }
+                    val inputs = safPaths.joinToString(" ") { "-i ${MixRenderPlan.quoted(it)}" }
+                    val formatArg = " -f ${joinAudioMuxer(ext)}" + if (ext == "wav") " -rf64 auto" else ""
+                    val command = if (mode == JoinAudioMode.COPY) {
+                        val list = File.createTempFile("join_list_",".ffconcat",context.cacheDir)
+                        concatList = list
+                        list.writeText("ffconcat version 1.0\n" + safPaths.joinToString("\n") { local ->
+                            // FFconcat single-quote escaping. All paths are locally staged.
+                            "file '" + local.replace("'","'\\''") + "'"
+                        } + "\n")
+                        "-y -f concat -safe 0 -i ${MixRenderPlan.quoted(list.absolutePath)} -map 0:a:0 -c:a copy$formatArg ${MixRenderPlan.quoted(outputTarget)}"
                     } else {
-                        filter.append("[out_concat]anull[outa]")
+                        "-y $inputs -filter_complex ${MixRenderPlan.quoted(plan.graph)} -map ${MixRenderPlan.quoted("[outa]")} " +
+                            "${plan.outputFormat.encodingArgs(bitrate)}$formatArg ${MixRenderPlan.quoted(outputTarget)}"
                     }
 
-                    val encodingArgs = SettingsManager.getAudioEncodingArgs(context)
-                    val formatArg = if (directOutput != null) " -f ${joinAudioMuxer(ext)}" else ""
-                    val command = "-y $inputs -filter_complex \"$filter\" -map \"[outa]\" $encodingArgs$formatArg \"$outputTarget\""
-
+                    suspend fun verifyCopy(output: File) {
+                        val directory = File(context.cacheDir, "join_verify_${java.util.UUID.randomUUID()}").apply { mkdirs() }
+                        verifyDir = directory
+                        val expected = File(directory,"expected.md5")
+                        val actual = File(directory,"actual.md5")
+                        val codec = checkNotNull(plan.verifyPcmCodec)
+                        // Independently decode and concatenate source PCM for the reference.
+                        // The original packet copy is only accepted if its decoded samples match.
+                        val refGraph = sources.indices.joinToString(";") { i ->
+                            "[$i:a:0]asetpts=N/SR/TB[verify_$i]"
+                        } + ";" + sources.indices.joinToString("") { "[verify_$it]" } +
+                            "concat=n=${sources.size}:v=0:a=1[verify]"
+                        suspend fun hash(command: String, hashFile: File) {
+                            var ok = false
+                            mediaEngine.executeFFmpegCommand(command,"join_verify_pcm").collect { state ->
+                                if (state is MediaEngine.ExecutionState.Success) ok = true
+                                if (state is MediaEngine.ExecutionState.Error) error("Không xác minh được PCM đã nối")
+                            }
+                            require(ok && hashFile.isFile)
+                        }
+                        hash("-y $inputs -filter_complex ${MixRenderPlan.quoted(refGraph)} -map ${MixRenderPlan.quoted("[verify]")} -c:a $codec -f md5 ${MixRenderPlan.quoted(expected.absolutePath)}",expected)
+                        hash("-y -i ${MixRenderPlan.quoted(output.absolutePath)} -map 0:a:0 -c:a $codec -f md5 ${MixRenderPlan.quoted(actual.absolutePath)}",actual)
+                        val referenceHash = expected.readText().trim()
+                        val outputHash = actual.readText().trim()
+                        require(referenceHash.matches(Regex("MD5=[0-9a-fA-F]{32}")) && referenceHash == outputHash) {
+                            "Stream copy không khớp PCM nối nguyên bản; hãy chọn Nối lossless"
+                        }
+                    }
+                    var peakDescription = ""
+                    var succeeded = false
+                    
                     mediaEngine.executeFFmpegCommand(
                         command,
                         diagnosticPhase = if (directOutput != null) "join_audio_direct_saf" else "join_audio",
@@ -178,51 +220,62 @@ fun JoinScreen(navController: NavController) {
                                     val percent = AudioMath.progressPercent(state.timeInMilliseconds, totalDurationMs)
                                     progressMsg = if (totalDurationMs > 0L) "Đang xử lý: $percent%" else "Đang xử lý…"
                                 }
-                                is MediaEngine.ExecutionState.Success -> {
-                                    if (directOutput != null) {
-                                        require(FileExportManager.contentLength(context, directOutput.uri) > 0L) {
-                                            "Không tạo được tệp kết quả"
-                                        }
-                                        progressMsg = if (globalFadeSec > 0.0 && !allDurationsKnown) {
-                                            "Nối thành công; đã bỏ qua fade vì không đọc đủ thời lượng nguồn"
-                                        } else {
-                                            "Nối thành công – bấm Lưu để giữ kết quả"
-                                        }
-                                        hasOutput = true
-                                        outputPath = ""
-                                        outputUriText = directOutput.uri.toString()
-                                        outputDisplayName = directOutput.displayName
-                                        outputMimeType = directOutput.mimeType
-                                        outputIsPending = true
-                                        pendingDirectUri = null
-                                    } else {
-                                        val localOutput = requireNotNull(outputFile)
-                                        require(localOutput.isFile && localOutput.length() > 0L) {
-                                            "Không tạo được tệp kết quả"
-                                        }
-                                        progressMsg = if (globalFadeSec > 0.0 && !allDurationsKnown) {
-                                            "Nối thành công; đã bỏ qua fade vì không đọc đủ thời lượng nguồn"
-                                        } else {
-                                            "Nối thành công!"
-                                        }
-                                        hasOutput = true
-                                        outputPath = localOutput.absolutePath
-                                        outputUriText = null
-                                        pendingOutput = null
-                                    }
-                                    isProcessing = false
-                                    Toast.makeText(context, "Nối file thành công!", Toast.LENGTH_SHORT).show()
-                                }
-                                is MediaEngine.ExecutionState.Error -> {
-                                    pendingOutput?.delete()
-                                    pendingDirectUri?.let { FileExportManager.discardPendingDefaultOutput(context, it) }
-                                    pendingDirectUri = null
-                                    progressMsg = "Không thể nối các tệp đã chọn"
-                                    isProcessing = false
-                                    Toast.makeText(context, "FFmpeg không thể nối một hoặc nhiều tệp", Toast.LENGTH_LONG).show()
-                                }
+                                is MediaEngine.ExecutionState.Success -> succeeded = true
+                                is MediaEngine.ExecutionState.Error -> error("FFmpeg không thể nối một hoặc nhiều tệp")
                             }
                         }
+                    }
+                    require(succeeded) { "Không tạo được tệp kết quả" }
+                    if (directOutput != null) require(FileExportManager.contentLength(context,directOutput.uri)>0L)
+                    else require(requireNotNull(outputFile).isFile && outputFile.length()>0L)
+                    if (mode == JoinAudioMode.COPY) {
+                        withContext(Dispatchers.Main) { progressMsg = "Đang kiểm chứng PCM nối nguyên bản..." }
+                        verifyCopy(requireNotNull(outputFile))
+                    }
+                    if (mode == JoinAudioMode.CROSSFADE) {
+                        withContext(Dispatchers.Main) { progressMsg = "Đang đo đỉnh tín hiệu crossfade..." }
+                        val peak = TruePeakAnalyzer.measure(requireNotNull(outputFile))
+                        require(!TruePeakLimiter.exceedsCeiling(peak,-1.0)) {
+                            "Crossfade vượt trần true peak sau mã hóa; hãy chọn chuyển tiếp Linear hoặc giảm gain nguồn."
+                        }
+                        if (peak.isFinite()) peakDescription = " • ${"%.2f".format(java.util.Locale.US,peak)} dBTP"
+                    }
+                    val outRead = if (directOutput != null) mediaEngine.getSafParameter(directOutput.uri)
+                        ?: error("Không đọc được tệp đầu ra") else requireNotNull(outputFile).absolutePath
+                    val checked = JoinAudioInspector.probe(outRead)
+                    if (totalDurationMs > 0L && checked.durationMs > 0L) {
+                        require(kotlin.math.abs(checked.durationMs-totalDurationMs) <= maxOf(250L, (totalDurationMs*0.001).toLong())) {
+                            "Thời lượng tệp nối không khớp dự kiến"
+                        }
+                    }
+                    if (mode != JoinAudioMode.SETTINGS) {
+                        require(checked.sampleRate == plan.inputRate && checked.layout == plan.outputLayout) {
+                            "Sample rate hoặc bố trí kênh đầu ra không khớp"
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        val detail = when (mode) {
+                            JoinAudioMode.COPY -> "PCM trùng khớp — không mã hóa lại"
+                            JoinAudioMode.CROSSFADE -> "Crossfade ${plan.appliedCrossfadesMs.sum()} ms • ${plan.outputFormat.label}$peakDescription"
+                            else -> "${plan.outputFormat.label} • ${checked.sampleRate} Hz • ${checked.layout}"
+                        }
+                        progressMsg = "Nối thành công • $detail" +
+                            if (globalFadeSec > 0.0 && !allDurationsKnown) " (bỏ qua fade vì thiếu thời lượng)" else ""
+                        hasOutput = true
+                        if (directOutput != null) {
+                            outputPath = ""
+                            outputUriText = directOutput.uri.toString()
+                            outputDisplayName = directOutput.displayName
+                            outputMimeType = directOutput.mimeType
+                            outputIsPending = true
+                            pendingDirectUri = null
+                        } else {
+                            outputPath = requireNotNull(outputFile).absolutePath
+                            outputUriText = null
+                            pendingOutput = null
+                        }
+                        isProcessing = false
+                        Toast.makeText(context,"Nối file thành công!",Toast.LENGTH_SHORT).show()
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     pendingOutput?.delete()
@@ -242,6 +295,10 @@ fun JoinScreen(navController: NavController) {
                         isProcessing = false
                         Toast.makeText(context, progressMsg, Toast.LENGTH_LONG).show()
                     }
+                } finally {
+                    staged.forEach { it.delete() }
+                    concatList?.delete()
+                    verifyDir?.deleteRecursively()
                 }
             }
         } catch (e: Exception) {
@@ -268,10 +325,12 @@ fun JoinScreen(navController: NavController) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val currentFormatStr = if (SettingsManager.isAudioLossless(context)) {
-                "Gốc/High"
-            } else {
-                "${SettingsManager.getAudioFormatExt(context).uppercase()} ${SettingsManager.getAudioBitrateArg(context).replace("-b:a ", "")}"
+            val mode = JoinAudioMode.entries[joinModeIndex]
+            val currentFormatStr = when (mode) {
+                JoinAudioMode.COPY -> "PCM/FLAC nguyên bản (chỉ khi tương thích)"
+                JoinAudioMode.LOSSLESS -> "Tự chọn độ sâu bit theo nguồn"
+                JoinAudioMode.CROSSFADE -> "WAV float32 / WAV24 / FLAC24"
+                else -> SettingsManager.getAudioOutputFormat(context).label + " " + SettingsManager.getAudioBitrateArg(context)
             }
 
             Surface(
@@ -285,6 +344,28 @@ fun JoinScreen(navController: NavController) {
                     modifier = Modifier.padding(12.dp),
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                 )
+            }
+
+            if (!isProcessing) {
+                CompactDropdown(label = "Cách nối", values = JoinAudioMode.entries.map { it.label },
+                    selectedIndex = joinModeIndex, onSelected = { joinModeIndex = it; clearResultState() },
+                    modifier = Modifier.fillMaxWidth())
+                if (mode == JoinAudioMode.CROSSFADE) {
+                    AccessibleSliderColumn(label = "Crossfade: ${"%.1f".format(java.util.Locale.US,crossfadeSeconds)} giây",
+                        value = crossfadeSeconds, valueRange = 0.1f..10f,
+                        onValueChange = { crossfadeSeconds = it; clearResultState() })
+                    CompactDropdown(label = "Dạng chuyển tiếp", values = JoinFadeCurve.entries.map { it.label },
+                        selectedIndex = curveIndex, onSelected = { curveIndex = it; clearResultState() },
+                        modifier = Modifier.fillMaxWidth())
+                    Text("Hai đoạn chồng lên nhau nên tổng thời lượng giảm. Giới hạn fade theo độ dài từng tệp; kiểm tra trần −1 dBTP.",
+                        style = MaterialTheme.typography.bodySmall)
+                } else if (mode == JoinAudioMode.COPY) {
+                    Text("Chỉ PCM/FLAC có thông số giống nhau. Dùng bộ nhớ tạm để kiểm chứng PCM; không tự chuyển sang mã hóa lại.",
+                        style = MaterialTheme.typography.bodySmall)
+                } else if (mode == JoinAudioMode.LOSSLESS) {
+                    Text("Giữ sample rate/kênh chung; nếu khác nhau dùng rate cao nhất và stereo cho nguồn mono/stereo. Không áp dụng fade tự động.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
             }
 
             Button(
@@ -410,6 +491,12 @@ fun JoinScreen(navController: NavController) {
                                 mimeType = outputMimeType,
                                 onCommitted = { outputIsPending = false },
                             )
+                            // Pending SAF outputs are intentionally deleted on leaving
+                            // their screen. Analyze only after explicit user commit.
+                            if (!outputIsPending) OutlinedButton(
+                                onClick = { navController.navigate(Route.AudioAnalyzer.forSources(directUri)) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Phân tích kết quả đã lưu") }
                             Spacer(modifier = Modifier.height(16.dp))
                             UnifiedAudioPlayer(
                                 sources = listOf(
@@ -425,6 +512,8 @@ fun JoinScreen(navController: NavController) {
                             Text("Nối xong! File tạm:\n$outputPath", style = MaterialTheme.typography.bodySmall)
                             Spacer(modifier = Modifier.height(8.dp))
                             ResultFileActions(file = File(outputPath))
+                            OutlinedButton(onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(File(outputPath)))) },
+                                modifier = Modifier.fillMaxWidth()) { Text("Phân tích kết quả") }
                             Spacer(modifier = Modifier.height(16.dp))
                             UnifiedAudioPlayer(
                                 sources = listOf(

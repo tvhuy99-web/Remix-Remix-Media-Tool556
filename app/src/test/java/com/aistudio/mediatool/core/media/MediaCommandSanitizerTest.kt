@@ -17,6 +17,25 @@ class MediaCommandSanitizerTest {
     }
 
     @Test
+    fun usesActualSourceRateForPitchAt48And96kHz() {
+        for (rate in listOf(48_000, 96_000)) {
+            val result = MediaCommandSanitizer.sanitize(
+                "-y -i input.wav -af \"asetrate=$rate,aresample=$rate,atempo=1.0\" out.wav",
+            )
+            assertTrue(result.command.contains("aresample=$rate,asetrate=$rate,aresample=$rate"))
+            assertFalse(result.command.contains("aresample=44100"))
+        }
+    }
+
+    @Test
+    fun compensatesVideoPitchUsingActualSourceRate() {
+        val result = MediaCommandSanitizer.sanitize(
+            "-y -i input.mp4 -af \"asetrate=96000,aresample=48000,atempo=2.0\" -c:v copy out.mp4",
+        )
+        assertTrue(result.command.contains("aresample=48000,asetrate=96000,aresample=48000,atempo=0.50000"))
+    }
+
+    @Test
     fun neutralizesHiddenVideoSpeedWhileKeepingPitchCompensation() {
         val result = MediaCommandSanitizer.sanitize(
             "-y -i input.mp4 -af \"asetrate=88200,aresample=44100\" -c:v copy -c:a aac out.mp4",
@@ -27,7 +46,7 @@ class MediaCommandSanitizerTest {
     }
 
     @Test
-    fun removesTimelineOnlyFromUnsupportedFilters() {
+    fun preservesTimelineForUnsupportedFiltersUsingParallelBranches() {
         val result = MediaCommandSanitizer.sanitize(
             "-af \"afftdn=nf=-25:enable='between(t,0,1)',pan=stereo|c0=c0|c1=c1:enable='between(t,0,1)',apulsator=hz=0.2:enable='between(t,0,1)',acompressor=ratio=4:enable='between(t,0,1)',equalizer=f=910:g=4:enable='between(t,0,1)'\" out.wav",
         )
@@ -37,6 +56,12 @@ class MediaCommandSanitizerTest {
         assertFalse(result.command.contains("pan=stereo|c0=c0|c1=c1:enable="))
         assertFalse(result.command.contains("apulsator=hz=0.2:enable="))
         assertFalse(result.command.contains("acompressor=ratio=4:enable="))
+        assertTrue(result.command.contains("-filter_complex"))
+        assertTrue(result.command.contains("aeval=exprs='val(ch)*(1-("))
+        assertTrue(result.command.contains("aeval=exprs='val(ch)*("))
+        assertTrue(result.command.contains("clip((1.0-t)/0.005,0,1)"))
+        assertTrue(result.command.contains("amix=inputs=2:duration=first:dropout_transition=0:normalize=0"))
+        assertTrue("unsupported_timeline_preserved" in result.adjustments)
     }
 
     @Test
@@ -46,6 +71,21 @@ class MediaCommandSanitizerTest {
         )
 
         assertTrue(result.command.contains("afftdn=nr=25.00,afftdn=nf=-40,agate="))
+    }
+
+    @Test
+    fun gatePrefilterUsesTheGateTimeline() {
+        val result = MediaCommandSanitizer.sanitize(
+            "-af \"afftdn=nf=-40,agate=threshold=0.03:enable='between(t,2,3)'\" out.wav",
+        )
+        assertTrue(result.command.contains("afftdn=nf=-40:enable='between(t,2,3)'"))
+        assertTrue("gate_prefilter_timeline_preserved" in result.adjustments)
+    }
+
+    @Test
+    fun timelineEnvelopeMergesTouchingIntervals() {
+        val envelope = MediaCommandSanitizer.wetEnvelope("between(t,0,1)+between(t,1,2)")
+        assertEquals("(1)*(clip((2.0-t)/0.005,0,1))", envelope)
     }
 
     @Test

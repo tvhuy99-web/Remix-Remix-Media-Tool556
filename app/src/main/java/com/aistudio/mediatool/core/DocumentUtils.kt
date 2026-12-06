@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
+import android.os.StatFs
 import android.provider.OpenableColumns
 import java.io.File
 import java.util.Locale
@@ -57,8 +58,35 @@ object DocumentUtils {
             },
         )
         try {
+            val expected = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+                }
+            }.getOrNull()?.takeIf { it >= 0L }
+            val reserve = 128L * 1024L * 1024L
+            fun checkStorage(remaining: Long) {
+                val available = StatFs(context.cacheDir.absolutePath).availableBytes
+                require(available >= reserve && remaining <= available - reserve) {
+                    "Không đủ dung lượng để nhập tệp; cần giữ lại 128 MiB dung lượng dự phòng"
+                }
+            }
+            checkStorage(expected ?: 0L)
             context.contentResolver.openInputStream(uri)?.buffered()?.use { input ->
-                target.outputStream().buffered().use { output -> input.copyTo(output) }
+                target.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var copied = 0L
+                    var nextCheck = 8L * 1024L * 1024L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        copied += count
+                        if (copied >= nextCheck) {
+                            checkStorage((expected?.minus(copied) ?: 0L).coerceAtLeast(0L))
+                            nextCheck = copied + 8L * 1024L * 1024L
+                        }
+                    }
+                }
             } ?: error("Không thể đọc tệp đã chọn")
             require(target.isFile && target.length() > 0L) { "Tệp đã chọn không chứa dữ liệu" }
             return target

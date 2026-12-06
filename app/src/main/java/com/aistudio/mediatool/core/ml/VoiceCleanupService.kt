@@ -11,6 +11,8 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
@@ -41,7 +43,10 @@ class VoiceCleanupService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val taskGate = VoiceCleanupTaskGate()
     private var processingJob: Job? = null
-    private var processor: VoiceCleanupProcessor? = null
+    @Volatile private var processor: VoiceCleanupProcessor? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var workerLease: AiWorkerGate.Lease? = null
+    private var destroyed = false
     private var currentTaskId: String? = null
     private var currentTaskToken: Long? = null
     private var processingWakeLock: PowerManager.WakeLock? = null
@@ -67,6 +72,10 @@ class VoiceCleanupService : Service() {
             DiagnosticLogger.warn(TAG, "duplicate_start_ignored", sessionId = currentTaskId)
             return
         }
+        if (AiWorkerGate.shared.ownsType(VoiceCleanupTask.TYPE)) {
+            stopSelf()
+            return
+        }
         val uri = intent.getStringExtra(EXTRA_URI)?.let(Uri::parse)
         val modelFile = intent.getStringExtra(EXTRA_MODEL_FILE)?.let(::File)
         if (uri == null || modelFile?.isFile != true || modelFile.length() <= 0L) {
@@ -86,6 +95,7 @@ class VoiceCleanupService : Service() {
                 outputGainDb = intent.getFloatExtra(EXTRA_OUTPUT_GAIN_DB, 0f),
                 limiterEnabled = intent.getBooleanExtra(EXTRA_LIMITER_ENABLED, true),
                 limiterCeilingDb = intent.getFloatExtra(EXTRA_LIMITER_CEILING_DB, -1f),
+                detailProtection = VoiceDetailProtection.fromName(intent.getStringExtra(EXTRA_DETAIL_PROTECTION)),
             )
         }.getOrElse { error ->
             failAndStop(error.message ?: "Thiết lập làm sạch giọng không hợp lệ")
@@ -98,6 +108,15 @@ class VoiceCleanupService : Service() {
         }
         currentTaskToken = taskToken
         currentTaskId = UUID.randomUUID().toString()
+        val lease = AiWorkerGate.shared.tryAcquire(VoiceCleanupTask.TYPE, checkNotNull(currentTaskId))
+        if (lease == null) {
+            if (AiWorkerGate.shared.ownsType(VoiceCleanupTask.TYPE)) {
+                releaseTask(taskToken)
+                stopSelf()
+            } else failAndStop("Một tác vụ tách nhạc đang chạy hoặc đang giải phóng RAM", taskToken)
+            return
+        }
+        workerLease = lease
 
         try {
             startAsForeground()
@@ -154,7 +173,7 @@ class VoiceCleanupService : Service() {
                 processor = activeProcessor
                 var lastProgressBucket = -1
                 activeProcessor.cleanup(uri).collect { state ->
-                    if (!taskGate.isCurrent(taskToken)) return@collect
+                    if (!taskGate.isRunning(taskToken)) return@collect
                     _cleanupState.value = state
                     when (state) {
                         is VoiceCleanupState.Progress -> {
@@ -195,7 +214,6 @@ class VoiceCleanupService : Service() {
                                     "elapsed_ms" to SystemClock.elapsedRealtime() - startedAt,
                                 ) + config.diagnosticFields(),
                             )
-                            finishService(taskToken)
                         }
                     }
                 }
@@ -203,10 +221,9 @@ class VoiceCleanupService : Service() {
                 if (taskGate.isRunning(taskToken)) {
                     _errorMsg.value = "Đã hủy làm sạch giọng"
                     saveTask(PersistentTaskStatus.CANCELLED, message = _errorMsg.value)
-                    finishService(taskToken)
                 }
             } catch (error: Throwable) {
-                if (taskGate.isCurrent(taskToken)) {
+                if (taskGate.isRunning(taskToken)) {
                     val message = error.message ?: "Không thể làm sạch giọng"
                     DiagnosticLogger.error(
                         TAG,
@@ -223,13 +240,18 @@ class VoiceCleanupService : Service() {
                     )
                     _errorMsg.value = message
                     saveTask(PersistentTaskStatus.FAILED, message = message)
-                    finishService(taskToken)
                 }
-            } finally {
-                releaseTask(taskToken)
             }
         }
         processingJob = job
+        job.invokeOnCompletion {
+            mainHandler.post {
+                if (workerLease == lease) {
+                    finishService(taskToken)
+                    releaseTask(taskToken)
+                }
+            }
+        }
         job.start()
     }
 
@@ -244,8 +266,7 @@ class VoiceCleanupService : Service() {
         require(durationMs > 0L) { "Tệp đầu vào không có thời lượng hợp lệ" }
         require(durationMs <= MAX_DURATION_MS) { "Tệp dài quá 3 giờ; hãy cắt nhỏ trước khi xử lý" }
 
-        val samples = durationMs * MossFormer2Dsp.SAMPLE_RATE / 1_000L
-        val recommendedStorage = samples * Float.SIZE_BYTES * 2L + STORAGE_RESERVE_BYTES
+        val recommendedStorage = AiPreflightPolicy.voiceStorageBytes(durationMs, MossFormer2Dsp.SAMPLE_RATE)
         val freeBytes = StatFs(cacheDir.absolutePath).availableBytes
         val memoryInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java).getMemoryInfo(memoryInfo)
@@ -265,13 +286,10 @@ class VoiceCleanupService : Service() {
                 "feature_frames" to windowMode.frames,
             ),
         )
-        require(freeBytes >= recommendedStorage) {
-            "Không đủ dung lượng tạm. Cần khoảng ${formatMb(recommendedStorage)}, còn ${formatMb(freeBytes)}"
-        }
-        require(!memoryInfo.lowMemory && memoryInfo.availMem >= windowMode.minimumAvailableRamBytes) {
-            "Chế độ ${windowMode.seconds} giây cần khoảng ${formatMb(windowMode.minimumAvailableRamBytes)} RAM trống. " +
-                "Hãy chọn chế độ ngắn hơn hoặc đóng ứng dụng khác."
-        }
+        AiPreflightPolicy.requireResources(
+            "MossFormer2 ${windowMode.seconds} giây", recommendedStorage, windowMode.minimumAvailableRamBytes, 0L,
+            AiResourceSnapshot(freeBytes, memoryInfo.totalMem, memoryInfo.availMem, memoryInfo.lowMemory),
+        )
         return durationMs
     }
 
@@ -300,10 +318,14 @@ class VoiceCleanupService : Service() {
         val taskToken = currentTaskToken ?: return
         if (!taskGate.beginStop(taskToken)) return
         processor?.cancel()
-        processingJob?.cancel()
         _errorMsg.value = message
         saveTask(status, message = message)
-        finishService(taskToken)
+        processingJob?.cancel()
+        // Release the lease only after the cancelled native worker has completed.
+        if (processingJob == null) {
+            finishService(taskToken)
+            releaseTask(taskToken)
+        }
     }
 
     private fun failAndStop(message: String, taskToken: Long? = currentTaskToken) {
@@ -326,20 +348,26 @@ class VoiceCleanupService : Service() {
         currentTaskId?.let { ProcessExitDiagnostics.finish(this, VoiceCleanupTask.TYPE, it) }
         releaseProcessingWakeLock()
         _isProcessing.value = false
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (!destroyed) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     private fun releaseTask(taskToken: Long) {
         if (!taskGate.finish(taskToken)) return
         processor = null
         processingJob = null
+        workerLease?.let { AiWorkerGate.shared.release(it) }
+        workerLease = null
         currentTaskId = null
         currentTaskToken = null
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         stopProcessing("Android đã hết thời gian cho phép xử lý media nền", PersistentTaskStatus.INTERRUPTED)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun startAsForeground() {
@@ -417,6 +445,7 @@ class VoiceCleanupService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         processor?.cancel()
         processingJob?.cancel()
         releaseProcessingWakeLock()
@@ -451,6 +480,7 @@ class VoiceCleanupService : Service() {
         const val EXTRA_OUTPUT_GAIN_DB = "extra_output_gain_db"
         const val EXTRA_LIMITER_ENABLED = "extra_limiter_enabled"
         const val EXTRA_LIMITER_CEILING_DB = "extra_limiter_ceiling_db"
+        const val EXTRA_DETAIL_PROTECTION = "extra_detail_protection"
         private const val MAX_DURATION_MS = 3L * 60L * 60L * 1_000L
         private const val STORAGE_RESERVE_BYTES = 256L * 1024L * 1024L
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1_000L
@@ -463,6 +493,7 @@ class VoiceCleanupService : Service() {
         val errorMsg: StateFlow<String?> = _errorMsg.asStateFlow()
 
         fun restorePersistedState(context: android.content.Context) {
+            if (AiWorkerGate.shared.ownsType(VoiceCleanupTask.TYPE)) return
             val previous = TaskStateStore.load(context, VoiceCleanupTask.TYPE) ?: return
             when (previous.status) {
                 PersistentTaskStatus.INTERRUPTED -> {
@@ -485,6 +516,7 @@ class VoiceCleanupService : Service() {
         }
 
         fun clearState(context: android.content.Context? = null) {
+            if (AiWorkerGate.shared.ownsType(VoiceCleanupTask.TYPE)) return
             _cleanupState.value = null
             _errorMsg.value = null
             _isProcessing.value = false

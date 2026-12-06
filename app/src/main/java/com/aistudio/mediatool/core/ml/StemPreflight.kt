@@ -17,6 +17,11 @@ object StemPreflight {
     private const val BYTES_PER_SAMPLE = 4L
     private const val BASE_RAM = 900L * 1024L * 1024L
 
+    /** Descriptor-aware path used by non-spatial foreground separation. */
+    fun estimate(durationMs: Long, model: StemModelDescriptor): StemResourceEstimate =
+        estimate(durationMs, model.mode.stemCount, model.deviceRequirements.minimumAvailableRamBytes)
+            .copy(recommendedRamBytes = model.deviceRequirements.minimumAvailableRamBytes)
+
     fun estimate(
         durationMs: Long,
         stemCount: Int,

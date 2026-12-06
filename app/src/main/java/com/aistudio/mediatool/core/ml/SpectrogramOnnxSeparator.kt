@@ -24,7 +24,6 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -144,15 +143,12 @@ class SpectrogramOnnxSeparator(
             val inputRight = FloatArray(chunkFrames)
             val pcmScratch = ByteArray(chunkFrames * bytesPerFrame)
             val inputSpec = FloatArray(contract.inputTensorElements)
-            val maskedSpec = if (contract.outputType == SpectrogramOutputType.COMPLEX_VOCAL_MASK) {
-                FloatArray(contract.inputTensorElements)
-            } else {
-                FloatArray(0)
-            }
-
+            // The input spectrum can safely be masked in place AFTER inference.
+            // Each stem is inverted/written sequentially; only overlap tails are per stem.
+            val rawOutput = FloatArray(contract.outputTensorElements)
             val outputStemCount = contract.outputStemCount
-            val stemLeft = Array(outputStemCount) { FloatArray(chunkFrames) }
-            val stemRight = Array(outputStemCount) { FloatArray(chunkFrames) }
+            val stemLeft = FloatArray(chunkFrames)
+            val stemRight = FloatArray(chunkFrames)
             val prevOverlapLeft = Array(outputStemCount) { FloatArray(overlapFrames) }
             val prevOverlapRight = Array(outputStemCount) { FloatArray(overlapFrames) }
             val stemFiles = when (contract.outputType) {
@@ -200,10 +196,15 @@ class SpectrogramOnnxSeparator(
                         contract.frequencyBins.toLong(),
                         contract.timeFrames.toLong(),
                     )
-                    val streams = stemFiles.map { file ->
-                        DataOutputStream(BufferedOutputStream(FileOutputStream(file), 512 * 1024))
-                    }
+                    val inputBuffer = ByteBuffer.allocateDirect(contract.inputTensorElements * Float.SIZE_BYTES)
+                        .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                    OnnxTensor.createTensor(env, inputBuffer, inputShape).use { tensor ->
+                    val feeds = mapOf(inputName to tensor)
+                    val streams = mutableListOf<DataOutputStream>()
                     try {
+                        stemFiles.forEach { file ->
+                            streams += DataOutputStream(BufferedOutputStream(FileOutputStream(file), 512 * 1024))
+                        }
                         RandomAccessFile(tempRawMix, "r").use { mixInput ->
                             var writtenFrames = 0L
                             for (chunkIndex in 0 until chunkCount) {
@@ -215,15 +216,17 @@ class SpectrogramOnnxSeparator(
 
                                 dsp.forward(inputLeft, inputRight, inputSpec)
 
-                                val rawOutput = OrtSession.RunOptions().use { runOptions ->
+                                inputBuffer.clear()
+                                inputBuffer.put(inputSpec)
+                                inputBuffer.rewind()
+                                OrtSession.RunOptions().use { runOptions ->
                                     activeRunOptions = runOptions
                                     try {
-                                        OnnxTensor.createTensor(env, FloatBuffer.wrap(inputSpec), inputShape).use { tensor ->
-                                            session.run(mapOf(inputName to tensor), runOptions).use { results ->
-                                                val outputTensor = results.get(0) as OnnxTensor
-                                                val buffer = outputTensor.floatBuffer
-                                                FloatArray(buffer.remaining()).also { buffer.get(it) }
-                                            }
+                                        session.run(feeds, runOptions).use { results ->
+                                            val outputTensor = results.get(0) as OnnxTensor
+                                            val buffer = outputTensor.floatBuffer
+                                            require(buffer.remaining() == rawOutput.size) { "Tensor đầu ra ONNX sai kích thước" }
+                                            buffer.get(rawOutput)
                                         }
                                     } finally {
                                         activeRunOptions = null
@@ -232,16 +235,12 @@ class SpectrogramOnnxSeparator(
                                 coroutineContext.ensureActive()
                                 if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
 
-                                when (contract.outputType) {
+                                val inverseSource = when (contract.outputType) {
                                     SpectrogramOutputType.COMPLEX_VOCAL_MASK -> {
-                                        dsp.applyComplexMask(inputSpec, rawOutput, maskedSpec)
-                                        dsp.inverseStem(maskedSpec, 0, stemLeft[0], stemRight[0])
+                                        dsp.applyComplexMask(inputSpec, rawOutput, inputSpec)
+                                        inputSpec
                                     }
-                                    SpectrogramOutputType.DIRECT_STEMS -> {
-                                        for (stem in 0 until outputStemCount) {
-                                            dsp.inverseStem(rawOutput, stem, stemLeft[stem], stemRight[stem])
-                                        }
-                                    }
+                                    SpectrogramOutputType.DIRECT_STEMS -> rawOutput
                                 }
 
                                 val isFirst = chunkIndex == 0
@@ -253,8 +252,9 @@ class SpectrogramOnnxSeparator(
                                 }
 
                                 for (stem in 0 until outputStemCount) {
-                                    val left = stemLeft[stem]
-                                    val right = stemRight[stem]
+                                    dsp.inverseStem(inverseSource, stem, stemLeft, stemRight)
+                                    val left = stemLeft
+                                    val right = stemRight
                                     if (!isFirst && overlapFrames > 0) {
                                         val prevL = prevOverlapLeft[stem]
                                         val prevR = prevOverlapRight[stem]
@@ -297,6 +297,7 @@ class SpectrogramOnnxSeparator(
                         streams.forEach { it.flush() }
                     } finally {
                         streams.forEach { runCatching { it.close() } }
+                    }
                     }
                 }
             }

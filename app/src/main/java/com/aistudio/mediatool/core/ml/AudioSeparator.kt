@@ -558,6 +558,7 @@ class AudioSeparator(
                 val otherOut = if (is4StemMode) DataOutputStream(java.io.BufferedOutputStream(FileOutputStream(tempRawOther), bSize)) else null
 
                 var streamFailure: Throwable? = null
+                var retainedInputTensor: OnnxTensor? = null
                 try {
                     val overlapSize = model.chunking.overlapFrames
                     val stepSize = model.chunking.stepFrames
@@ -630,6 +631,12 @@ class AudioSeparator(
 
                     checkpoint("buffers_ready", 0.12f)
                     logInfo("inference_buffers_ready", memoryFields())
+                    // The existing direct buffer already has a fixed, native-order shape.
+                    // Keep its tensor wrapper for the entire session, closing it before session.close().
+                    val inputTensor = OnnxTensor.createTensor(env, sharedInputBufferDirect, inShape)
+                        .also { retainedInputTensor = it }
+                    val inputMap = mapOf(inputName to inputTensor)
+                    val requestedOutputs = setOf(outputName)
                     var isFirstChunk = true
                     var chunkIndex = 0
 
@@ -722,11 +729,9 @@ class AudioSeparator(
                         }
                         sharedInputBufferDirect.rewind()
 
-                        val inputTensor = OnnxTensor.createTensor(env, sharedInputBufferDirect, inShape)
                         var result: ai.onnxruntime.OrtSession.Result? = null
-                        
+
                         try {
-                            val inputMap = mapOf(inputName to inputTensor)
                             val inferenceStartedAt = SystemClock.elapsedRealtime()
                             val chunkProgress = if (totalFrames > 0L) {
                                 (0.12f + 0.78f * (processedFrames.toFloat() / totalFrames.toFloat()))
@@ -743,7 +748,7 @@ class AudioSeparator(
                                     "frames_to_write" to framesToWrite,
                                 ) + memoryFields(),
                             )
-                            result = session.run(inputMap, setOf(outputName), runOptions)
+                            result = session.run(inputMap, requestedOutputs, runOptions)
                             checkpoint("inference_chunk_${chunkIndex}_complete", chunkProgress)
                             logInfo(
                                 event = "inference_chunk_complete",
@@ -897,16 +902,7 @@ class AudioSeparator(
                                     error = closeError,
                                 )
                             }
-                            runCatching { inputTensor.close() }.onFailure { closeError ->
-                                DiagnosticLogger.warn(
-                                    component = TAG,
-                                    event = "onnx_tensor_close_failed",
-                                    sessionId = taskId,
-                                    fields = mapOf("chunk_index" to chunkIndex),
-                                    error = closeError,
-                                )
-                            }
-                        }
+                         }
 
                         processedFrames += actualFramesRead
                         val progressRatio = if (totalFrames > 0) processedFrames.toFloat() / totalFrames.toFloat() else 1.0f
@@ -929,6 +925,11 @@ class AudioSeparator(
                     throw error
                 } finally {
                     val closeErrors = mutableListOf<Throwable>()
+                    runCatching { retainedInputTensor?.close() }.onFailure { closeError ->
+                        closeErrors += closeError
+                        DiagnosticLogger.warn(component = TAG, event = "onnx_tensor_close_failed",
+                            sessionId = taskId, error = closeError)
+                    }
                     listOf(
                         "input" to inputStream,
                         "vocals" to vocalsOut,

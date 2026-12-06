@@ -21,6 +21,17 @@ internal class MossFormer2OnnxEngine private constructor(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
     private val runOptions = OrtSession.RunOptions()
+    private val outputMask = FloatArray(frames * MossFormer2Dsp.BINS)
+    // Direct input memory is retained for the lifetime of this fixed-shape engine.
+    private val inputTensor = try {
+        OnnxTensor.createTensor(environment, inputBuffer,
+            longArrayOf(1L, frames.toLong(), MossFormer2Dsp.FEATURES.toLong()))
+    } catch (error: Throwable) {
+        runCatching(runOptions::close)
+        throw error
+    }
+    private val feeds = mapOf(inputName to inputTensor)
+    private val requestedOutputs = setOf(outputName)
 
     @Volatile
     private var cancelled = false
@@ -38,12 +49,7 @@ internal class MossFormer2OnnxEngine private constructor(
         inputBuffer.rewind()
 
         return try {
-            OnnxTensor.createTensor(
-                environment,
-                inputBuffer,
-                longArrayOf(1L, frames.toLong(), MossFormer2Dsp.FEATURES.toLong()),
-            ).use { inputTensor ->
-                session.run(mapOf(inputName to inputTensor), setOf(outputName), runOptions).use { result ->
+            session.run(feeds, requestedOutputs, runOptions).use { result ->
                     val output = result.get(0) as? OnnxTensor
                         ?: error("MossFormer2 không trả về tensor float")
                     val shape = (output.info as? TensorInfo)?.shape
@@ -55,22 +61,21 @@ internal class MossFormer2OnnxEngine private constructor(
                     ) { "Shape đầu ra MossFormer2 không đúng: ${shape.joinToString(" x ")}" }
                     val source = output.floatBuffer
                         ?: error("Tensor MossFormer2 không chứa float")
-                    val expected = frames * MossFormer2Dsp.BINS
-                    require(source.remaining() >= expected) { "Tensor MossFormer2 bị thiếu dữ liệu" }
-                    FloatArray(expected).also { mask ->
-                        source.get(mask)
-                        require(mask.all(Float::isFinite)) {
-                            "Mask MossFormer2 chứa giá trị không hữu hạn"
-                        }
+                    require(source.remaining() == outputMask.size) { "Tensor MossFormer2 sai kích thước" }
+                    source.get(outputMask)
+                    require(outputMask.all(Float::isFinite)) {
+                        "Mask MossFormer2 chứa giá trị không hữu hạn"
                     }
+                    // Borrowed until the next process call; the processor consumes it synchronously.
+                    outputMask
                 }
-            }
         } catch (error: Throwable) {
             throw VoiceCleanupCancellation.translate(cancelled, error)
         }
     }
 
     override fun close() {
+        runCatching(inputTensor::close)
         runCatching(runOptions::close)
         runCatching(session::close)
         runCatching(options::close)

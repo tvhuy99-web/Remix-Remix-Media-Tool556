@@ -256,8 +256,9 @@ object StemModelRegistry {
         allowedAccelerators = setOf(OnnxAcceleration.CPU),
         deviceRequirements = DeviceRequirements(
             minimumTotalRamBytes = 4L * GIB,
-            minimumAvailableRamBytes = 1_200L * MIB,
-            userFacingSummary = "Cần thiết bị 4 GB RAM và khoảng 1,2 GB RAM trống.",
+            // Preserve the previous runtime preflight floor until measured SCNet peak RSS supports lowering it.
+            minimumAvailableRamBytes = 1_600L * MIB,
+            userFacingSummary = "Cần thiết bị 4 GB RAM và khoảng 1.600 MiB RAM trống.",
         ),
         licenseName = "MIT",
         projectUrl = "https://huggingface.co/Healthykid/scnet-small-onnx",

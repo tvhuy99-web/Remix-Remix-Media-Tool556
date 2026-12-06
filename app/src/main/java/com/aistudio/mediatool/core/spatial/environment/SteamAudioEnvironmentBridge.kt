@@ -136,7 +136,9 @@ class SteamAudioEnvironmentBridge private constructor(
         return lifetime.read {
             val h = handleRef.get()
             if (h == 0L) return false
-            return nativeSetSofaHrtf(h, HrtfSelection.environmentPath(sofaFilePath))
+            return HrtfSelection.withPinned(sofaFilePath) {
+                nativeSetSofaHrtf(h, sofaFilePath.takeIf { HrtfSelection.isFile(it) })
+            }
         }
     }
 
@@ -437,8 +439,11 @@ class SteamAudioEnvironmentBridge private constructor(
         ): SteamAudioEnvironmentBridge? {
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
-            val handle = MediaResourceManager.createNativeSession {
-                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, HrtfSelection.environmentPath(sofaPath), lazyMusicSlots)
+            val handle = HrtfSelection.withPinned(sofaPath) {
+                MediaResourceManager.createNativeSession {
+                    bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec,
+                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots)
+                }
             }
             if (handle == 0L) return null
             bridge.handleRef.set(handle)

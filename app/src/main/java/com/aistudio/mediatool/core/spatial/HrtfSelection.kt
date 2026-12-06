@@ -1,6 +1,7 @@
 package com.aistudio.mediatool.core.spatial
 
 import java.io.File
+import com.aistudio.mediatool.core.MediaCachePins
 
 /**
  * Persisted selection: null = original engine default; token = explicit
@@ -23,6 +24,17 @@ internal object HrtfSelection {
                 "Dữ liệu HRTF đã thay đổi. Hãy nhập lại SOFA trong thư viện."
             }
         }
+    }
+
+    /** Hold a short-lived pin for native file admission/render, including
+     * an export that captured a selection before the UI changed it. */
+    fun <T> withPinned(value: String?, action: () -> T): T {
+        val file = value?.takeIf { isFile(it) }?.let(::File)
+        file?.let(MediaCachePins::pin)
+        try {
+            requireUsable(value)
+            return action()
+        } finally { file?.let(MediaCachePins::unpin) }
     }
 
     fun environmentPath(value: String?): String? {

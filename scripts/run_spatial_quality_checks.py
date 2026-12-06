@@ -18,6 +18,7 @@ CLASSES = {
     "HrtfTrialNativeTest": 1,
     "HrtfEngineIntegrationTest": 2,
     "HrtfProfileStoreTest": 2,
+    "HrtfLibraryDeletionTest": 2,
     "SteamAudioQualityTest": 3,
     "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,

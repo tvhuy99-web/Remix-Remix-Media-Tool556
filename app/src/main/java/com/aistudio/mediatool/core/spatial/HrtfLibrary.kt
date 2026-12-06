@@ -1,6 +1,7 @@
 package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
+import com.aistudio.mediatool.core.MediaCachePins
 import android.net.Uri
 import android.system.Os
 import android.util.AtomicFile
@@ -39,9 +40,13 @@ internal data class HrtfLibraryEntry(
  * normalized, truncated or rewritten. Existing paths are immutable, including
  * after the user selects another HRTF. No automatic deletion of referenced files.
  */
-internal class HrtfLibrary(context: Context) {
+internal class HrtfLibrary(
+    context: Context,
+    private val dir: File = File(context.applicationContext.filesDir, "hrtf_library_v1"),
+    private val profiles: HrtfProfileStore = HrtfProfileStore(context),
+    private val activePath: () -> String? = { SoundstagePreferences.load(context.applicationContext).customSofaPath },
+) {
     private val app = context.applicationContext
-    private val dir = File(app.filesDir, "hrtf_library_v1")
     private companion object {
         val mutex = Mutex()
         const val MAX_LIBRARY_BYTES = 512L * 1024 * 1024
@@ -179,17 +184,27 @@ internal class HrtfLibrary(context: Context) {
         }
 
     /**
-     * Explicit manual removal of an unreferenced library entry. Callers must
-     * ensure the entry is neither currently active nor referenced by any profile.
+     * Fail closed on unreadable profiles. Hold their storage lock across the
+     * check and deletion, so a concurrent save cannot create a dangling reference.
+     * Never acquire the library lock from inside the profile-store lock.
      */
-    suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun delete(id: String, currentPath: String? = null): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
             require(SofaFileChecks.isId(id))
             prepareDir()
             val data = dataFile(id)
-            val removed = !data.exists() || data.delete()
-            recordFile(id).delete()
-            removed
+            profiles.withSnapshot { snapshot ->
+                require(snapshot.profiles.none { id == it.referenceId || id == it.finalistId }) {
+                    "Không thể xóa HRTF còn được hồ sơ tham chiếu."
+                }
+                require(listOf(currentPath, activePath()).none { path ->
+                    HrtfSelection.isFile(path) && File(checkNotNull(path)).canonicalFile == data.canonicalFile
+                }) { "Không thể xóa HRTF đang được chọn." }
+                check(!MediaCachePins.isPinned(data)) { "HRTF đang được engine sử dụng." }
+                check(!data.exists() || MediaCachePins.deleteIfUnpinned(data)) { "Không thể xóa tệp SOFA." }
+                recordFile(id).delete()
+                true
+            }
         }
     }
 

@@ -24,13 +24,12 @@ object RealtimeSpatialBridge {
         loadResult.getOrThrow()
         val selected = if (brirPath.isNullOrEmpty()) sofaPath else null
         if (!brirPath.isNullOrEmpty()) require(File(brirPath).isFile) { "Không tìm thấy BRIR đã chọn." }
-        HrtfSelection.requireUsable(selected)
-        val handle = MediaResourceManager.createNativeSession { nativeCreateSession(
+        val handle = HrtfSelection.withPinned(selected) { MediaResourceManager.createNativeSession { nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             brirPath = brirPath.orEmpty(),
             sofaPath = selected.orEmpty(),
-        ) }
+        ) } }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
         val session = RealtimeSpatialSessionHandle(handle)
         if (!brirPath.isNullOrEmpty() && !session.isBrirLoaded()) {
@@ -51,13 +50,12 @@ object RealtimeSpatialBridge {
         sofaPath: String? = null,
     ): MultiSpatialSessionHandle {
         loadResult.getOrThrow()
-        HrtfSelection.requireUsable(sofaPath)
-        val handle = MediaResourceManager.createNativeSession { nativeCreateMultiSession(
+        val handle = HrtfSelection.withPinned(sofaPath) { MediaResourceManager.createNativeSession { nativeCreateMultiSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
             frameSize = frameSize.coerceIn(128, 2_048),
             numObjects = numObjects.coerceIn(1, 6),
             sofaPath = sofaPath.orEmpty(),
-        ) }
+        ) } }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D Đa lớp" }
         val session = MultiSpatialSessionHandle(handle)
         if (sofaPath != null && !session.isSofaLoaded()) {
@@ -96,8 +94,7 @@ object RealtimeSpatialBridge {
         if (v.mode == SoundstageMode.BRIR_ROOM || !brirPath.isNullOrEmpty()) {
             require(!brirPath.isNullOrEmpty() && File(brirPath).isFile) { "Không tìm thấy BRIR đã chọn; không xuất bằng engine khác." }
         }
-        HrtfSelection.requireUsable(if (brirPath.isNullOrEmpty()) v.customSofaPath else null)
-        val ok = nativeRenderFile(
+        val ok = HrtfSelection.withPinned(if (brirPath.isNullOrEmpty()) v.customSofaPath else null) { nativeRenderFile(
             inputPath = inputPcm.absolutePath,
             outputPath = outputPcm.absolutePath,
             brirPath = brirPath.orEmpty(),
@@ -129,7 +126,7 @@ object RealtimeSpatialBridge {
             eqGains = eq.bands.map { it.gainDb }.toFloatArray(),
             eqQs = eq.bands.map { it.q }.toFloatArray(),
             flushTail = flushTail,
-        )
+        ) }
         if (!ok || !outputPcm.isFile || outputPcm.length() == 0L || outputPcm.length() % 8L != 0L) {
             outputPcm.delete()
             error("Không thể render Không gian 3D ra tệp")
@@ -176,8 +173,7 @@ object RealtimeSpatialBridge {
         val v = config.normalized()
         val normPoses = poses.map { it.normalized() }
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
-        HrtfSelection.requireUsable(v.customSofaPath)
-        val ok = nativeRenderMultiFiles(
+        val ok = HrtfSelection.withPinned(v.customSofaPath) { nativeRenderMultiFiles(
             inputPaths = inputPcmFiles.map { it.absolutePath }.toTypedArray(),
             outputPath = outputPcm.absolutePath,
             sofaPath = v.customSofaPath.orEmpty(),
@@ -210,7 +206,7 @@ object RealtimeSpatialBridge {
             eqGains = eq.bands.map { it.gainDb }.toFloatArray(),
             eqQs = eq.bands.map { it.q }.toFloatArray(),
             flushTail = flushTail,
-        )
+        ) }
         if (!ok || !outputPcm.isFile || outputPcm.length() == 0L || outputPcm.length() % 8L != 0L) {
             outputPcm.delete()
             error("Không thể render Không gian 3D Đa lớp ra tệp")

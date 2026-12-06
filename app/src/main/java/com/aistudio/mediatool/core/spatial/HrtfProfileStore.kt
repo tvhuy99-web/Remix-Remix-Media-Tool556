@@ -81,15 +81,25 @@ internal data class HrtfProfileSnapshot(val profiles: List<HrtfProfile> = emptyL
  * that a native HRTF has loaded. A profile stores content IDs, never mutable paths.
  * Deleting a profile never deletes SOFA or modifies the actual DSP configuration.
  */
-internal class HrtfProfileStore internal constructor(private val file: File) {
-    constructor(context: Context) : this(File(context.applicationContext.noBackupFilesDir, "hrtf_profiles_v1.json"))
+internal class HrtfProfileStore internal constructor(
+    private val file: File,
+    private val sofaDirectory: File? = null,
+) {
+    constructor(context: Context) : this(
+        File(context.applicationContext.noBackupFilesDir, "hrtf_profiles_v1.json"),
+        File(context.applicationContext.filesDir, "hrtf_library_v1"),
+    )
     private companion object {
         val mutex = Mutex()
         const val MAX_PROFILES = 64
         const val MAX_BYTES = 256 * 1024
     }
 
-    suspend fun load(): HrtfProfileSnapshot = withContext(Dispatchers.IO) { mutex.withLock { read() } }
+    suspend fun load(): HrtfProfileSnapshot = withSnapshot { it }
+
+    /** A read/check/action transaction used by the library's deletion guard. */
+    internal suspend fun <T> withSnapshot(action: (HrtfProfileSnapshot) -> T): T =
+        withContext(Dispatchers.IO) { mutex.withLock { action(read()) } }
 
     suspend fun save(profile: HrtfProfile, replacing: Boolean = false, select: Boolean = false): HrtfProfileSnapshot =
         change { state ->
@@ -100,6 +110,15 @@ internal class HrtfProfileStore internal constructor(private val file: File) {
             val sameDraft = existing?.copy(name = profile.name) == profile
             require(if (replacing) exists else !exists || sameDraft) { "Hồ sơ đã thay đổi. Hãy mở lại danh sách." }
             require(exists || state.profiles.size < MAX_PROFILES) { "Đã đạt giới hạn 64 hồ sơ." }
+            // The deletion guard holds this same mutex. Validate both references
+            // before writing, including a challenger that was not recommended.
+            sofaDirectory?.let { dir ->
+                listOfNotNull(profile.referenceId, profile.finalistId).distinct().forEach { id ->
+                    val sofa = File(dir, "$id.sofa")
+                    require(sofa.isFile) { "SOFA không còn khả dụng; hãy hiệu chuẩn lại." }
+                    HrtfSelection.requireUsable(sofa.absolutePath)
+                }
+            }
             // Recalibration does not silently change the current selection.
             state.copy(profiles = (state.profiles.filterNot { it.id == profile.id } + profile)
                 .sortedByDescending { it.calibratedAt },

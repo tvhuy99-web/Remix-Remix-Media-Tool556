@@ -73,6 +73,7 @@ internal fun HrtfLibraryDialog(
     val lifecycleOwner = LocalLifecycleOwner.current
     var entries by remember { mutableStateOf<List<HrtfLibraryEntry>>(emptyList()) }
     var referencedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var referencesReadable by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("Đang đọc thư viện HRTF…") }
     var showCatalog by remember { mutableStateOf(false) }
@@ -90,10 +91,12 @@ internal fun HrtfLibraryDialog(
 
     suspend fun refreshState() {
         entries = library.list()
-        val snap = runCatching { profileStore.load() }.getOrNull()
-        referencedIds = snap?.profiles.orEmpty()
+        referencesReadable = false
+        val snap = profileStore.load()
+        referencedIds = snap.profiles
             .flatMap { listOfNotNull(it.sofaId, it.referenceId, it.finalistId) }
             .toSet()
+        referencesReadable = true
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -373,7 +376,7 @@ internal fun HrtfLibraryDialog(
     }
 
     details?.let { entry ->
-        val inUse = entry.path == currentPath || entry.id in referencedIds
+        val inUse = !referencesReadable || entry.path == currentPath || entry.id in referencedIds
         AlertDialog(
             onDismissRequest = { details = null },
             title = { Text(entry.name) },
@@ -420,10 +423,8 @@ internal fun HrtfLibraryDialog(
                     val target = entry
                     confirmDelete = null
                     perform("Đang xóa tệp SOFA…") {
-                        check(target.path != currentPath && target.id !in referencedIds) {
-                            "Không thể xóa HRTF đang dùng hoặc còn hồ sơ tham chiếu."
-                        }
-                        library.delete(target.id)
+                        check(referencesReadable) { "Không đọc được hồ sơ HRTF; không xóa tệp." }
+                        check(library.delete(target.id, currentPath)) { "Không thể xóa tệp SOFA." }
                         status = "Đã xóa ${target.name} khỏi thư viện."
                     }
                 }) { Text("Xóa", color = MaterialTheme.colorScheme.error) }

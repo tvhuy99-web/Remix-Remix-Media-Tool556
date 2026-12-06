@@ -2,6 +2,7 @@ package com.aistudio.mediatool.core.spatial
 
 import android.content.Context
 import com.aistudio.mediatool.core.MediaResourceManager
+import com.aistudio.mediatool.core.MediaCachePins
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -89,8 +90,11 @@ internal class HrtfTrialEngine(context: Context) {
     private suspend fun renderRaw(candidateId: String?, specs: List<HrtfTrialSpec>): List<FloatArray> {
         // Verify before taking the offline lease: revalidation can itself acquire it.
         val file = candidateId?.let { File(library.verifyForUse(it).path) }
-        val lease = MediaResourceManager.acquireOffline(app, "hrtf_trial_render")
+        file?.let(MediaCachePins::pin)
         try {
+            HrtfSelection.requireUsable(file?.absolutePath)
+            val lease = MediaResourceManager.acquireOffline(app, "hrtf_trial_render")
+            try {
             val info = MediaResourceManager.memory(app)
             val margin = maxOf(128L * 1024 * 1024, (file?.length() ?: 0L) * 8) +
                 specs.size * 3L * 1024 * 1024
@@ -99,6 +103,7 @@ internal class HrtfTrialEngine(context: Context) {
             }
             val coroutine = currentCoroutineContext()
             return HrtfTrialNative.renderBatch(file, specs) { coroutine.ensureActive() }
-        } finally { lease.close() }
+            } finally { lease.close() }
+        } finally { file?.let(MediaCachePins::unpin) }
     }
 }

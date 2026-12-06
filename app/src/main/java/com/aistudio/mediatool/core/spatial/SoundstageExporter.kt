@@ -429,6 +429,8 @@ class SoundstageExporter(
                     require(fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         "Không xác định được định dạng PCM của nguồn; không tự suy đoán số kênh hoặc tần số lấy mẫu."
                     }
+                    SpatialInputFormat.requireKnownLayout(fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_MASK)) fmt.getInteger(MediaFormat.KEY_CHANNEL_MASK) else null)
                     return SpatialInputFormat(
                         sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
                         channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),

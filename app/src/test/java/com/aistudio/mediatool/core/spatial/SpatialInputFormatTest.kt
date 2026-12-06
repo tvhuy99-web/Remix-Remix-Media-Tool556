@@ -20,6 +20,18 @@ class SpatialInputFormatTest {
         assertEquals("-af \"pan=stereo|c0=c0|c1=c0\" -ac 2 -ar 44100", format.ffmpegDecodeArgs())
     }
 
+    @Test fun onlyKnownSurroundMasksAreAccepted() {
+        SpatialInputFormat.requireKnownLayout(6, 0xFC)
+        SpatialInputFormat.requireKnownLayout(6, 0x183C)
+        SpatialInputFormat.requireKnownLayout(8, 0x18FC)
+        for ((channels, mask) in listOf(6 to null, 8 to null, 6 to 0x18FC, 8 to 0xFC)) {
+            try {
+                SpatialInputFormat.requireKnownLayout(channels, mask)
+                fail("Unexpected layout accepted")
+            } catch (_: IllegalArgumentException) {}
+        }
+    }
+
     @Test fun unsupportedFormatIsRejected() {
         for (channels in listOf(0, 3, 4, 5, 7, 9)) {
             assertFalse(SpatialInputFormat.supports(channels, 48_000))

@@ -258,6 +258,29 @@ fun SpatialSoundstageScreen(
     LaunchedEffect(sourceUriText) {
         val uri = sourceUri ?: return@LaunchedEffect
         if (vm.lastPreparedUriText != sourceUriText) {
+            val layoutError = withContext(Dispatchers.IO) {
+                runCatching {
+                    val extractor = android.media.MediaExtractor()
+                    try {
+                        extractor.setDataSource(context, uri, null)
+                        for (index in 0 until extractor.trackCount) {
+                            val format = extractor.getTrackFormat(index)
+                            if (format.getString(android.media.MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                                val channels = format.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                                val mask = if (format.containsKey(android.media.MediaFormat.KEY_CHANNEL_MASK))
+                                    format.getInteger(android.media.MediaFormat.KEY_CHANNEL_MASK) else null
+                                com.aistudio.mediatool.core.spatial.SpatialInputFormat.requireKnownLayout(channels, mask)
+                            }
+                        }
+                    } finally { extractor.release() }
+                }.exceptionOrNull()
+            }
+            if (layoutError != null) {
+                player.stop()
+                player.clearMediaItems()
+                Toast.makeText(context, layoutError.message ?: "Không xác minh được sơ đồ kênh âm thanh.", Toast.LENGTH_LONG).show()
+                return@LaunchedEffect
+            }
             vm.lastPreparedUriText = sourceUriText
             player.setMediaItem(MediaItem.fromUri(uri))
             player.prepare()
@@ -278,7 +301,12 @@ fun SpatialSoundstageScreen(
     }
 
     LaunchedEffect(config.playbackSpeed, config.pitchSemitones) {
-        player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
+        try {
+            player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
+        } catch (error: Exception) {
+            player.pause()
+            Toast.makeText(context, "Thiết bị không áp dụng được tốc độ hoặc cao độ đã chọn.", Toast.LENGTH_LONG).show()
+        }
     }
 
     suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource) {

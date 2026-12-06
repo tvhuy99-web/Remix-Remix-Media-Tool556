@@ -19,6 +19,17 @@ internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int) {
     }
 
     companion object {
+        // Android position masks: FL/FR/FC/LFE/BL/BR = 0xFC,
+        // FL/FR/FC/LFE/SL/SR = 0x183C; 7.1 = both pairs.
+        // The renderer expects the Android ascending-position order.
+        fun requireKnownLayout(channels: Int, mask: Int?) {
+            if (channels == 6) require(mask == 0xFC || mask == 0x183C) {
+                "Không xác định được sơ đồ 5.1 (Side/Back); hãy chuyển nguồn sang sơ đồ kênh chuẩn."
+            }
+            if (channels == 8) require(mask == 0x18FC) {
+                "Không xác định được sơ đồ 7.1 chuẩn; hãy chuyển nguồn sang sơ đồ kênh chuẩn."
+            }
+        }
         fun supports(channels: Int, sampleRate: Int): Boolean =
             sampleRate in 8_000..192_000 && (channels == 1 || channels == 2 || channels == 6 || channels == 8)
     }

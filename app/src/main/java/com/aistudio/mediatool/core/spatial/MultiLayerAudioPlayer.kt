@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -243,6 +244,7 @@ class MultiLayerAudioPlayer(
 
         val decodeTaskId = "soundstage_decode_${System.currentTimeMillis()}"
         MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp lớp âm thanh 3D")
+        var committedLoad = false
         try {
             val workDir = File(context.cacheDir, "soundstage_multilayer_${System.currentTimeMillis()}")
                 .apply { mkdirs() }
@@ -276,8 +278,15 @@ class MultiLayerAudioPlayer(
             totalFrames = minFrames
             _positionMs.value = 0L
             _durationMs.value = minFrames * 1_000L / SAMPLE_RATE
+            committedLoad = true
             true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            onInitError?.invoke(error.message ?: "Không thể nạp lớp âm thanh")
+            false
         } finally {
+            if (!committedLoad) cleanupCache()
             MediaProcessingForegroundController.release(context, decodeTaskId, "decode_finished")
         }
     }
@@ -300,6 +309,9 @@ class MultiLayerAudioPlayer(
 
         val decodeTaskId = "soundstage_speakers_${System.currentTimeMillis()}"
         MediaProcessingForegroundController.acquire(context, decodeTaskId, "Đang nạp loa cho Phòng 3D")
+        val newPcm = mutableListOf<File>()
+        val previousCache = cacheDir
+        var committedLoad = false
         try {
             val existingById = loadedTracks.associateBy { it.speakerId }
             val workDir = cacheDir?.takeIf { it.isDirectory }
@@ -317,7 +329,9 @@ class MultiLayerAudioPlayer(
                 }
                 val uri = Uri.parse(slot.sourceUriText)
                 val localRaw = File(workDir, "src_${slot.id}.bin")
-                val pcm = File(workDir, "spk_${index}_${slot.id}.f32")
+                // Stage replacements separately; a failed decode must not overwrite an active cache file.
+                val pcm = File(workDir, "spk_${index}_${slot.id}_${java.util.UUID.randomUUID()}.f32")
+                newPcm += pcm
                 try {
                     val copied = runCatching {
                         SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.uriBytes(context, uri) ?: 0L, "sao chép tệp loa")
@@ -369,8 +383,18 @@ class MultiLayerAudioPlayer(
             customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
             _positionMs.value = 0L
             _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+            committedLoad = true
             true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            onInitError?.invoke(error.message ?: "Không thể nạp loa")
+            false
         } finally {
+            if (!committedLoad) {
+                newPcm.forEach { it.delete() }
+                if (previousCache == null && loadedTracks.isEmpty()) cleanupCache()
+            }
             MediaProcessingForegroundController.release(context, decodeTaskId, "speakers_decode_finished")
         }
     }

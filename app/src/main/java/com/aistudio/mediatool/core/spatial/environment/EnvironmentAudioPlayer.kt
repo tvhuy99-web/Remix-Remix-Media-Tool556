@@ -657,7 +657,9 @@ class EnvironmentAudioPlayer(
         }
         if (copied.isFailure) {
             runCatching { srcCopy.delete() }
-            return@withLock Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
+            val error = copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp")
+            if (error is CancellationException) throw error
+            return@withLock Result.failure(error)
         }
         try {
         addDeviceInternal(
@@ -700,6 +702,9 @@ class EnvironmentAudioPlayer(
                 if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.isFile || pcmFile.length() < 4L) {
                     error("Không giải mã được tệp âm thanh")
                 }
+            } catch (error: Throwable) {
+                pcmFile.delete()
+                throw error
             } finally {
                 if (deleteSourceAfterDecode) {
                     runCatching { File(sourcePath).delete() }
@@ -775,7 +780,9 @@ class EnvironmentAudioPlayer(
         }
         if (copied.isFailure) {
             runCatching { srcCopy.delete() }
-            return@withLock Result.failure(copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp"))
+            val error = copied.exceptionOrNull() ?: IllegalStateException("Không mở được tệp")
+            if (error is CancellationException) throw error
+            return@withLock Result.failure(error)
         }
 
         try {
@@ -803,6 +810,10 @@ class EnvironmentAudioPlayer(
                     runCatching { pcmFileR.delete() }
                     error("Không tách được 2 kênh Stereo từ tệp âm thanh")
                 }
+            } catch (error: Throwable) {
+                pcmFileL.delete()
+                pcmFileR.delete()
+                throw error
             } finally {
                 runCatching { srcCopy.delete() }
             }

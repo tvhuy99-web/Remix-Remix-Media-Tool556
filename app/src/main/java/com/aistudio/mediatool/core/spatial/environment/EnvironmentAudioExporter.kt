@@ -60,7 +60,7 @@ object EnvironmentAudioExporter {
             val playingUnmuted = unmuted.filter { it.isPlaying }
             val candidates = if (playingUnmuted.isNotEmpty()) playingUnmuted else unmuted
             val anySolo = candidates.any { it.solo }
-            val audible = if (anySolo) candidates.filter { it.solo } else candidates
+            val audible = (if (anySolo) candidates.filter { it.solo } else candidates).sortedBy { it.slotIndex }
             if (audible.isEmpty()) {
                 error("Không có loa nào để lưu.")
             }
@@ -71,7 +71,7 @@ object EnvironmentAudioExporter {
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
                 frameSize = FRAME_SIZE,
-                maxSources = EnvironmentAudioPlayer.MAX_DEVICES,
+                maxSources = audible.size, // Same quality, compact indices for sources actually exported.
                 maxOrder = 2,
                 maxDurationSec = 4.0f,
                 sofaPath = sofaHrtfPath,
@@ -86,8 +86,8 @@ object EnvironmentAudioExporter {
             val defaultBaseName = preset.name.ifBlank { "moi_truong_3d" }
             val encodedFile = File(tempDir, "encoded.$ext")
 
-            val readers = arrayOfNulls<RandomAccessFile>(EnvironmentAudioPlayer.MAX_DEVICES)
-            val cursors = LongArray(EnvironmentAudioPlayer.MAX_DEVICES)
+            val readers = arrayOfNulls<RandomAccessFile>(audible.size)
+            val cursors = LongArray(audible.size)
 
             try {
                 val safePreset = preset.normalized()
@@ -100,10 +100,11 @@ object EnvironmentAudioExporter {
                 val baseConfig = safePreset.toEnvironmentConfig().copy(
                     listener = listenerPose.clampedTo(dims),
                     options = safeOptions,
+                    sources = emptyList(),
                 )
                 headphoneEq?.let { bridge.setHeadphoneEq(it) }
                 check(bridge.applyConfig(baseConfig, runSync = false)) { "Không áp dụng được cấu hình môi trường 3D" }
-                for (i in 0 until EnvironmentAudioPlayer.MAX_DEVICES) {
+                for (i in audible.indices) {
                     bridge.updateSource(
                         EnvironmentSource(
                             index = i,
@@ -116,11 +117,11 @@ object EnvironmentAudioExporter {
                         ),
                     )
                 }
-                for (dev in audible) {
-                    readers[dev.slotIndex] = RandomAccessFile(dev.pcmFile, "r")
+                for ((slot, dev) in audible.withIndex()) {
+                    readers[slot] = RandomAccessFile(dev.pcmFile, "r")
                     bridge.updateSource(
                         EnvironmentSource(
-                            index = dev.slotIndex,
+                            index = slot,
                             label = dev.displayName,
                             x = dev.x,
                             y = dev.y,
@@ -137,8 +138,8 @@ object EnvironmentAudioExporter {
                 bridge.runSimulationSync()
                 currentCoroutineContext().ensureActive()
 
-                val maxRt60 = audible
-                    .mapNotNull { bridge.readSourceTelemetry(it.slotIndex)?.averageRt60Seconds }
+                val maxRt60 = audible.indices
+                    .mapNotNull { bridge.readSourceTelemetry(it)?.averageRt60Seconds }
                     .filter { it.isFinite() && it > 0.05f }
                     .maxOrNull() ?: 1.2f
                 val tailSec = if (safeOptions.enableReflections) (maxRt60 * 1.15f).coerceIn(0.6f, 4.0f) else 0f
@@ -150,7 +151,7 @@ object EnvironmentAudioExporter {
                 var writtenFrames = 0L
                 BufferedOutputStream(FileOutputStream(rawPcm), 65536).use { out ->
 
-                    val planarIn = FloatArray(EnvironmentAudioPlayer.MAX_DEVICES * BLOCK_FRAMES)
+                    val planarIn = FloatArray(audible.size * BLOCK_FRAMES)
                     val stereoOut = FloatArray(BLOCK_FRAMES * 2)
                     val rawReadBytes = ByteArray(BLOCK_FRAMES * 4)
                     val readBuf = ByteBuffer.wrap(rawReadBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -180,8 +181,7 @@ object EnvironmentAudioExporter {
                         val chunk = minOf(BLOCK_FRAMES.toLong(), maxFrames - rendered).toInt()
                         java.util.Arrays.fill(planarIn, 0f)
 
-                        for (dev in audible) {
-                            val slot = dev.slotIndex
+                        for ((slot, dev) in audible.withIndex()) {
                             val reader = readers[slot] ?: continue
                             var written = 0
                             val baseOffset = slot * BLOCK_FRAMES
@@ -208,7 +208,7 @@ object EnvironmentAudioExporter {
                             }
                         }
 
-                        check(bridge.processMultiSourcePlanar(planarIn, EnvironmentAudioPlayer.MAX_DEVICES, stereoOut, BLOCK_FRAMES)) {
+                        check(bridge.processMultiSourcePlanar(planarIn, audible.size, stereoOut, BLOCK_FRAMES)) {
                             "Lỗi render âm thanh môi trường 3D"
                         }
                         writeBlock()

@@ -46,10 +46,26 @@ class SoundstageExporter(
 
     private val activeSessionId = AtomicLong(-1L)
     private val cancelled = AtomicBoolean(false)
+    private val nativeRenderLock = Any()
+    private var nativeRenderActive = false
+
+    private fun cancelOwnedNativeRender() = synchronized(nativeRenderLock) {
+        if (nativeRenderActive) RealtimeSpatialBridge.cancelActiveRender()
+    }
+
+    private fun <T> renderOwned(block: () -> T): T {
+        synchronized(nativeRenderLock) {
+            if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp")
+            nativeRenderActive = true
+        }
+        try { return block() } finally {
+            synchronized(nativeRenderLock) { nativeRenderActive = false }
+        }
+    }
 
     fun cancel() {
         cancelled.set(true)
-        RealtimeSpatialBridge.cancelActiveRender()
+        cancelOwnedNativeRender()
         val id = activeSessionId.getAndSet(-1L)
         if (id >= 0L) FFmpegKit.cancel(id)
     }
@@ -112,17 +128,19 @@ class SoundstageExporter(
                         val decodeJob = async(Dispatchers.IO) { runFfmpeg(decodeCmd) }
                         val renderJob = async(Dispatchers.IO) {
                             try {
-                                RealtimeSpatialBridge.renderFile(
-                                    inputPcm = File(decodePipe),
-                                    outputPcm = renderedPcm,
-                                    config = config,
-                                    brirPath = brirPath,
-                                    inputChannels = decodeChannels,
-                                    sampleRate = 48_000,
-                                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                                    flushTail = !hasVideo,
-                                    isStreamingPipe = true,
-                                )
+                                renderOwned {
+                                    RealtimeSpatialBridge.renderFile(
+                                        inputPcm = File(decodePipe),
+                                        outputPcm = renderedPcm,
+                                        config = config,
+                                        brirPath = brirPath,
+                                        inputChannels = decodeChannels,
+                                        sampleRate = 48_000,
+                                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                                        flushTail = !hasVideo,
+                                        isStreamingPipe = true,
+                                    )
+                                }
                             } catch (err: IllegalStateException) {
                                 if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
                                 throw err
@@ -130,7 +148,7 @@ class SoundstageExporter(
                         }
                         val decodeResult = decodeJob.await()
                         if (!ReturnCode.isSuccess(decodeResult)) {
-                            RealtimeSpatialBridge.cancelActiveRender()
+                            cancelOwnedNativeRender()
                             renderJob.cancel()
                             error("Không thể giải mã tệp nguồn")
                         }
@@ -152,16 +170,18 @@ class SoundstageExporter(
                 emit(ExportState.Progress(0.45f))
                 MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
                 try {
-                    RealtimeSpatialBridge.renderFile(
-                        inputPcm = decodedPcm,
-                        outputPcm = renderedPcm,
-                        config = config,
-                        brirPath = brirPath,
-                        inputChannels = decodeChannels,
-                        sampleRate = 48_000,
-                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                        flushTail = !hasVideo,
-                    )
+                    renderOwned {
+                        RealtimeSpatialBridge.renderFile(
+                            inputPcm = decodedPcm,
+                            outputPcm = renderedPcm,
+                            config = config,
+                            brirPath = brirPath,
+                            inputChannels = decodeChannels,
+                            sampleRate = 48_000,
+                            frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                            flushTail = !hasVideo,
+                        )
+                    }
                 } catch (err: IllegalStateException) {
                     if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
                     throw err
@@ -248,15 +268,17 @@ class SoundstageExporter(
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D đa lớp")
             try {
-                RealtimeSpatialBridge.renderMultiFiles(
-                    inputPcmFiles = renderInputs,
-                    layers = tracks.map { it.layer },
-                    outputPcm = renderedPcm,
-                    config = config,
-                    sampleRate = 48_000,
-                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                    flushTail = !hasVideo,
-                )
+                renderOwned {
+                    RealtimeSpatialBridge.renderMultiFiles(
+                        inputPcmFiles = renderInputs,
+                        layers = tracks.map { it.layer },
+                        outputPcm = renderedPcm,
+                        config = config,
+                        sampleRate = 48_000,
+                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                        flushTail = !hasVideo,
+                    )
+                }
             } catch (err: IllegalStateException) {
                 if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
                 throw err
@@ -326,15 +348,17 @@ class SoundstageExporter(
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Phòng nhiều loa 3D")
             try {
-                RealtimeSpatialBridge.renderCustomObjects(
-                    inputPcmFiles = renderInputs,
-                    poses = safePoses,
-                    outputPcm = renderedPcm,
-                    config = config,
-                    sampleRate = 48_000,
-                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
-                    flushTail = true,
-                )
+                renderOwned {
+                    RealtimeSpatialBridge.renderCustomObjects(
+                        inputPcmFiles = renderInputs,
+                        poses = safePoses,
+                        outputPcm = renderedPcm,
+                        config = config,
+                        sampleRate = 48_000,
+                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
+                        flushTail = true,
+                    )
+                }
             } catch (err: IllegalStateException) {
                 if (cancelled.get()) throw CancellationException("Đã hủy xuất tệp", err)
                 throw err

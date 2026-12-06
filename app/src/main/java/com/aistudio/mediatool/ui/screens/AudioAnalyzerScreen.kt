@@ -102,14 +102,15 @@ internal fun AudioAnalyzerScreen(onNavigateBack: () -> Unit, vm: AudioAnalysisVi
             }
             if (state.busy) {
                 val progress=state.progress
-                if (progress?.fraction != null) LinearProgressIndicator(progress={progress.fraction},modifier=Modifier.fillMaxWidth())
+                val fraction = progress?.fraction
+                if (fraction != null) LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth())
                 else LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(progress?.message ?: "Đang xử lý...")
                 OutlinedButton(onClick=vm::cancel,modifier=Modifier.fillMaxWidth()){Text("Dừng")}
             }
             state.message?.let { Text(it,style=MaterialTheme.typography.bodyMedium) }
             if(a!=null) {
-                if(active?.report != null) AnalyzerAudition(active.uri,active.report,gain,state.busy)
+                active?.let { item -> item.report?.let { AnalyzerAudition(item.uri,it,gain,state.busy) } }
                 TabRow(selectedTabIndex=tab) {
                     listOf("Tổng quan","Biểu đồ","So sánh").forEachIndexed { i,name ->
                         Tab(selected=tab==i,onClick={tab=i;if(i!=2)listenSecond=false},text={Text(name)})
@@ -158,6 +159,7 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
                      detailed:Boolean, onDetails:()->Unit) {
     val target=targets[profile]
     val warnings=report.warnings(-1.0)
+    val balance=report.balanceDb
     Text("Kết quả kiểm tra",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
     Text(if(warnings.isEmpty()) "Không phát hiện bất thường theo các tiêu chí đang đo."
         else "${warnings.size} điểm cần lưu ý",color=if(warnings.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
@@ -176,9 +178,9 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
     Metric("Cân bằng trái / phải",when {
         report.source.channels==1 -> "Một kênh (mono)"
         report.silent -> "Không có tín hiệu"
-        report.balanceDb==null -> "Một bên không có tín hiệu"
-        abs(report.balanceDb)<=3.0 -> "Gần cân bằng"
-        report.balanceDb>0 -> "Bên trái lớn hơn"
+        balance==null -> "Một bên không có tín hiệu"
+        abs(balance)<=3.0 -> "Gần cân bằng"
+        balance>0 -> "Bên trái lớn hơn"
         else -> "Bên phải lớn hơn"
     },report.balanceDb?.let{number(abs(it),"dB")}.orEmpty())
     Metric("Mẫu chạm toàn thang",report.fullScaleSamples.toString(),

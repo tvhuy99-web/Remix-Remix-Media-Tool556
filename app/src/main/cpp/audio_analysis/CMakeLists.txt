@@ -6,6 +6,10 @@ set_target_properties(analyzer_ebur128 PROPERTIES C_STANDARD 99 C_EXTENSIONS ON 
 add_library(analyzer_pffft STATIC "${PFFFT_DIR}/src/pffft.c" "${PFFFT_DIR}/src/pffft_common.c")
 target_include_directories(analyzer_pffft PUBLIC "${PFFFT_DIR}/include/pffft" PRIVATE "${PFFFT_DIR}/src")
 target_compile_definitions(analyzer_pffft PUBLIC PFFFT_STATIC_DEFINE)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    # v1.0.0 requires this explicit opt-in; NEON is mandatory on ARM64.
+    target_compile_definitions(analyzer_pffft PRIVATE PFFFT_ENABLE_NEON)
+endif()
 set_target_properties(analyzer_pffft PROPERTIES C_STANDARD 99 C_EXTENSIONS ON C_VISIBILITY_PRESET hidden)
 add_library(mediatool_analyzer SHARED analyzer_jni.cpp)
 set_target_properties(mediatool_analyzer PROPERTIES CXX_VISIBILITY_PRESET hidden)

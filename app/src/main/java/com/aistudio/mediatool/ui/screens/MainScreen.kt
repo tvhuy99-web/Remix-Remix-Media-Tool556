@@ -56,9 +56,9 @@ fun MainScreen(
     onNavigateToStem: () -> Unit,
     onNavigateToVoiceCleanup: () -> Unit,
     onNavigateToSpatialSoundstage: () -> Unit,
-    onNavigateToAudioAnalyzer: () -> Unit = {},
     onNavigateToOther: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onNavigateToAudioAnalyzer: () -> Unit = {},
 ) {
     val tools = listOf(
         ToolEntry("Ghi âm", Icons.Default.Mic, onNavigateToRecord),

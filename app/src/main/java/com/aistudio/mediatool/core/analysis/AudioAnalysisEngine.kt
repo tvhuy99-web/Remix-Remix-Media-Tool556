@@ -7,7 +7,6 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import com.aistudio.mediatool.core.DocumentUtils
-import com.aistudio.mediatool.core.media.MediaEngine
 import com.aistudio.mediatool.core.media.MixRenderPlan
 import com.aistudio.mediatool.core.ml.AiWorkerGate
 import com.arthenica.ffmpegkit.FFmpegKit
@@ -22,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -32,8 +32,22 @@ import kotlin.math.roundToLong
 internal data class AudioAnalysisProgress(val message: String, val fraction: Float? = null)
 
 internal object AudioAnalysisEngine {
-    private fun probe(context: Context, uri: Uri, mediaEngine: MediaEngine): AudioAnalysisSource {
-        val path = mediaEngine.getSafParameter(uri) ?: error("Không mở được tệp để phân tích")
+    // The analyzer never creates a second cached copy of a long source merely
+    // because its provider cannot be reopened. A local app result is read directly.
+    private fun readParameter(context: Context, uri: Uri): String {
+        if (uri.scheme == "file") {
+            val file = File(requireNotNull(uri.path))
+            require(file.isFile && file.canRead()) { "Tệp âm thanh không còn khả dụng" }
+            return file.absolutePath
+        }
+        require(uri.scheme == "content") { "Nguồn âm thanh không được hỗ trợ" }
+        return checkNotNull(FFmpegKitConfig.getSafParameterForRead(context,uri)) {
+            "Không mở được tệp. Hãy chọn tệp lưu trên thiết bị."
+        }
+    }
+
+    private fun probe(context: Context, uri: Uri): AudioAnalysisSource {
+        val path = readParameter(context,uri)
         val media = FFprobeKit.getMediaInformation(path).mediaInformation ?: error("Không đọc được thông tin tệp")
         val streams = media.streams.filter { it.type == "audio" }
         val stream = streams.firstOrNull() ?: error("Tệp không có âm thanh")
@@ -78,10 +92,9 @@ internal object AudioAnalysisEngine {
             var fd: FileDescriptor? = null
             try {
                 onProgress(AudioAnalysisProgress("Đang đọc thông tin tệp..."))
-                val mediaEngine = MediaEngine(context.applicationContext)
-                val source = probe(context,uri,mediaEngine)
+                val source = probe(context,uri)
                 currentCoroutineContext().ensureActive()
-                val input = mediaEngine.getSafParameter(uri) ?: error("Không mở lại được nguồn âm thanh")
+                val input = readParameter(context,uri)
                 val pipePath = checkNotNull(FFmpegKitConfig.registerNewFFmpegPipe(context.applicationContext)) {
                     "Không tạo được luồng phân tích"
                 }

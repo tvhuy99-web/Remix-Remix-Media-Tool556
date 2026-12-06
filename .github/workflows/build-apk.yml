@@ -45,6 +45,9 @@ jobs:
       - name: Verify project
         run: python3 scripts/verify_project.py
 
+      - name: Test audio analysis native DSP against deterministic signals
+        run: bash scripts/test_audio_analyzer_native.sh
+
       # Slow legacy tasks intentionally excluded: assembleInternal, assembleDebugAndroidTest.
       - name: Build app-debug APK
         run: |
@@ -56,6 +59,7 @@ jobs:
           python3 scripts/inspect_apks.py app/build/outputs/apk/debug/app-debug.apk
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a/libphonon.so'
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a/libmediatool_spatial.so'
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a/libmediatool_analyzer.so'
 
       - name: Verify APK signature
         run: |

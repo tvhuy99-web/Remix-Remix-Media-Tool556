@@ -215,8 +215,8 @@ fun SpatialSoundstageScreen(
         }
     }
 
-    DisposableEffect(config.motionMode, isBrirActive, lifecycleOwner) {
-        val wantHeadTracking = !isBrirActive && config.motionMode == SoundstageMotionMode.HEAD_TRACKING
+    DisposableEffect(config.motionMode, isBrirActive, isEnvironmentMode, lifecycleOwner) {
+        val wantHeadTracking = !isBrirActive && !isEnvironmentMode && config.motionMode == SoundstageMotionMode.HEAD_TRACKING
         if (wantHeadTracking) {
             headTracker.start()
         } else {

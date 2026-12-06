@@ -171,6 +171,8 @@ public:
         __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated multi-object OpenAL Soft direct delay: %d samples", calibratedDelay);
         bassDelayL_.configure(calibratedDelay);
         bassDelayR_.configure(calibratedDelay);
+        dryDelayL_.configure(calibratedDelay);
+        dryDelayR_.configure(calibratedDelay);
         alSourcef(sources_[0], AL_GAIN, 0.72f);
         for (int obj = 0; obj < numObjects_; ++obj) {
             ringsL_[obj].resetWithLookahead();
@@ -180,6 +182,7 @@ public:
         sumDryR_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumBassL_.assign(static_cast<size_t>(frameSize_), 0.0f);
         sumBassR_.assign(static_cast<size_t>(frameSize_), 0.0f);
+        bassEnvBuf_.assign(static_cast<size_t>(frameSize_), 1.0f);
         renderOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
         limiter_.configure(sampleRate_, exportMode_);
 
@@ -264,10 +267,13 @@ public:
         }
         bassDelayL_.reset();
         bassDelayR_.reset();
+        dryDelayL_.reset();
+        dryDelayR_.reset();
         headphoneEq_.reset();
         limiter_.reset();
         motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = global_.enabled ? 1.0f : 0.0f;
+        bassPreserveEnv_ = global_.preserveBass ? 1.0f : 0.0f;
         bool anySolo = false;
         for (int obj = 0; obj < numObjects_; ++obj) {
             if (objects_[obj].solo) { anySolo = true; break; }
@@ -455,7 +461,16 @@ private:
             if (objects_[obj].solo) { anySolo = true; break; }
         }
 
-        const float gainSmoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
+        const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
+        const float targetBassPreserve = global_.preserveBass ? 1.0f : 0.0f;
+        bool needBassCrossover = false;
+        for (int i = 0; i < count; ++i) {
+            if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
+            else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
+            bassEnvBuf_[static_cast<size_t>(i)] = bassPreserveEnv_;
+            if (bassPreserveEnv_ > 1e-5f) needBassCrossover = true;
+        }
+
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
             const bool audible = anySolo ? op.solo : !op.muted;
@@ -467,8 +482,8 @@ private:
 
             for (int i = 0; i < count; ++i) {
                 float curGain = smoothedGain_[obj];
-                if (curGain < targetGain) curGain = std::min(targetGain, curGain + gainSmoothStep);
-                else if (curGain > targetGain) curGain = std::max(targetGain, curGain - gainSmoothStep);
+                if (curGain < targetGain) curGain = std::min(targetGain, curGain + smoothStep);
+                else if (curGain > targetGain) curGain = std::max(targetGain, curGain - smoothStep);
                 smoothedGain_[obj] = curGain;
 
                 const float rawL = (std::isfinite(srcBase[i * 2]) ? srcBase[i * 2] : 0.0f) * curGain;
@@ -477,12 +492,15 @@ private:
                 sumDryR_[static_cast<size_t>(i)] += rawR;
 
                 float procL = rawL, procR = rawR;
-                if (global_.preserveBass) {
-                    float bL = 0.0f, bR = 0.0f;
-                    crossL_[obj].split(rawL, bL, procL);
-                    crossR_[obj].split(rawR, bR, procR);
-                    sumBassL_[static_cast<size_t>(i)] += bL;
-                    sumBassR_[static_cast<size_t>(i)] += bR;
+                if (needBassCrossover) {
+                    const float env = bassEnvBuf_[static_cast<size_t>(i)];
+                    float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
+                    crossL_[obj].split(rawL, bL, hiL);
+                    crossR_[obj].split(rawR, bR, hiR);
+                    sumBassL_[static_cast<size_t>(i)] += bL * env;
+                    sumBassR_[static_cast<size_t>(i)] += bR * env;
+                    procL = rawL * (1.0f - env) + hiL * env;
+                    procR = rawR * (1.0f - env) + hiR * env;
                 }
                 const float mid = 0.5f * (procL + procR);
                 const float side = 0.5f * (procL - procR) * sideGain;
@@ -516,19 +534,18 @@ private:
         alcRenderSamplesSOFT(device_, renderOut_.data(), count);
 
         const float targetWet = global_.enabled ? 1.0f : 0.0f;
-        const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         for (int i = 0; i < count; ++i) {
             if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
             else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
 
-            float spL = renderOut_[static_cast<size_t>(i * 2)];
-            float spR = renderOut_[static_cast<size_t>(i * 2 + 1)];
-            if (global_.preserveBass) {
-                spL += bassDelayL_.process(sumBassL_[static_cast<size_t>(i)]);
-                spR += bassDelayR_.process(sumBassR_[static_cast<size_t>(i)]);
-            }
-            float outL = sumDryL_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
-            float outR = sumDryR_[static_cast<size_t>(i)] * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
+            const float dryL = dryDelayL_.process(sumDryL_[static_cast<size_t>(i)]);
+            const float dryR = dryDelayR_.process(sumDryR_[static_cast<size_t>(i)]);
+            const float bassDelayedL = bassDelayL_.process(sumBassL_[static_cast<size_t>(i)]);
+            const float bassDelayedR = bassDelayR_.process(sumBassR_[static_cast<size_t>(i)]);
+            const float spL = renderOut_[static_cast<size_t>(i * 2)] + bassDelayedL;
+            const float spR = renderOut_[static_cast<size_t>(i * 2 + 1)] + bassDelayedR;
+            float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
+            float outR = dryR * (1.0f - wetMixEnvelope_) + spR * wetMixEnvelope_;
             headphoneEq_.processStereo(outL, outR);
             limiter_.processStereo(outL, outR);
             outInterleaved[i * 2] = outL;
@@ -631,6 +648,7 @@ private:
     float listenerYawDeg_ = 0.0f;
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
+    float bassPreserveEnv_ = 1.0f;
     float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     MultiGlobalParams global_{};
@@ -639,10 +657,12 @@ private:
     mediatool_openal::LR4Crossover crossR_[kMaxObjects]{};
     mediatool_openal::FixedDelayLine bassDelayL_{};
     mediatool_openal::FixedDelayLine bassDelayR_{};
+    mediatool_openal::FixedDelayLine dryDelayL_{};
+    mediatool_openal::FixedDelayLine dryDelayR_{};
     mediatool_spatial::HeadphoneParametricEq headphoneEq_{};
     mediatool_openal::LookaheadLimiter limiter_{};
 
-    std::vector<float> sumDryL_, sumDryR_, sumBassL_, sumBassR_, renderOut_;
+    std::vector<float> sumDryL_, sumDryR_, sumBassL_, sumBassR_, bassEnvBuf_, renderOut_;
 
     ALCdevice* device_ = nullptr;
     ALCcontext* context_ = nullptr;
@@ -1051,8 +1071,11 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
 
     if (flushTail == JNI_TRUE && gp.enabled && session.hasTail()) {
         std::fill(flatIn.begin(), flatIn.end(), 0.0f);
-        const int totalTail = static_cast<int>(std::ceil(0.45f * static_cast<float>(session.sampleRate())));
-        const int fadeFrames = static_cast<int>(std::ceil(0.10f * static_cast<float>(session.sampleRate())));
+        const float tailSec = mediatool_openal::estimateEfxTailSeconds(
+            gp.roomPreset, gp.roomWet, gp.reverbDecayScale, gp.auxEffect, gp.auxEffectMix
+        );
+        const int totalTail = static_cast<int>(std::ceil(tailSec * static_cast<float>(session.sampleRate())));
+        const int fadeFrames = std::min(totalTail / 3, static_cast<int>(std::ceil(0.20f * static_cast<float>(session.sampleRate()))));
         const int fadeStart = std::max(0, totalTail - fadeFrames);
         int written = 0;
         while (written < totalTail) {

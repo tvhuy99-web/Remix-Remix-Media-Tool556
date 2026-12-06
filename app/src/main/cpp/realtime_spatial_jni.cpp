@@ -1514,8 +1514,10 @@ private:
             if (wetMixEnvelope_ < targetWet) wetMixEnvelope_ = std::min(targetWet, wetMixEnvelope_ + smoothStep);
             else if (wetMixEnvelope_ > targetWet) wetMixEnvelope_ = std::max(targetWet, wetMixEnvelope_ - smoothStep);
 
-            const float dryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
-            const float dryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+            const float rawDryL = std::isfinite(inInterleaved[i * 2]) ? inInterleaved[i * 2] : 0.0f;
+            const float rawDryR = std::isfinite(inInterleaved[i * 2 + 1]) ? inInterleaved[i * 2 + 1] : 0.0f;
+            const float dryL = dryDelayL_.process(rawDryL);
+            const float dryR = dryDelayR_.process(rawDryR);
             const float spL = renderOut_[static_cast<size_t>(i * 2)] + bassL_[static_cast<size_t>(i)];
             const float spR = renderOut_[static_cast<size_t>(i * 2 + 1)] + bassR_[static_cast<size_t>(i)];
             float outL = dryL * (1.0f - wetMixEnvelope_) + spL * wetMixEnvelope_;
@@ -1913,10 +1915,13 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     // Flush natural room/BRIR reverb tail dynamically (matches BRIR IR length up to 4.0s, min 0.45s).
     if (flushTail == JNI_TRUE && params.enabled && session.hasTail()) {
         std::fill(inBuf.begin(), inBuf.end(), 0.0f);
-        const int minTailFrames = static_cast<int>(std::ceil(0.45f * static_cast<float>(session.sampleRate())));
+        const float efxTailSec = mediatool_openal::estimateEfxTailSeconds(
+            params.roomPreset, params.roomWet, params.reverbDecayScale, params.auxEffect, params.auxEffectMix
+        );
+        const int efxTailFrames = static_cast<int>(std::ceil(efxTailSec * static_cast<float>(session.sampleRate())));
         const int maxTailFrames = session.sampleRate() * 4;
         const int brirTail = session.brirTailFrames();
-        const int totalTailFrames = std::min(maxTailFrames, std::max(minTailFrames, brirTail));
+        const int totalTailFrames = std::min(maxTailFrames, std::max(efxTailFrames, brirTail));
         const int fadeFrames = std::min(totalTailFrames / 3, static_cast<int>(std::ceil(0.20f * static_cast<float>(session.sampleRate()))));
         const int fadeStart = std::max(0, totalTailFrames - fadeFrames);
         int writtenTail = 0;

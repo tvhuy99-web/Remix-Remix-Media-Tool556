@@ -516,6 +516,40 @@ inline void applyEaxReverbPreset(
     alEffecti(effect, AL_EAXREVERB_DECAY_HFLIMIT, props.iDecayHFLimit);
 }
 
+inline float estimateEfxTailSeconds(
+    int roomPreset,
+    float roomWet,
+    float decayScale,
+    int auxEffect,
+    float auxEffectMix
+) {
+    float tailSec = 0.0f;
+    if (roomPreset > 0 && roomWet > 0.001f) {
+        EFXEAXREVERBPROPERTIES props = EFX_REVERB_PRESET_ROOM;
+        switch (roomPreset) {
+            case 1: props = EFX_REVERB_PRESET_ROOM; break;
+            case 2: props = EFX_REVERB_PRESET_WOODEN_MEDIUMROOM; break;
+            case 3: props = EFX_REVERB_PRESET_CONCERTHALL; break;
+            case 4: props = EFX_REVERB_PRESET_AUDITORIUM; break;
+            case 5: props = EFX_REVERB_PRESET_ARENA; break;
+            default: props = EFX_REVERB_PRESET_ROOM; break;
+        }
+        const float safeDecay = clampFinite(
+            props.flDecayTime * clampFinite(decayScale, 0.4f, 2.0f, 1.0f),
+            0.1f,
+            20.0f,
+            props.flDecayTime
+        );
+        tailSec = std::max(tailSec, safeDecay * 0.85f);
+    }
+    if (auxEffect == 1 && auxEffectMix > 0.001f) {
+        tailSec = std::max(tailSec, 1.0f);
+    } else if (auxEffect == 2 && auxEffectMix > 0.001f) {
+        tailSec = std::max(tailSec, 0.35f);
+    }
+    return clampFinite(tailSec, 0.45f, 4.0f, 0.45f);
+}
+
 class ScopedThreadContext {
 public:
     explicit ScopedThreadContext(ALCcontext* target)

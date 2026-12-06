@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.core.spatial
 
+import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -69,7 +70,10 @@ internal class SpatialFloatAudioSink(
 
     override fun supportsFormat(format: Format) = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
     override fun getFormatOffloadSupport(format: Format) = AudioOffloadSupport.DEFAULT_UNSUPPORTED
-    override fun setOffloadMode(offloadMode: Int) { downstream.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED) }
+    override fun setOffloadMode(offloadMode: Int) {
+        // Offload is unsupported before API 29 and must remain disabled for DSP.
+        if (Build.VERSION.SDK_INT >= 29) downstream.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED)
+    }
     override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) { downstream.setSkipSilenceEnabled(false) }
     override fun enableTunnelingV21() { throw IllegalStateException("Spatial Float32 does not support tunneling") }
 
@@ -254,7 +258,10 @@ internal class SpatialDecodeOnlyAudioSink(private val pcm: AudioSink) : Forwardi
 
     override fun supportsFormat(format: Format) = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
     override fun getFormatOffloadSupport(format: Format) = AudioOffloadSupport.DEFAULT_UNSUPPORTED
-    override fun setOffloadMode(offloadMode: Int) { pcm.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED) }
+    override fun setOffloadMode(offloadMode: Int) {
+        // Offload is unsupported before API 29 and must remain disabled for DSP.
+        if (Build.VERSION.SDK_INT >= 29) pcm.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED)
+    }
     override fun enableTunnelingV21() { throw IllegalStateException("Spatial playback does not support tunneling") }
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {

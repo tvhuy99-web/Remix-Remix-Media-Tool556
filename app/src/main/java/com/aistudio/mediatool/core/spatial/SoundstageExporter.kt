@@ -110,7 +110,7 @@ class SoundstageExporter(
                                     brirPath = brirPath,
                                     inputChannels = decodeChannels,
                                     sampleRate = 48_000,
-                                    frameSize = 1_024,
+                                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                                     flushTail = !hasVideo,
                                     isStreamingPipe = true,
                                 )
@@ -149,7 +149,7 @@ class SoundstageExporter(
                         brirPath = brirPath,
                         inputChannels = decodeChannels,
                         sampleRate = 48_000,
-                        frameSize = 1_024,
+                        frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo,
                     )
                 } catch (err: IllegalStateException) {
@@ -256,7 +256,7 @@ class SoundstageExporter(
                     outputPcm = renderedPcm,
                     config = config,
                     sampleRate = 48_000,
-                    frameSize = 1_024,
+                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                     flushTail = !hasVideo,
                 )
             } catch (err: IllegalStateException) {
@@ -347,7 +347,7 @@ class SoundstageExporter(
                     outputPcm = renderedPcm,
                     config = config,
                     sampleRate = 48_000,
-                    frameSize = 1_024,
+                    frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                     flushTail = true,
                 )
             } catch (err: IllegalStateException) {
@@ -441,7 +441,8 @@ class SoundstageExporter(
             if (kotlin.math.abs(speed - 1.0) < 0.005 && kotlin.math.abs(pitch - 1.0) < 0.003) {
                 return null
             }
-            val filters = mutableListOf<String>()
+            // Normalize source rate before changing pitch; asetrate assumes 48 kHz.
+            val filters = mutableListOf("aresample=48000")
             val pitchedRate = kotlin.math.round(48_000.0 * pitch).toInt().coerceAtLeast(8_000)
             filters += "asetrate=$pitchedRate"
             filters += "aresample=48000"

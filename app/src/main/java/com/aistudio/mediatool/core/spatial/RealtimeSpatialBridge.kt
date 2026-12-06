@@ -61,7 +61,7 @@ object RealtimeSpatialBridge {
         brirPath: String? = null,
         inputChannels: Int = 2,
         sampleRate: Int = 48_000,
-        frameSize: Int = 1_024,
+        frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
         isStreamingPipe: Boolean = false,
     ) {
@@ -118,7 +118,7 @@ object RealtimeSpatialBridge {
         outputPcm: File,
         config: SoundstageConfig,
         sampleRate: Int = 48_000,
-        frameSize: Int = 1_024,
+        frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
     ) {
         val v = config.normalized()
@@ -139,7 +139,7 @@ object RealtimeSpatialBridge {
         outputPcm: File,
         config: SoundstageConfig,
         sampleRate: Int = 48_000,
-        frameSize: Int = 1_024,
+        frameSize: Int = DEFAULT_FRAME_SIZE,
         flushTail: Boolean = true,
     ) {
         loadResult.getOrThrow()
@@ -234,6 +234,11 @@ object RealtimeSpatialBridge {
     internal fun processInterleaved(handle: Long, input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) {
         nativeProcessInterleaved(handle, input, inputChannels, output, numFrames)
     }
+
+    internal fun latencyFrames(handle: Long): Int = nativeLatencyFrames(handle)
+    internal fun multiLatencyFrames(handle: Long): Int = nativeMultiLatencyFrames(handle)
+    private external fun nativeLatencyFrames(handle: Long): Int
+    private external fun nativeMultiLatencyFrames(handle: Long): Int
 
     internal fun isBrirLoaded(handle: Long): Boolean = nativeIsBrirLoaded(handle)
     internal fun isSofaLoaded(handle: Long): Boolean = nativeIsSofaLoaded(handle)
@@ -359,6 +364,11 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
         }
     }
 
+    fun latencyFrames(): Int = rwLock.read {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.latencyFrames(ptr) else 0
+    }
+
     fun isBrirLoaded(): Boolean = rwLock.read {
         val ptr = handle.get()
         ptr != 0L && RealtimeSpatialBridge.isBrirLoaded(ptr)
@@ -409,6 +419,11 @@ class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Clos
         if (ptr != 0L) {
             RealtimeSpatialBridge.processMultiInterleaved(ptr, flatInputs, output, numFrames)
         }
+    }
+
+    fun latencyFrames(): Int = rwLock.read {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.multiLatencyFrames(ptr) else 0
     }
 
     fun isSofaLoaded(): Boolean = rwLock.read {

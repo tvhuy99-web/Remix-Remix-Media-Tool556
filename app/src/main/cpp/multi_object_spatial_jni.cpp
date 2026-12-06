@@ -353,6 +353,9 @@ public:
 
     int sampleRate() const { return sampleRate_; }
     int frameSize() const { return frameSize_; }
+    int limiterLatencyFrames() const { return limiter_.latencySamples(); }
+    int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
+    int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
     int numObjects() const { return numObjects_; }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
@@ -1142,7 +1145,24 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     std::vector<float> flatIn(static_cast<size_t>(numObjects) * static_cast<size_t>(blockFrames) * 2u, 0.0f);
     std::vector<float> outBuf(static_cast<size_t>(blockFrames) * 2u, 0.0f);
 
+    // Skip limiter delay. For video, also align the measured direct arrival.
+    int skipFrames = flushTail == JNI_TRUE ? session.limiterLatencyFrames() : session.latencyFrames();
+    int64_t writtenFrames = 0;
+    auto writeFrames = [&](const float* samples, int count, int64_t limit) -> bool {
+        const int skip = std::min(skipFrames, count);
+        skipFrames -= skip;
+        samples += static_cast<size_t>(skip) * 2u;
+        count -= skip;
+        count = static_cast<int>(std::min<int64_t>(count, std::max<int64_t>(0, limit - writtenFrames)));
+        if (count > 0) {
+            outFile.write(reinterpret_cast<const char*>(samples),
+                static_cast<std::streamsize>(count) * 2 * sizeof(float));
+            writtenFrames += count;
+        }
+        return outFile.good();
+    };
     int64_t renderedFrames = 0;
+    int lastBlockFrames = 0;
     while (renderedFrames < maxTotalFrames) {
         if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
         const int stepFrames = static_cast<int>(std::min<int64_t>(blockFrames, maxTotalFrames - renderedFrames));
@@ -1174,44 +1194,46 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
             }
         }
         session.processMultiInterleaved(flatIn.data(), outBuf.data(), blockFrames);
-        outFile.write(
-            reinterpret_cast<const char*>(outBuf.data()),
-            static_cast<std::streamsize>(stepFrames) * static_cast<std::streamsize>(kBytesPerStereoFrame)
-        );
-        if (!outFile) return JNI_FALSE;
         renderedFrames += stepFrames;
+        lastBlockFrames = stepFrames;
+        if (!writeFrames(outBuf.data(), stepFrames, renderedFrames)) return JNI_FALSE;
     }
 
+    int acousticTail = 0;
     if (flushTail == JNI_TRUE && gp.enabled && session.hasTail()) {
-        std::fill(flatIn.begin(), flatIn.end(), 0.0f);
         const float tailSec = mediatool_openal::estimateEfxTailSeconds(
-            gp.roomPreset, gp.roomWet, gp.reverbDecayScale, gp.auxEffect, gp.auxEffectMix
-        );
-        const int totalTail = static_cast<int>(std::ceil(tailSec * static_cast<float>(session.sampleRate())));
-        const int fadeFrames = std::min(totalTail / 3, static_cast<int>(std::ceil(0.20f * static_cast<float>(session.sampleRate()))));
-        const int fadeStart = std::max(0, totalTail - fadeFrames);
-        int written = 0;
-        while (written < totalTail) {
-            if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
-            const int step = std::min(blockFrames, totalTail - written);
-            session.processMultiInterleaved(flatIn.data(), outBuf.data(), blockFrames);
-            for (int i = 0; i < step; ++i) {
-                const int idx = written + i;
-                if (idx >= fadeStart && fadeFrames > 0) {
-                    const float gain = std::max(0.0f, 1.0f - static_cast<float>(idx - fadeStart) / static_cast<float>(fadeFrames));
-                    outBuf[static_cast<size_t>(i * 2)] *= gain;
-                    outBuf[static_cast<size_t>(i * 2 + 1)] *= gain;
-                }
+            gp.roomPreset, gp.roomWet, gp.reverbDecayScale, gp.auxEffect, gp.auxEffectMix);
+        acousticTail = std::min(session.sampleRate() * 4, static_cast<int>(std::ceil(tailSec * session.sampleRate())));
+    }
+    // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
+    const int64_t targetFrames = renderedFrames + acousticTail +
+        (flushTail == JNI_TRUE ? session.directLatencyFrames() : 0);
+    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 5);
+    auto writeTail = [&](float* samples, int count) -> bool {
+        const int skip = std::min(skipFrames, count);
+        for (int i = skip; i < count; ++i) {
+            const int64_t frame = writtenFrames + i - skip;
+            if (fadeFrames > 0 && frame >= targetFrames - fadeFrames) {
+                const float gain = std::max(0.0f, static_cast<float>(targetFrames - 1 - frame) / std::max(1, fadeFrames - 1));
+                samples[2 * i] *= gain;
+                samples[2 * i + 1] *= gain;
             }
-            outFile.write(
-                reinterpret_cast<const char*>(outBuf.data()),
-                static_cast<std::streamsize>(step * 2 * sizeof(float))
-            );
-            if (!outFile) return JNI_FALSE;
-            written += step;
         }
+        return writeFrames(samples, count, targetFrames);
+    };
+    if (lastBlockFrames < blockFrames && !writeTail(outBuf.data() + 2 * lastBlockFrames, blockFrames - lastBlockFrames)) return JNI_FALSE;
+    std::fill(flatIn.begin(), flatIn.end(), 0.0f);
+    while (writtenFrames < targetFrames) {
+        if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
+        session.processMultiInterleaved(flatIn.data(), outBuf.data(), blockFrames);
+        if (!writeTail(outBuf.data(), blockFrames)) return JNI_FALSE;
     }
 
     outFile.flush();
     return outFile.good() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeMultiLatencyFrames(JNIEnv*, jobject, jlong handle) {
+    return handle ? reinterpret_cast<MultiObjectSpatialSession*>(handle)->latencyFrames() : 0;
 }

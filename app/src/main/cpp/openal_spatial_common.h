@@ -21,7 +21,7 @@ constexpr float kBassCrossoverHz = 120.0f;
 constexpr float kSoftKneeThreshold = 0.92f;
 constexpr float kTargetPeak = 0.985f;
 constexpr float kExportSoftKneeThreshold = 0.82f;
-constexpr float kExportTargetPeak = 0.89125f; // -1.0 dBFS true-peak headroom for AAC/MP3/Opus export
+constexpr float kExportTargetPeak = 0.89125f; // -1.0 dBFS sample peak (not a true-peak guarantee)
 constexpr int kCallbackLookaheadFrames = 64;
 
 inline float clampFinite(float v, float lo, float hi, float fallback) {
@@ -69,6 +69,8 @@ public:
         dqTail_ = 0;
         gain_ = 1.0f;
     }
+
+    int latencySamples() const { return lookahead_; }
 
     inline void processStereo(float& l, float& r) {
         const float inL = std::isfinite(l) ? l : 0.0f;
@@ -118,11 +120,11 @@ public:
             gain_ += releaseCoeff_ * (targetGain - gain_);
         }
 
-        float yL = outL * gain_;
-        float yR = outR * gain_;
-        // Ultra-rare safety guard if an instantaneous transient slips past lookahead attack.
-        if (std::fabs(yL) > ceiling_) yL = std::copysign(ceiling_, yL);
-        if (std::fabs(yR) > ceiling_) yR = std::copysign(ceiling_, yR);
+        // A final linked safety gain preserves stereo balance, unlike per-channel clipping.
+        const float delayedPeak = std::max(std::fabs(outL), std::fabs(outR));
+        const float safeGain = delayedPeak > ceiling_ ? std::min(gain_, ceiling_ / delayedPeak) : gain_;
+        const float yL = outL * safeGain;
+        const float yR = outR * safeGain;
         l = yL;
         r = yR;
     }
@@ -240,6 +242,8 @@ public:
         std::fill(buf_.begin(), buf_.end(), 0.0f);
         writePos_ = 0;
     }
+
+    int delaySamples() const { return delay_; }
 
     inline float process(float x) {
         if (delay_ <= 0 || buf_.empty()) return x;

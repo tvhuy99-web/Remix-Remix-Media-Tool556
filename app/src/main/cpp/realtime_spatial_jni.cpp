@@ -1397,6 +1397,9 @@ public:
 
     int sampleRate() const { return sampleRate_; }
     int frameSize() const { return frameSize_; }
+    int limiterLatencyFrames() const { return limiter_.latencySamples(); }
+    int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
+    int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
     }
@@ -2045,58 +2048,68 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     std::vector<float> inBuf(static_cast<size_t>(blockFrames) * static_cast<size_t>(inCh), 0.0f);
     std::vector<float> outBuf(static_cast<size_t>(blockFrames) * 2u, 0.0f);
 
+    // Skip limiter delay. For video, also align the measured direct arrival.
+    int skipFrames = flushTail == JNI_TRUE ? session.limiterLatencyFrames() : session.latencyFrames();
+    int64_t writtenFrames = 0;
+    auto writeFrames = [&](const float* samples, int count, int64_t limit) -> bool {
+        const int skip = std::min(skipFrames, count);
+        skipFrames -= skip;
+        samples += static_cast<size_t>(skip) * 2u;
+        count -= skip;
+        count = static_cast<int>(std::min<int64_t>(count, std::max<int64_t>(0, limit - writtenFrames)));
+        if (count > 0) {
+            outFile.write(reinterpret_cast<const char*>(samples),
+                static_cast<std::streamsize>(count) * 2 * sizeof(float));
+            writtenFrames += count;
+        }
+        return outFile.good();
+    };
+    int64_t inputFrames = 0;
+    int lastBlockFrames = 0;
     while (inFile.good()) {
         if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
-        inFile.read(
-            reinterpret_cast<char*>(inBuf.data()),
-            static_cast<std::streamsize>(inBuf.size() * sizeof(float))
-        );
+        inFile.read(reinterpret_cast<char*>(inBuf.data()), static_cast<std::streamsize>(inBuf.size() * sizeof(float)));
         const std::streamsize bytesRead = inFile.gcount();
-        const int framesRead = static_cast<int>(bytesRead / static_cast<std::streamsize>(inCh * static_cast<int>(sizeof(float))));
+        const int frameBytes = inCh * static_cast<int>(sizeof(float));
+        if (bytesRead % frameBytes != 0 || inFile.bad()) return JNI_FALSE;
+        const int framesRead = static_cast<int>(bytesRead / frameBytes);
         if (framesRead <= 0) break;
-        if (framesRead < blockFrames) {
-            std::fill(inBuf.begin() + static_cast<std::ptrdiff_t>(framesRead * inCh), inBuf.end(), 0.0f);
-        }
-        session.processInterleavedMultiCh(inBuf.data(), inCh, outBuf.data(), framesRead);
-        outFile.write(
-            reinterpret_cast<const char*>(outBuf.data()),
-            static_cast<std::streamsize>(framesRead * 2 * sizeof(float))
-        );
-        if (!outFile) return JNI_FALSE;
+        std::fill(inBuf.begin() + static_cast<std::ptrdiff_t>(framesRead * inCh), inBuf.end(), 0.0f);
+        session.processInterleavedMultiCh(inBuf.data(), inCh, outBuf.data(), blockFrames);
+        inputFrames += framesRead;
+        lastBlockFrames = framesRead;
+        if (!writeFrames(outBuf.data(), framesRead, inputFrames)) return JNI_FALSE;
     }
-
-    // Flush natural room/BRIR reverb tail dynamically (matches BRIR IR length up to 4.0s, min 0.45s).
+    if (inputFrames == 0) return JNI_FALSE;
+    int acousticTail = 0;
     if (flushTail == JNI_TRUE && params.enabled && session.hasTail()) {
-        std::fill(inBuf.begin(), inBuf.end(), 0.0f);
         const float efxTailSec = mediatool_openal::estimateEfxTailSeconds(
-            params.roomPreset, params.roomWet, params.reverbDecayScale, params.auxEffect, params.auxEffectMix
-        );
-        const int efxTailFrames = static_cast<int>(std::ceil(efxTailSec * static_cast<float>(session.sampleRate())));
-        const int maxTailFrames = session.sampleRate() * 4;
-        const int brirTail = session.brirTailFrames();
-        const int totalTailFrames = std::min(maxTailFrames, std::max(efxTailFrames, brirTail));
-        const int fadeFrames = std::min(totalTailFrames / 3, static_cast<int>(std::ceil(0.20f * static_cast<float>(session.sampleRate()))));
-        const int fadeStart = std::max(0, totalTailFrames - fadeFrames);
-        int writtenTail = 0;
-        while (writtenTail < totalTailFrames) {
-            if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
-            const int step = std::min(blockFrames, totalTailFrames - writtenTail);
-            session.processInterleavedMultiCh(inBuf.data(), inCh, outBuf.data(), blockFrames);
-            for (int i = 0; i < step; ++i) {
-                const int globalTailIdx = writtenTail + i;
-                if (globalTailIdx >= fadeStart && fadeFrames > 0) {
-                    const float gain = std::max(0.0f, 1.0f - static_cast<float>(globalTailIdx - fadeStart) / static_cast<float>(fadeFrames));
-                    outBuf[static_cast<size_t>(i * 2)] *= gain;
-                    outBuf[static_cast<size_t>(i * 2 + 1)] *= gain;
-                }
+            params.roomPreset, params.roomWet, params.reverbDecayScale, params.auxEffect, params.auxEffectMix);
+        acousticTail = std::min(session.sampleRate() * 4, std::max(session.brirTailFrames(),
+            static_cast<int>(std::ceil(efxTailSec * session.sampleRate()))));
+    }
+    // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
+    const int64_t targetFrames = inputFrames + acousticTail +
+        (flushTail == JNI_TRUE ? session.directLatencyFrames() : 0);
+    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 5);
+    auto writeTail = [&](float* samples, int count) -> bool {
+        const int skip = std::min(skipFrames, count);
+        for (int i = skip; i < count; ++i) {
+            const int64_t frame = writtenFrames + i - skip;
+            if (fadeFrames > 0 && frame >= targetFrames - fadeFrames) {
+                const float gain = std::max(0.0f, static_cast<float>(targetFrames - 1 - frame) / std::max(1, fadeFrames - 1));
+                samples[2 * i] *= gain;
+                samples[2 * i + 1] *= gain;
             }
-            outFile.write(
-                reinterpret_cast<const char*>(outBuf.data()),
-                static_cast<std::streamsize>(step * 2 * sizeof(float))
-            );
-            if (!outFile) return JNI_FALSE;
-            writtenTail += step;
         }
+        return writeFrames(samples, count, targetFrames);
+    };
+    if (lastBlockFrames < blockFrames && !writeTail(outBuf.data() + 2 * lastBlockFrames, blockFrames - lastBlockFrames)) return JNI_FALSE;
+    std::fill(inBuf.begin(), inBuf.end(), 0.0f);
+    while (writtenFrames < targetFrames) {
+        if (mediatool_openal::isRenderCancelled()) return JNI_FALSE;
+        session.processInterleavedMultiCh(inBuf.data(), inCh, outBuf.data(), blockFrames);
+        if (!writeTail(outBuf.data(), blockFrames)) return JNI_FALSE;
     }
 
     outFile.flush();
@@ -2152,4 +2165,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetRenderCa
     jboolean cancelled
 ) {
     mediatool_openal::setRenderCancelled(cancelled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeLatencyFrames(JNIEnv*, jobject, jlong handle) {
+    return handle ? reinterpret_cast<RealtimeSpatialSession*>(handle)->latencyFrames() : 0;
 }

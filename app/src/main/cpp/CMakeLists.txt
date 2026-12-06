@@ -105,6 +105,9 @@ target_compile_options(
     -fno-rtti
 )
 
+# Catch BRIR allocation failures at admission, not in the audio callback.
+set_source_files_properties(realtime_spatial_jni.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
+
 target_link_libraries(
     mediatool_spatial
     PRIVATE

@@ -167,6 +167,63 @@ class SpatialQualityRegressionTest {
         assertTrue(runCatching { RealtimeSpatialBridge.renderFile(input, File(dir, "missing.f32"), config) }.isFailure)
     }
 
+    @Test fun fullBrirRetainsLateMeasuredReflectionsInPreviewAndExport() = work { dir ->
+        val irFrames = rate * 6 + 17
+        val late = rate * 5 + 73
+        val dataBytes = irFrames * 4 * 4
+        val wav = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        wav.put("RIFF".toByteArray()).putInt(36 + dataBytes).put("WAVE".toByteArray())
+        wav.put("fmt ".toByteArray()).putInt(16).putShort(3.toShort()).putShort(4.toShort())
+        wav.putInt(rate).putInt(rate * 16).putShort(16.toShort()).putShort(32.toShort())
+        wav.put("data".toByteArray()).putInt(dataBytes)
+        // True stereo LL, LR, RL, RR, with a late isolated echo and an echo
+        // at the final measured sample (the old 4-second limiter lost both).
+        for (i in 0 until irFrames) {
+            val sample = when (i) { 0 -> .5f; late -> .2f; irFrames - 1 -> .1f; else -> 0f }
+            wav.putFloat(sample).putFloat(0f).putFloat(0f).putFloat(sample)
+        }
+        val ir = File(dir, "long-brir.wav").apply { writeBytes(wav.array()) }
+        val config = cfg.copy(mode = SoundstageMode.BRIR_ROOM, customSofaPath = null,
+            brirWet = 1f, preserveBass = false, brirSurroundUpmix = false)
+        val sourceFrames = block + 13
+        val impulseFrame = sourceFrames - 1
+        val input = FloatArray(sourceFrames * 2).apply {
+            this[impulseFrame * 2] = .1f
+            this[impulseFrame * 2 + 1] = .1f
+        }
+        val pcm = write(File(dir, "impulse.f32"), input)
+        val out = File(dir, "long-brir.f32")
+        RealtimeSpatialBridge.renderFile(pcm, out, config, brirPath = ir.path, flushTail = true)
+        val offline = read(out)
+        assertTrue(offline.size / 2 >= sourceFrames + irFrames - 1)
+        fun peakAt(samples: FloatArray, frame: Int): Float =
+            (maxOf(0, frame - 2)..minOf(samples.size / 2 - 1, frame + 2))
+                .maxOf { abs(samples[it * 2]) }
+        assertTrue("Late measured reflection was lost", peakAt(offline, impulseFrame + late) > .01f)
+        assertTrue("Last measured reflection was lost", peakAt(offline, impulseFrame + irFrames - 1) > .005f)
+        RealtimeSpatialBridge.createSession(rate, block, ir.path).use { session ->
+            session.updateParams(config)
+            session.reset()
+            assertTrue(session.drainFrames() >= irFrames)
+            val latency = session.latencyFrames()
+            val liveFrames = ((offline.size / 2 + latency + block - 1) / block) * block
+            val live = FloatArray(liveFrames * 2)
+            val inBlock = FloatArray(block * 2)
+            val outBlock = FloatArray(block * 2)
+            for (pos in 0 until liveFrames step block) {
+                inBlock.fill(0f)
+                val count = minOf(block, (sourceFrames - pos).coerceAtLeast(0))
+                if (count > 0) input.copyInto(inBlock, 0, pos * 2, (pos + count) * 2)
+                session.processInterleaved(inBlock, outBlock, block)
+                outBlock.copyInto(live, pos * 2)
+            }
+            val aligned = live.copyOfRange(latency * 2, latency * 2 + offline.size)
+            assertTrue(peakAt(aligned, impulseFrame + late) > .01f)
+            assertTrue(peakAt(aligned, impulseFrame + irFrames - 1) > .005f)
+            assertDryParity("full-length BRIR", aligned, offline)
+        }
+    }
+
     @Test fun invalidSourcesAndMissingRoomNeverProduceSubstitutedAudio() = work { dir ->
         val missingRoom = cfg.copy(mode = SoundstageMode.BRIR_ROOM,
             selectedBrirRoomId = "missing-" + UUID.randomUUID(), brirPreset = BundledBrirPreset.KU100_STUDIO)

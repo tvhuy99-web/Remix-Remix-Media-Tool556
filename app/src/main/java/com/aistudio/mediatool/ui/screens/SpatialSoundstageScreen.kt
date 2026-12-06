@@ -1034,6 +1034,7 @@ fun SpatialSoundstageScreen(
                     ) {
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
+                    Text("Giữ toàn bộ phản xạ và đuôi vang đo được khi nghe và xuất.", style = MaterialTheme.typography.bodySmall)
                     val selectedBrirChannels = remember(activeBrirRoom?.id, activeBrirRoom?.filePath) {
                         BrirRoomStore.getChannelCount(context, activeBrirRoom)
                     }

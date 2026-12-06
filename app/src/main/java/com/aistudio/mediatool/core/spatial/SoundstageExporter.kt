@@ -203,6 +203,10 @@ class SoundstageExporter(
         sourceVideoUri: Uri? = null,
     ): Flow<ExportState> = flow {
         require(tracks.isNotEmpty()) { "Chưa có lớp âm thanh để xuất" }
+        MediaCachePins.retainFiles(tracks.map { it.pcmFile }).use {
+        require(tracks.all { it.frames > 0L && it.pcmFile.length() == Math.multiplyExact(it.frames, 8L) }) {
+            "Dữ liệu PCM đa lớp không đầy đủ; không xuất tệp thiếu âm thanh."
+        }
         val hasVideo = sourceVideoUri != null
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
@@ -291,6 +295,7 @@ class SoundstageExporter(
             try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
+        }
     }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 
 
@@ -299,10 +304,15 @@ class SoundstageExporter(
         poses: List<LayerSpatialPose>,
         config: SoundstageConfig,
     ): Flow<ExportState> = flow {
-        val safeCount = minOf(tracks.size, poses.size, 6)
-        require(safeCount > 0) { "Chưa có loa nào để xuất" }
-        val safeTracks = tracks.take(safeCount)
-        val safePoses = poses.take(safeCount)
+        require(tracks.size in 1..6 && tracks.size == poses.size) {
+            "Danh sách loa chưa đồng bộ; hãy nạp lại trước khi xuất."
+        }
+        val safeTracks = tracks
+        val safePoses = poses
+        MediaCachePins.retainFiles(safeTracks.map { it.pcmFile }).use {
+        require(safeTracks.all { it.frames > 0L && it.pcmFile.length() == Math.multiplyExact(it.frames, 8L) }) {
+            "Dữ liệu PCM của loa không đầy đủ; không xuất tệp thiếu âm thanh."
+        }
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
@@ -359,6 +369,7 @@ class SoundstageExporter(
             MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
             try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
+        }
         }
     }.flowOn(Dispatchers.IO).let { MediaResourceManager.coordinateOffline(context, "spatial_export", it) }
 

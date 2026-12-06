@@ -1120,7 +1120,7 @@ class EnvironmentAudioPlayer(
                 deviceCursorFrames[removed.slotIndex].set(0L)
                 pendingSeekFrames[removed.slotIndex].set(-1L)
             }
-            runCatching { removed.pcmFile.delete() }
+            runCatching { MediaCachePins.deleteWhenUnused(removed.pcmFile) }
             bridge?.updateSource(
                 EnvironmentSource(
                     index = removed.slotIndex,
@@ -1569,7 +1569,7 @@ class EnvironmentAudioPlayer(
         }
         bridge?.close()
         scope.cancel()
-        runCatching { cacheDir.deleteRecursively() }
+        runCatching { MediaCachePins.deleteWhenUnused(cacheDir, recursively = true) }
         MediaCachePins.unpin(cacheDir)
         }
     }

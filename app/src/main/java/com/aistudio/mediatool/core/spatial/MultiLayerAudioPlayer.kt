@@ -375,7 +375,7 @@ class MultiLayerAudioPlayer(
 
             val keepPcmPaths = decoded.map { it.pcmFile.absolutePath }.toSet()
             workDir.listFiles()?.forEach { f ->
-                if (f.absolutePath !in keepPcmPaths) f.delete()
+                if (f.absolutePath !in keepPcmPaths) MediaCachePins.deleteWhenUnused(f)
             }
 
             loadedTracks = decoded
@@ -442,7 +442,7 @@ class MultiLayerAudioPlayer(
             _positionMs.value = 0L
             _durationMs.value = 0L
             activeJob.invokeOnCompletion {
-                runCatching { dirToDelete?.deleteRecursively() }
+                runCatching { dirToDelete?.let { MediaCachePins.deleteWhenUnused(it, recursively = true) } }
                 dirToDelete?.let(MediaCachePins::unpin)
                 scope.cancel()
             }
@@ -475,7 +475,7 @@ class MultiLayerAudioPlayer(
         _positionMs.value = 0L
         _durationMs.value = 0L
         cacheDir?.let { dir ->
-            try { dir.deleteRecursively() } finally { MediaCachePins.unpin(dir) }
+            try { MediaCachePins.deleteWhenUnused(dir, recursively = true) } finally { MediaCachePins.unpin(dir) }
         }
         cacheDir = null
     }

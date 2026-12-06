@@ -179,6 +179,7 @@ fun InteractiveEnvironmentOverlay(
     preset: SavedEnvironmentPreset,
     sofaHrtfPath: String? = null,
     headphoneEq: HeadphoneEqProfile? = null,
+    exportFormat: com.aistudio.mediatool.core.spatial.SoundstageExportFormat = com.aistudio.mediatool.core.spatial.SoundstageExportFormat.DEFAULT,
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -597,6 +598,7 @@ fun InteractiveEnvironmentOverlay(
                     simulationOptions = liveSimOptions.copy(qualityTier = exportQualityTier),
                     sofaHrtfPath = sofaHrtfPath,
                     headphoneEq = headphoneEq,
+                    exportFormat = exportFormat,
                     onProgress = { exportProgress = it },
                 )
                 isExporting = false

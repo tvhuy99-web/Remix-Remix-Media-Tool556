@@ -7,6 +7,7 @@ import com.aistudio.mediatool.core.MediaCachePins
 import com.aistudio.mediatool.core.SpatialStorageBudget
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialExportFilters
+import com.aistudio.mediatool.core.spatial.SoundstageExportFormat
 import com.aistudio.mediatool.core.SettingsManager
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -52,6 +53,7 @@ object EnvironmentAudioExporter {
         ),
         sofaHrtfPath: String? = null,
         headphoneEq: HeadphoneEqProfile? = null,
+        exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
         onProgress: (Float) -> Unit = {},
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val lease = MediaResourceManager.acquireOffline(context, "steam_audio_export")
@@ -83,7 +85,9 @@ object EnvironmentAudioExporter {
                 MediaCachePins.pin(this)
             }
             val rawPcm = File(tempDir, "render.f32")
-            val ext = SettingsManager.getAudioFormatExt(context)
+            val audioFormat = SpatialExportFilters.resolveFormat(exportFormat, SettingsManager.getAudioOutputFormat(context))
+            val bitrate = SettingsManager.getAudioBitrateInt(context)
+            val ext = audioFormat.extension
             val defaultBaseName = preset.name.ifBlank { "moi_truong_3d" }
             val encodedFile = File(tempDir, "encoded.$ext")
 
@@ -235,11 +239,11 @@ object EnvironmentAudioExporter {
                 }
 
                 currentCoroutineContext().ensureActive()
-                // Float32 intermediate for every codec. Preserve 24-bit resolution for lossless.
-                val codec = SpatialExportFilters.codecArgs(ext, SettingsManager.getAudioCodecArg(context))
-                val finalFilter = SpatialExportFilters.finalChain(null, ext)
-                val bitrate = if (ext.equals("wav", true) || ext.equals("flac", true)) "" else SettingsManager.getAudioBitrateArg(context)
-                val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" -af \"$finalFilter\" $codec $bitrate \"${encodedFile.absolutePath}\""
+                // Identical format/bit depth and peak guard as the other spatial modes.
+                // Float32 output bypasses integer dither; lossless codecs have no bitrate flag.
+                val codec = SpatialExportFilters.codecArgs(exportFormat, audioFormat, bitrate)
+                val finalFilter = SpatialExportFilters.finalChain(null, audioFormat)
+                val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" -af \"$finalFilter\" $codec \"${encodedFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
                 check(ReturnCode.isSuccess(session.returnCode) && encodedFile.isFile && encodedFile.length() > 0L) {
                     "Không mã hóa được tệp âm thanh xuất ra."

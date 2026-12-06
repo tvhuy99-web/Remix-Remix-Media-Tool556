@@ -94,6 +94,9 @@ import com.aistudio.mediatool.core.spatial.SavedBrirRoom
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
 import com.aistudio.mediatool.core.spatial.HeadphoneEqParser
 import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
+import com.aistudio.mediatool.core.spatial.HrtfLibrary
+import com.aistudio.mediatool.core.spatial.HrtfProfileStore
+import com.aistudio.mediatool.core.spatial.HrtfSelection
 import com.aistudio.mediatool.core.spatial.MultiLayerAudioPlayer
 import com.aistudio.mediatool.core.spatial.SoundstageConfig
 import com.aistudio.mediatool.core.spatial.SoundstageExportFormat
@@ -843,21 +846,21 @@ fun SpatialSoundstageScreen(
                         )
                     }
 
+                    CompactDropdown(
+                        label = "Định dạng xuất âm thanh",
+                        values = SoundstageExportFormat.entries.map { it.label },
+                        selectedIndex = config.exportFormat.ordinal,
+                        onSelected = { idx ->
+                            updateConfig(config.copy(exportFormat = SoundstageExportFormat.entries[idx]), preservePreset = true)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     if (!isEnvironmentMode) {
                         AccessibleSwitchRow(
                             checked = config.preserveBass,
                             onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
                             label = "Giữ Bass gốc",
-                        )
-
-                        CompactDropdown(
-                            label = "Định dạng xuất âm thanh",
-                            values = SoundstageExportFormat.entries.map { it.label },
-                            selectedIndex = config.exportFormat.ordinal,
-                            onSelected = { idx ->
-                                updateConfig(config.copy(exportFormat = SoundstageExportFormat.entries[idx]), preservePreset = true)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
                         )
 
                         if (!isSpeakerRoomMode) {
@@ -1434,6 +1437,7 @@ fun SpatialSoundstageScreen(
             preset = envPreset,
             sofaHrtfPath = config.customSofaPath,
             headphoneEq = resolvedEq,
+            exportFormat = config.exportFormat,
             onExit = { activeEnvironmentPreset = null },
         )
     }

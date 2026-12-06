@@ -172,3 +172,7 @@ Không hợp nhất chỉ vì build xanh. Cần xác nhận trên thiết bị r
 - loudness đầu ra hợp lý và true peak sau mã hóa được ghi đầy đủ;
 - video giữ đồng bộ hình tiếng;
 - RAM, nhiệt và realtime factor phù hợp thiết bị mục tiêu.
+
+## HOA settings ownership
+
+OpenAL object HRTF and measured BRIR rendering do not expose an application-controlled Ambisonics order. The legacy `SoundstageConfig.hoaOrder` field is retained only for source compatibility, ignored on preference load, canonicalized on normalization, removed on preference save, and excluded from diagnostic reports. Existing preset imports remain compatible. Steam Audio alone uses `EnvironmentQualityTier` to select the actual reflection/decoder order; this migration does not modify that engine or its Ultra configuration.

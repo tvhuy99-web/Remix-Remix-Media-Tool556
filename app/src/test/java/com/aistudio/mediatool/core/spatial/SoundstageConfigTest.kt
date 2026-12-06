@@ -35,12 +35,14 @@ class SoundstageConfigTest {
         assertEquals(72f, SoundstageConfig(widthPercent = 150f).virtualSpeakerHalfAngleDeg(), 1e-4f)
     }
 
+    @Suppress("DEPRECATION")
     @Test
-    fun hoaOrderResolvesStandardAndMaximumCleanly() {
-        assertEquals(HoaOrder.ORDER_2, HoaOrder.fromOrder(2))
-        assertEquals(HoaOrder.ORDER_2, HoaOrder.fromOrder(1))
-        assertEquals(HoaOrder.ORDER_3, HoaOrder.fromOrder(3))
-        assertEquals(HoaOrder.ORDER_3, HoaOrder.fromOrder(4))
+    fun obsoleteHoaSelectionCannotChangeOpenAlConfigurationOrClaimActiveOrder() {
+        val standard = SoundstageConfig()
+        val legacyMaximum = standard.copy(hoaOrder = HoaOrder.ORDER_3)
+        assertEquals(standard.normalized(), legacyMaximum.normalized())
+        assertEquals(standard.diagnosticFields(), legacyMaximum.diagnosticFields())
+        assertTrue("hoa_order" !in legacyMaximum.diagnosticFields())
     }
 
     @Test
@@ -61,7 +63,7 @@ class SoundstageConfigTest {
         assertEquals(5.0f, vocal.distanceM, 0f)
         assertEquals(6f, vocal.gainDb, 0f)
         assertEquals(2.0f, cfg.poseFor(SoundstageLayer.DRUMS).distanceM, 0f)
-        assertTrue(cfg.diagnosticFields()["hoa_order"] == 2)
+        assertTrue("hoa_order" !in cfg.diagnosticFields())
     }
 
     @Test

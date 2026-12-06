@@ -370,6 +370,8 @@ data class SoundstageConfig(
     val roomPreset: AcousticRoomPreset = AcousticRoomPreset.STUDIO,
     val roomWet: Float = 0.25f,
     val preserveBass: Boolean = true,
+    // Source compatibility only: no JNI OpenAL renderer uses this old field.
+    @Deprecated("Legacy unused field. Steam Audio HOA is controlled by EnvironmentQualityTier.")
     val hoaOrder: HoaOrder = HoaOrder.ORDER_2,
     val customSofaPath: String? = null,
     val brirPreset: BundledBrirPreset = BundledBrirPreset.NONE,
@@ -405,6 +407,9 @@ data class SoundstageConfig(
             azimuthDeg = finite(azimuthDeg, 0f).coerceIn(-180f, 180f),
             distanceM = finite(distanceM, 1.5f).coerceIn(0.8f, 5.0f),
             roomWet = finite(roomWet, 0.25f).coerceIn(0f, 1f),
+            // Old HOA selections never affected DSP. Canonicalize so they cannot
+            // trigger spurious updates or masquerade as an active quality setting.
+            hoaOrder = HoaOrder.ORDER_2,
             brirWet = finite(brirWet, 1.0f).coerceIn(0f, 1f),
             sourceRadiusM = finite(sourceRadiusM, 0.35f).coerceIn(0f, 1.5f),
             reverbDecayScale = finite(reverbDecayScale, 1.0f).coerceIn(0.4f, 2.0f),
@@ -446,7 +451,6 @@ data class SoundstageConfig(
             "room_preset" to v.roomPreset.name,
             "room_wet" to v.roomWet,
             "preserve_bass" to v.preserveBass,
-            "hoa_order" to v.hoaOrder.order,
             "hrtf_type" to when (v.customSofaPath) {
                 null -> "engine_default"
                 HrtfSelection.STEAM_DEFAULT -> "steam_default"
@@ -573,7 +577,6 @@ object SoundstagePreferences {
             roomPreset = AcousticRoomPreset.fromName(prefs.getString("room_preset", null)),
             roomWet = prefs.getFloat("room_wet", 0.25f),
             preserveBass = prefs.getBoolean("preserve_bass", true),
-            hoaOrder = HoaOrder.fromOrder(prefs.getInt("hoa_order", 2)),
             customSofaPath = prefs.getString("custom_sofa_path", null),
             brirPreset = rawBrirPreset,
             customBrirPath = prefs.getString("custom_brir_path", null),
@@ -661,7 +664,7 @@ object SoundstagePreferences {
             .putString("room_preset", v.roomPreset.name)
             .putFloat("room_wet", v.roomWet)
             .putBoolean("preserve_bass", v.preserveBass)
-            .putInt("hoa_order", v.hoaOrder.order)
+            .remove("hoa_order")
             .putString("brir_preset", v.brirPreset.name)
             .putBoolean("brir_surround_upmix", v.brirSurroundUpmix)
             .putFloat("brir_wet", v.brirWet)

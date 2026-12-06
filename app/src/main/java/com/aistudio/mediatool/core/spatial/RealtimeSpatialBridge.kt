@@ -23,6 +23,7 @@ object RealtimeSpatialBridge {
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
         val selected = if (brirPath.isNullOrEmpty()) sofaPath else null
+        if (!brirPath.isNullOrEmpty()) require(File(brirPath).isFile) { "Không tìm thấy BRIR đã chọn." }
         HrtfSelection.requireUsable(selected)
         val handle = MediaResourceManager.createNativeSession { nativeCreateSession(
             sampleRate = sampleRate.coerceAtLeast(8_000),
@@ -32,6 +33,10 @@ object RealtimeSpatialBridge {
         ) }
         check(handle != 0L) { "Không khởi tạo được phiên Không gian 3D OpenAL Soft" }
         val session = RealtimeSpatialSessionHandle(handle)
+        if (!brirPath.isNullOrEmpty() && !session.isBrirLoaded()) {
+            session.close()
+            error("Không nạp được BRIR đã chọn.")
+        }
         if (selected != null && !session.isSofaLoaded()) {
             session.close()
             error("Không nạp được HRTF đã chọn.")
@@ -88,6 +93,9 @@ object RealtimeSpatialBridge {
         outputPcm.delete()
         val v = config.normalized()
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
+        if (v.mode == SoundstageMode.BRIR_ROOM || !brirPath.isNullOrEmpty()) {
+            require(!brirPath.isNullOrEmpty() && File(brirPath).isFile) { "Không tìm thấy BRIR đã chọn; không xuất bằng engine khác." }
+        }
         HrtfSelection.requireUsable(if (brirPath.isNullOrEmpty()) v.customSofaPath else null)
         val ok = nativeRenderFile(
             inputPath = inputPcm.absolutePath,

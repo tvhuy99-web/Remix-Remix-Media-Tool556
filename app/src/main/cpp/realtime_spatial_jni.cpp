@@ -2002,6 +2002,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     RealtimeSpatialSession session(sampleRate, frameSize, brirPath, sofaPath, /*asyncSimulation=*/false);
     std::string error;
     if (!session.init(error)) return JNI_FALSE;
+    if (!brirPath.empty() && !session.isBrirLoaded()) return JNI_FALSE;
     if (brirPath.empty() && !sofaPath.empty() && !session.isSofaLoaded()) return JNI_FALSE;
 
     SoundstageParams params{};

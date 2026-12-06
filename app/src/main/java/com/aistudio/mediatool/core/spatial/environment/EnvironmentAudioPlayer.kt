@@ -9,15 +9,12 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialPerformanceMonitor
-import com.aistudio.mediatool.core.spatial.SpatialAudioBufferController
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -247,6 +244,8 @@ class EnvironmentAudioPlayer(
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
     private var playbackJob: Job? = null
+    private val _playbackError = MutableStateFlow<String?>(null)
+    val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
 
     init {
         bridge?.let { b ->
@@ -286,9 +285,9 @@ class EnvironmentAudioPlayer(
         startSimulationDiagnostics()
     }
 
-    private fun requestPlaybackAudioFocus() {
-        val am = audioManager ?: return
-        if (hasAudioFocus) return
+    private fun requestPlaybackAudioFocus(): Boolean {
+        val am = audioManager ?: return false
+        if (hasAudioFocus) return true
         val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -313,7 +312,10 @@ class EnvironmentAudioPlayer(
         if (granted) {
             hasAudioFocus = true
             focusDuckGain = 1.0f
+        } else {
+            _playbackError.value = "Không được cấp quyền phát âm thanh. Hãy thử lại."
         }
+        return granted
     }
 
     private fun abandonPlaybackAudioFocus() {
@@ -458,7 +460,7 @@ class EnvironmentAudioPlayer(
         seqCounter: AtomicLong,
         isFootstep: Boolean,
     ) {
-        if (released.get()) return
+        if (released.get() || !requestPlaybackAudioFocus()) return
         val seq = synchronized(sfxLock) {
             if (isFootstep) footstepPreparing = true else worldPreparing = true
             seqCounter.incrementAndGet()
@@ -746,9 +748,11 @@ class EnvironmentAudioPlayer(
             }
 
             if (autoPlay) {
-                requestPlaybackAudioFocus()
-                globalPlaying.set(true)
-                _isPlaying.value = true
+                if (requestPlaybackAudioFocus()) {
+                    _playbackError.value = null
+                    globalPlaying.set(true)
+                    _isPlaying.value = true
+                }
             }
             device
         }
@@ -899,9 +903,11 @@ class EnvironmentAudioPlayer(
             }
 
             if (autoPlay) {
-                requestPlaybackAudioFocus()
-                globalPlaying.set(true)
-                _isPlaying.value = true
+                if (requestPlaybackAudioFocus()) {
+                    _playbackError.value = null
+                    globalPlaying.set(true)
+                    _isPlaying.value = true
+                }
             }
             devL to devR
         }
@@ -932,9 +938,11 @@ class EnvironmentAudioPlayer(
             item.copy(isPlaying = !target.isPlaying)
         }
         if (updated != null && updated.isPlaying && !globalPlaying.get()) {
-            requestPlaybackAudioFocus()
-            globalPlaying.set(true)
-            _isPlaying.value = true
+            if (requestPlaybackAudioFocus()) {
+                _playbackError.value = null
+                globalPlaying.set(true)
+                _isPlaying.value = true
+            }
         }
         return updated
     }
@@ -1123,9 +1131,11 @@ class EnvironmentAudioPlayer(
                     syncAllSourcesLocked()
                 }
             }
-            requestPlaybackAudioFocus()
-            globalPlaying.set(true)
-            _isPlaying.value = true
+            if (requestPlaybackAudioFocus()) {
+                _playbackError.value = null
+                globalPlaying.set(true)
+                _isPlaying.value = true
+            }
         } else {
             globalPlaying.set(false)
             _isPlaying.value = false
@@ -1206,65 +1216,21 @@ class EnvironmentAudioPlayer(
 
     private fun runPlaybackLoop() {
         val b = bridge ?: return
-        val minBufBytes = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_FLOAT,
-        ).coerceAtLeast(BLOCK_FRAMES * 2 * 4 * 2)
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .apply {
-                        if (Build.VERSION.SDK_INT >= 32) {
-                            setIsContentSpatialized(true)
-                            setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
-                        }
-                    }
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                    .build(),
-            )
-            .setBufferSizeInBytes(if (Build.VERSION.SDK_INT >= 24) maxOf(minBufBytes, BLOCK_FRAMES * 2 * 4 * 8) else minBufBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
         val planarIn = FloatArray(TOTAL_BRIDGE_SOURCES * BLOCK_FRAMES)
         val stereoOut = FloatArray(BLOCK_FRAMES * 2)
         val performance = SpatialPerformanceMonitor("steam_audio_environment")
-        val bufferController = SpatialAudioBufferController(track, BLOCK_FRAMES, minBufBytes / 8, "steam_audio_environment")
-
         val finished = BooleanArray(MAX_DEVICES)
-        var trackPlaying = false
-        var queued = 0L
-        var played = 0L
-        var lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
+        var output: EnvironmentRealtimeOutput? = null
         var idleWaitStarted = 0L
-        fun updateHead() {
-            val head = track.playbackHeadPosition.toLong() and 0xffffffffL
-            played += (head - lastHead) and 0xffffffffL
-            lastHead = head
-        }
-        fun resetTrack() {
-            track.pause()
-            track.flush()
-            trackPlaying = false
-            queued = 0L
-            played = 0L
-            lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
+        fun resetOutput() {
+            output?.close()
+            output = null
             idleWaitStarted = 0L
             performance.markTrackIdle()
-            bufferController.markIdle()
         }
         try {
             while (scope.isActive && !released.get()) {
+              try {
                 if (hardStopRequested.getAndSet(false)) {
                     synchronized(sfxLock) {
                         footstepTriggerSeq.incrementAndGet(); worldTriggerSeq.incrementAndGet()
@@ -1275,7 +1241,7 @@ class EnvironmentAudioPlayer(
                         footstepSlotActive = false; worldSlotActive = false
                     }
                     b.resetAudioState()
-                    resetTrack()
+                    resetOutput()
                 }
                 val snapshot = _placedDevices.value
                 val anySolo = EnvironmentMixPolicy.hasSolo(snapshot)
@@ -1283,24 +1249,24 @@ class EnvironmentAudioPlayer(
                 val sfxActive = synchronized(sfxLock) { sfxFootstepState.isActive || sfxWorldState.isActive }
                 if (!musicActive && !sfxActive && !b.hasPendingTail()) {
                     releaseDrainedSlots(b)
-                    if (trackPlaying) {
-                        updateHead()
-                        if (played < queued) {
+                    val activeOutput = output
+                    if (activeOutput != null) {
+                        if (!activeOutput.drained()) {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (idleWaitStarted == 0L) idleWaitStarted = now
-                            if (now - idleWaitStarted < 5_000L) {
-                                Thread.sleep(10)
-                                continue
-                            }
-                            DiagnosticLogger.info("EnvironmentAudioPlayer", "playback_drain_timeout")
+                            check(now - idleWaitStarted < 5_000L) { "Không thể xả hết âm thanh đã đệm." }
+                            Thread.sleep(5)
+                            continue
                         }
-                        resetTrack()
+                        resetOutput()
                     }
                     if (!globalPlaying.get()) abandonPlaybackAudioFocus()
                     Thread.sleep(10)
                     continue
                 }
                 idleWaitStarted = 0L
+                // Open before consuming any PCM; fallback cannot lose a rendered block.
+                val activeOutput = output ?: EnvironmentRealtimeOutput.open().also { output = it }
                 finished.fill(false)
 
                 java.util.Arrays.fill(planarIn, 0f)
@@ -1354,7 +1320,6 @@ class EnvironmentAudioPlayer(
                 val rendered = b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)
                 performance.recordRender(System.nanoTime() - renderStarted, BLOCK_FRAMES, SAMPLE_RATE)
                 if (rendered) {
-                    if (!trackPlaying) { track.play(); trackPlaying = true }
                     val duck = focusDuckGain
                     if (duck < 0.999f) {
                         for (i in stereoOut.indices) {
@@ -1362,14 +1327,21 @@ class EnvironmentAudioPlayer(
                         }
                     }
                     var offset = 0
-                    while (offset < stereoOut.size && !released.get()) {
-                        val written = track.write(stereoOut, offset, stereoOut.size - offset, AudioTrack.WRITE_BLOCKING)
-                        check(written > 0 && written % 2 == 0) { "AudioTrack write failed: $written" }
-                        offset += written
-                        queued += written / 2
+                    var lastProgress = android.os.SystemClock.elapsedRealtime()
+                    while (offset < stereoOut.size && !released.get() && !hardStopRequested.get()) {
+                        val written = activeOutput.write(stereoOut, offset, (stereoOut.size - offset) / 2)
+                        if (written > 0) {
+                            offset += written * 2
+                            lastProgress = android.os.SystemClock.elapsedRealtime()
+                        } else {
+                            check(android.os.SystemClock.elapsedRealtime() - lastProgress < 2_000L) {
+                                "Đường phát không phản hồi."
+                            }
+                            Thread.sleep(1)
+                        }
                     }
-                    updateHead()
-                    bufferController.observe(performance.sampleTrack(track))
+                    if (released.get() || hardStopRequested.get()) continue
+                    activeOutput.sample(performance)
                     releaseDrainedSlots(b)
                     // Finish a device only after its final PCM block has been rendered.
                     if (finished.any { it }) synchronized(deviceLock) {
@@ -1408,23 +1380,23 @@ class EnvironmentAudioPlayer(
                 } else if (!released.get()) {
                     error("Steam Audio render failed")
                 }
-            }
-        } catch (t: Throwable) {
-            if (!released.get()) {
-                DiagnosticLogger.error(
-                    component = "EnvironmentAudioPlayer",
-                    event = "playback_loop_error",
-                    message = t.message,
-                    error = t,
-                )
-                globalPlaying.set(false)
-                _isPlaying.value = false
-                abandonPlaybackAudioFocus()
+              } catch (cancelled: CancellationException) {
+                  throw cancelled
+              } catch (t: Exception) {
+                  if (!released.get()) {
+                      DiagnosticLogger.error("EnvironmentAudioPlayer", "playback_loop_error", message = t.message, error = t)
+                      _playbackError.value = "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
+                      globalPlaying.set(false)
+                      _isPlaying.value = false
+                      abandonPlaybackAudioFocus()
+                      hardStopRequested.set(true)
+                      resetOutput()
+                      Thread.sleep(20)
+                  }
+              }
             }
         } finally {
-            runCatching { track.pause() }
-            runCatching { track.flush() }
-            runCatching { track.release() }
+            resetOutput()
         }
     }
 

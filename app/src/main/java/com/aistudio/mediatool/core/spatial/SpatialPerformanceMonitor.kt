@@ -29,6 +29,7 @@ internal class SpatialPerformanceMonitor(private val mode: String) {
     }
 
     fun recordUnderrun() { underruns.incrementAndGet() }
+    fun recordUnderruns(count: Long) { if (count > 0) underruns.addAndGet(count) }
 
     fun markTrackIdle() {
         lastTrackUnderrun = -1

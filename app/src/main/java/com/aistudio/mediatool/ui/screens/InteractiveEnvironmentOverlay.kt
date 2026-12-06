@@ -250,6 +250,10 @@ fun InteractiveEnvironmentOverlay(
     val isSoftFloor = !safePreset.hasFloor || floorMat == AcousticMaterialPreset.CARPET || floorMat == AcousticMaterialPreset.HEAVY_CURTAIN || floorMat == AcousticMaterialPreset.ACOUSTIC_FOAM
     val placedDevices by player.placedDevices.collectAsState()
     val isPlaying by player.isPlaying.collectAsState()
+    val playbackError by player.playbackError.collectAsState()
+    LaunchedEffect(playbackError) {
+        playbackError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+    }
 
     val startZ = remember(roomDims) { 1.65f.coerceIn(0.4f, roomDims.heightZ - 0.25f) }
     var listenerPose by remember(safePreset.id) {

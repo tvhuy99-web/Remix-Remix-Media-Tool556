@@ -307,6 +307,7 @@ public:
 
         sources_.resize(static_cast<size_t>(numSources_));
         sourceSpecs_.resize(static_cast<size_t>(numSources_));
+        renderSpecs_.resize(static_cast<size_t>(numSources_));
         telemetry_.resize(static_cast<size_t>(numSources_));
         inputFifo_.resize(static_cast<size_t>(numSources_));
         for (int i = 0; i < numSources_; ++i) {
@@ -413,6 +414,7 @@ public:
         }
         sources_.clear();
         sourceSpecs_.clear();
+        renderSpecs_.clear();
         telemetry_.clear();
         inputFifo_.clear();
         outputFifo_.clear();
@@ -535,6 +537,12 @@ public:
             clamped.directivityPower = clampF(spec.directivityPower, 0.5f, 8.0f, 1.0f);
 
             const SourceSpec& prev = sourceSpecs_[static_cast<size_t>(index)];
+            if (clamped.x == prev.x && clamped.y == prev.y && clamped.z == prev.z &&
+                clamped.radiusM == prev.radiusM && clamped.gain == prev.gain &&
+                clamped.directivityWeight == prev.directivityWeight &&
+                clamped.directivityPower == prev.directivityPower &&
+                clamped.yawDeg == prev.yawDeg && clamped.pitchDeg == prev.pitchDeg &&
+                clamped.active == prev.active) return;
             const float dx = clamped.x - prev.x;
             const float dy = clamped.y - prev.y;
             const float dz = clamped.z - prev.z;
@@ -765,15 +773,31 @@ public:
 
         ListenerPose listenerSnap{};
         QualitySettings qSnap{};
-        std::vector<SourceSpec> specsSnap;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             listenerSnap = listener_;
             qSnap = quality_;
-            specsSnap = sourceSpecs_;
+            std::copy(sourceSpecs_.begin(), sourceSpecs_.end(), renderSpecs_.begin());
         }
-
+        const auto& specsSnap = renderSpecs_;
         const int activeCount = std::min(numSources_, inputSourceCount);
+        // Normal 512-frame calls do not need an intermediate output FIFO. Preserve the
+        // generic framing path whenever there is pending partial input or queued output.
+        if (numFrames == frameSize_ && inputFifoFill_ == 0 &&
+            outputFifoReadPos_ == outputFifo_.size()) {
+            for (int i = 0; i < numSources_; ++i) {
+                float* dst = inputFifo_[static_cast<size_t>(i)].data();
+                if (i < activeCount && sourceInputs[i]) {
+                    std::memcpy(dst, sourceInputs[i], static_cast<size_t>(frameSize_) * sizeof(float));
+                } else {
+                    std::memset(dst, 0, static_cast<size_t>(frameSize_) * sizeof(float));
+                }
+            }
+            processExactFrameLocked(listenerSnap, qSnap, specsSnap, outStereoInterleaved);
+            outputFifo_.clear();
+            outputFifoReadPos_ = 0;
+            return true;
+        }
         int inOffset = 0;
         while (inOffset < numFrames) {
             const int space = frameSize_ - inputFifoFill_;
@@ -826,9 +850,9 @@ public:
     // Feeds silence through the engine to capture the natural room reverb tail (for offline export).
     bool processTail(int numFrames, float* outStereoInterleaved) {
         if (!initialized_ || !outStereoInterleaved || numFrames <= 0) return false;
-        std::vector<float> zeros(static_cast<size_t>(numFrames), 0.0f);
-        std::vector<const float*> ptrs(static_cast<size_t>(numSources_), zeros.data());
-        return processBlock(ptrs.data(), numSources_, numFrames, outStereoInterleaved);
+        // processBlock already treats a missing source pointer as silence.
+        const float* ptrs[kMaxEnvironmentSources]{};
+        return processBlock(ptrs, numSources_, numFrames, outStereoInterleaved);
     }
 
     bool getSourceTelemetry(int index, SourceTelemetry& out) const {
@@ -1398,6 +1422,7 @@ private:
         iplSimulatorCommit(simulator_);
         if (!anyActiveSource) {
             if (runReflections) {
+                std::lock_guard<std::mutex> stateLock(stateMutex_);
                 lastReflRunTime_ = std::chrono::steady_clock::now();
             }
             return;
@@ -1405,6 +1430,7 @@ private:
         iplSimulatorRunDirect(simulator_);
         if (runReflections && qSnap.enableReflections) {
             iplSimulatorRunReflections(simulator_);
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
             lastReflRunTime_ = std::chrono::steady_clock::now();
         }
 
@@ -1441,11 +1467,8 @@ private:
     }
 
     void simulationWorkerLoop() {
-        constexpr auto kMinReflInterval = std::chrono::milliseconds(50); // ~20 Hz cap for ray tracing
+        constexpr auto kMinReflInterval = std::chrono::milliseconds(50);
         while (!stopWorker_.load(std::memory_order_acquire)) {
-            bool needScene = false;
-            bool needDirect = false;
-            bool needRefl = false;
             {
                 std::unique_lock<std::mutex> lock(stateMutex_);
                 workerCv_.wait(lock, [this]() {
@@ -1453,24 +1476,35 @@ private:
                            sceneDirty_ || directDirty_ || reflectionsDirty_;
                 });
                 if (stopWorker_.load(std::memory_order_acquire)) break;
-
-                const auto now = std::chrono::steady_clock::now();
-                const bool reflReady = (now - lastReflRunTime_) >= kMinReflInterval;
-
+                // Do not poll/sleep while waiting for the next allowed reflection update.
+                if (!sceneDirty_ && !directDirty_ && reflectionsDirty_) {
+                    const auto due = lastReflRunTime_ + kMinReflInterval;
+                    if (std::chrono::steady_clock::now() < due) {
+                        workerCv_.wait_until(lock, due, [this]() {
+                            return stopWorker_.load(std::memory_order_acquire) || sceneDirty_ || directDirty_;
+                        });
+                    }
+                }
+            }
+            // Acquire in the same order as runSimulationSync. Only claim dirty work after
+            // owning the simulator; a synchronous exporter can never miss an in-flight update.
+            std::lock_guard<std::mutex> simLock(simRunMutex_);
+            bool needScene = false;
+            bool needDirect = false;
+            bool needRefl = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (stopWorker_.load(std::memory_order_acquire)) break;
+                const bool reflReady = std::chrono::steady_clock::now() - lastReflRunTime_ >= kMinReflInterval;
                 needScene = sceneDirty_;
                 needDirect = directDirty_ || sceneDirty_;
                 needRefl = sceneDirty_ || (reflectionsDirty_ && reflReady);
-
                 sceneDirty_ = false;
                 directDirty_ = false;
                 if (needRefl) reflectionsDirty_ = false;
             }
             if (needScene || needDirect || needRefl) {
-                std::lock_guard<std::mutex> simLock(simRunMutex_);
                 rebuildSceneAndSimulateLocked(needScene, needRefl);
-            } else {
-                // Reflections pending throttle window: sleep briefly so final move position is traced.
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
         }
     }
@@ -1510,6 +1544,7 @@ private:
 
     std::vector<SourceSlot> sources_;
     std::vector<SourceSpec> sourceSpecs_;
+    std::vector<SourceSpec> renderSpecs_; // allocated once, render thread only
     std::vector<SourceTelemetry> telemetry_;
 
     // Click-free arbitrary-block-size framing FIFOs

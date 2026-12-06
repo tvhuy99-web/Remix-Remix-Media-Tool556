@@ -135,6 +135,7 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     HEAD_TRACKING("Xoay theo điện thoại"),
     RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
     LIVE_QUALITY("Chất lượng âm thanh"),
+    IR_DURATION("Thời lượng phản xạ phòng"),
     DOPPLER("Đổi cao độ khi di chuyển"),
 }
 
@@ -728,6 +729,12 @@ fun InteractiveEnvironmentOverlay(
             EnvironmentQualityTier.HIGH_FIDELITY -> "Chi tiết cao"
             EnvironmentQualityTier.ULTRA_OFFLINE -> "Ultra"
         }
+        EnvironmentSettingItem.IR_DURATION -> {
+            val seconds = player.reflectionDurationSeconds(liveSimOptions)
+            val mode = if (liveSimOptions.qualityTier.fullConvolution) "Tự nhiên theo phòng (luôn bật ở Ultra)"
+                else if (liveSimOptions.longRoomIr) "Tự nhiên theo phòng" else "Tiêu chuẩn"
+            "Thời lượng phản xạ: $mode, $seconds giây dự kiến."
+        }
     }
 
     fun handleEnvSettingAdjust(item: EnvironmentSettingItem, isUp: Boolean) {
@@ -800,14 +807,20 @@ fun InteractiveEnvironmentOverlay(
                 sfx.playAdjustTick(next.enableDoppler)
                 speak(describeEnvSetting(item))
             }
-            EnvironmentSettingItem.LIVE_QUALITY -> {
+            EnvironmentSettingItem.LIVE_QUALITY, EnvironmentSettingItem.IR_DURATION -> {
+                if (item == EnvironmentSettingItem.IR_DURATION && liveSimOptions.qualityTier.fullConvolution) {
+                    speak(describeEnvSetting(item))
+                    return
+                }
                 if (isLoadingDevice) {
                     speak("Đang nạp loa. Hãy thử lại.")
                     return
                 }
                 val tiers = EnvironmentQualityTier.entries
                 val nextTier = tiers[(liveSimOptions.qualityTier.ordinal + if (isUp) 1 else tiers.size - 1) % tiers.size]
-                val nextOpts = liveSimOptions.copy(qualityTier = nextTier)
+                val nextOpts = if (item == EnvironmentSettingItem.IR_DURATION)
+                    liveSimOptions.copy(longRoomIr = !liveSimOptions.longRoomIr)
+                else liveSimOptions.copy(qualityTier = nextTier)
                 isSwitchingQuality = true
                 speak("Đang chuẩn bị chất lượng âm thanh.")
                 scope.launch {
@@ -1331,6 +1344,7 @@ fun InteractiveEnvironmentOverlay(
                     currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.RECENTER_HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
+                    currentItem == EnvironmentSettingItem.IR_DURATION ||
                     currentItem == EnvironmentSettingItem.DOPPLER
                 ) {
                     handleEnvSettingAdjust(currentItem, isUp = true)

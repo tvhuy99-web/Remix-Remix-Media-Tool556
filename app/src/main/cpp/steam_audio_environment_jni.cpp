@@ -293,7 +293,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jboolean enableAirAbsorption,
     jboolean enableReflections,
     jboolean fullConvolution,
-    jboolean enableDoppler
+    jboolean enableDoppler,
+    jboolean allowIrResize
 ) {
     auto* session = fromHandle(handle);
     if (!session) return JNI_FALSE;
@@ -313,7 +314,7 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     q.enableAirAbsorption = (enableAirAbsorption == JNI_TRUE);
     q.enableReflections = (enableReflections == JNI_TRUE);
     q.enableDoppler = (enableDoppler == JNI_TRUE);
-    return session->engine.setQualitySettings(q, fullConvolution == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+    return session->engine.setQualitySettings(q, fullConvolution == JNI_TRUE, allowIrResize == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

@@ -34,7 +34,6 @@ object EnvironmentAudioExporter {
     private const val SAMPLE_RATE = EnvironmentAudioPlayer.SAMPLE_RATE
     private const val FRAME_SIZE = 512
     private const val BLOCK_FRAMES = FRAME_SIZE
-    private const val MAX_TAIL_SECONDS = 30 // fail explicitly if SDK never settles; never silently truncate
 
     data class ExportResult(
         val savedDisplayName: String,
@@ -66,17 +65,19 @@ object EnvironmentAudioExporter {
             MediaCachePins.retainFiles(audible.map { it.pcmFile }).use {
             val maxFrames = audible.maxOf { it.totalFrames }
             val loopSeams = audible.map { dev -> dev.loopSeam ?: EnvironmentLoopSeam.read(listOf(dev.pcmFile), dev.totalFrames, SAMPLE_RATE).single() }
-            SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f, MAX_TAIL_SECONDS + 1), "xuất môi trường 3D")
+            val plan = EnvironmentReflectionPlan.resolve(preset.toEnvironmentConfig(), simulationOptions)
+            val tailWatchdogSec = plan.drainWatchdogSec
+            SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f, tailWatchdogSec + 1), "xuất môi trường 3D")
 
-            if (simulationOptions.qualityTier.fullConvolution) {
-                EnvironmentQualityAdmission.requireSwitchMemory(context, simulationOptions.qualityTier, audible.size)
+            if (simulationOptions.qualityTier.fullConvolution || simulationOptions.longRoomIr) {
+                EnvironmentQualityAdmission.requireSwitchMemory(context, simulationOptions.qualityTier, audible.size, plan.capacitySec)
             }
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
                 frameSize = FRAME_SIZE,
                 maxSources = audible.size, // Same quality, compact indices for sources actually exported.
                 maxOrder = simulationOptions.qualityTier.reflectionCapacityOrder,
-                maxDurationSec = 2.5f, // same supported IR capacity as the live engine
+                maxDurationSec = plan.capacitySec, // identical room-derived capacity as live
                 sofaPath = sofaHrtfPath,
                 qualityTier = simulationOptions.qualityTier,
             ) ?: error("Không khởi tạo được Steam Audio/HRTF đã chọn để xuất tệp.")
@@ -105,7 +106,7 @@ object EnvironmentAudioExporter {
                     sources = emptyList(),
                 )
                 headphoneEq?.let { bridge.setHeadphoneEq(it) }
-                check(bridge.applyConfig(baseConfig, runSync = false)) { "Không áp dụng được cấu hình môi trường 3D" }
+                check(bridge.applyConfig(baseConfig, runSync = false, plan = plan)) { "Không áp dụng được cấu hình môi trường 3D" }
                 for (i in audible.indices) {
                     bridge.updateSource(
                         EnvironmentSource(
@@ -136,7 +137,7 @@ object EnvironmentAudioExporter {
                         "Không tạo được độ phân giải không gian đã chọn."
                     }
                     if (safeOptions.enableReflections) check(field.simulatedChannels == tier.ambisonicsChannels &&
-                        field.irFrames >= kotlin.math.ceil(tier.durationSec * SAMPLE_RATE).toInt()) {
+                        field.irFrames >= kotlin.math.ceil(plan.durationSec * SAMPLE_RATE).toInt()) {
                         "Mô phỏng phản xạ chưa đủ kênh hoặc độ dài; không xuất tệp chất lượng thấp hơn."
                     }
                 }
@@ -144,7 +145,7 @@ object EnvironmentAudioExporter {
 
                 // Query actual native latency, and drain the SDK's real effect state.
                 val latencyFrames = bridge.processingLatencyFrames().toLong()
-                val tailLimit = maxFrames + SAMPLE_RATE.toLong() * MAX_TAIL_SECONDS
+                val tailLimit = maxFrames + SAMPLE_RATE.toLong() * tailWatchdogSec
                 var skipped = 0L
                 var writtenFrames = 0L
                 BufferedOutputStream(FileOutputStream(rawPcm), 65536).use { out ->
@@ -226,7 +227,7 @@ object EnvironmentAudioExporter {
                     // Preserve the full final padded block, then drain every DSP stage.
                     while (writtenFrames < maxFrames || bridge.hasPendingTail()) {
                         currentCoroutineContext().ensureActive()
-                        check(writtenFrames < tailLimit) { "Đuôi vang chưa kết thúc sau $MAX_TAIL_SECONDS giây; không xuất tệp bị cắt." }
+                        check(writtenFrames < tailLimit) { "Đuôi vang chưa kết thúc sau $tailWatchdogSec giây; không xuất tệp bị cắt." }
                         if (writtenFrames >= nextDiskCheck) {
                             SpatialStorageBudget.requireFree(tempDir)
                             nextDiskCheck = writtenFrames + SAMPLE_RATE * 5L

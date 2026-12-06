@@ -29,10 +29,13 @@ class SteamAudioEnvironmentBridge private constructor(
     val isOpen: Boolean
         get() = handleRef.get() != 0L
 
-    fun applyConfig(config: AcousticEnvironmentConfig, runSync: Boolean = false): Boolean {
+    fun applyConfig(config: AcousticEnvironmentConfig, runSync: Boolean = false): Boolean =
+        applyConfig(config, runSync, null)
+
+    internal fun applyConfig(config: AcousticEnvironmentConfig, runSync: Boolean, plan: EnvironmentReflectionPlan?): Boolean {
         return lifetime.write {
             val h = handleRef.get()
-            if (h == 0L || !updateSimulationOptions(config.options)) return false
+            if (h == 0L || !updateSimulationOptions(config.options, plan)) return false
 
             val safeRoom = config.room.sanitized()
             val ok = nativeSetRoomGeometry(
@@ -105,15 +108,18 @@ class SteamAudioEnvironmentBridge private constructor(
         }
     }
 
-    fun updateSimulationOptions(options: EnvironmentSimulationOptions): Boolean = lifetime.write {
+    fun updateSimulationOptions(options: EnvironmentSimulationOptions): Boolean =
+        updateSimulationOptions(options, null)
+
+    internal fun updateSimulationOptions(options: EnvironmentSimulationOptions, plan: EnvironmentReflectionPlan?): Boolean = lifetime.write {
             val h = handleRef.get()
             if (h == 0L) return false
             val q = options.qualityTier
             nativeSetQuality(
                 handle = h,
                 numRays = q.numRays,
-                numBounces = q.numBounces,
-                durationSec = q.durationSec,
+                numBounces = plan?.numBounces ?: q.numBounces,
+                durationSec = plan?.durationSec ?: q.durationSec,
                 ambisonicsOrder = q.ambisonicsOrder,
                 occlusionSamples = q.occlusionSamples,
                 numTransmissionRays = q.numTransmissionRays,
@@ -127,6 +133,7 @@ class SteamAudioEnvironmentBridge private constructor(
                 enableReflections = options.enableReflections,
                 fullConvolution = q.fullConvolution,
                 enableDoppler = options.enableDoppler,
+                allowIrResize = plan != null,
             )
     }
 
@@ -387,6 +394,7 @@ class SteamAudioEnvironmentBridge private constructor(
         enableReflections: Boolean,
         fullConvolution: Boolean,
         enableDoppler: Boolean,
+        allowIrResize: Boolean,
     ): Boolean
 
     private external fun nativeIsFullConvolution(handle: Long): Boolean

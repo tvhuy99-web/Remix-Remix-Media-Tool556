@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -218,9 +219,13 @@ public:
         }
         maxOrder_ = maxOrder; // requested room capability, not allocated capacity
         allocatedOrder_ = reflectionCapacityOrder(maxOrder_, fullConvolution ? maxOrder_ : 1);
-        maxDurationSec_ = clampF(maxDurationSec, 0.5f, 4.0f, 2.0f);
+        if (!validIrDuration(maxDurationSec)) {
+            errorOut = "IR duration exceeds representable capacity";
+            return false;
+        }
+        maxDurationSec_ = maxDurationSec;
         maxAmbisonicChannels_ = ambisonicChannels(allocatedOrder_);
-        maxIrSamples_ = static_cast<int>(std::ceil(maxDurationSec_ * static_cast<float>(sampleRate_)));
+        maxIrSamples_ = irSamples(maxDurationSec_);
 
         // ~10 ms 1-pole smoothing coefficient for click-free gain & mix transitions
         gainSmoothCoeff_ = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.010f * static_cast<float>(sampleRate_)));
@@ -576,14 +581,16 @@ public:
         workerCv_.notify_one();
     }
 
-    bool setQualitySettings(const QualitySettings& q, bool fullConvolution) {
+    bool setQualitySettings(const QualitySettings& q, bool fullConvolution, bool allowIrResize = false) {
         const auto requested = fullConvolution ? IPL_REFLECTIONEFFECTTYPE_CONVOLUTION : IPL_REFLECTIONEFFECTTYPE_HYBRID;
         // Capacity checks are explicit: do not label a clamped configuration Ultra.
         if (!initialized_ || !supportsAmbisonics(q.ambisonicsOrder) ||
-            q.ambisonicsOrder > maxOrder_ || q.durationSec > maxDurationSec_) return false;
+            q.ambisonicsOrder > maxOrder_ || !validIrDuration(q.durationSec) || q.numBounces < 1 ||
+            (!allowIrResize && q.durationSec > maxDurationSec_)) return false;
         const int nextCapacity = reflectionCapacityOrder(maxOrder_, q.ambisonicsOrder);
-        if (requested != reflectionType_ || nextCapacity != allocatedOrder_)
-            return switchReflectionType(requested, q, nextCapacity);
+        const float nextDuration = allowIrResize ? std::max(2.5f, q.durationSec) : maxDurationSec_;
+        if (requested != reflectionType_ || nextCapacity != allocatedOrder_ || nextDuration != maxDurationSec_)
+            return switchReflectionType(requested, q, nextCapacity, nextDuration);
         std::lock_guard<std::mutex> audioLock(audioMutex_);
         {
             std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -609,8 +616,8 @@ public:
                 reflectionResetPending_.store(true, std::memory_order_release);
             }
             quality_.numRays = std::max(256, std::min(4096, q.numRays));
-            quality_.numBounces = std::max(1, std::min(16, q.numBounces));
-            quality_.durationSec = clampF(q.durationSec, 0.3f, maxDurationSec_, 1.5f);
+            quality_.numBounces = q.numBounces; // requested ray depth, no legacy 16-bounce clamp
+            quality_.durationSec = q.durationSec; // validated before publication
             quality_.ambisonicsOrder = nextOrder;
             quality_.occlusionSamples = std::max(4, std::min(64, q.occlusionSamples));
             quality_.numTransmissionRays = std::max(1, std::min(8, q.numTransmissionRays));
@@ -1041,7 +1048,17 @@ private:
     // Keep the old simulator and effects until all candidate allocations AND
     // the first reflection simulation succeed. Existing source slots, direct
     // effects, HRTF, EQ and room geometry are retained.
-    bool switchReflectionType(IPLReflectionEffectType requested, const QualitySettings& q, int nextOrder) {
+    bool validIrDuration(float duration) const {
+        // SDK sample counts are signed ints; reserve room for multi-channel FFT
+        // indexing, not an acoustic/user-facing duration ceiling.
+        return std::isfinite(duration) && duration >= 0.3f &&
+            std::ceil(static_cast<double>(duration) * sampleRate_) <= std::numeric_limits<int>::max() / 32.0;
+    }
+    int irSamples(float duration) const {
+        return static_cast<int>(std::ceil(static_cast<double>(duration) * sampleRate_));
+    }
+
+    bool switchReflectionType(IPLReflectionEffectType requested, const QualitySettings& q, int nextOrder, float nextDuration) {
         std::lock_guard<std::mutex> preparationLock(reflectionPreparationMutex_);
         std::lock_guard<std::mutex> simLock(simRunMutex_);
         std::lock_guard<std::mutex> audioLock(audioMutex_);
@@ -1051,6 +1068,8 @@ private:
         auto settings = simulationSettings_;
         settings.reflectionType = requested;
         settings.maxOrder = nextOrder;
+        settings.maxDuration = nextDuration;
+        const int nextIrSamples = irSamples(nextDuration);
         const int nextChannels = ambisonicChannels(nextOrder);
         IPLSimulator next = nullptr;
         if (iplSimulatorCreate(context_, &settings, &next) != IPL_STATUS_SUCCESS || !next) {
@@ -1095,7 +1114,7 @@ private:
         for (size_t i = 0; i < sources_.size(); ++i) {
             if (iplSourceCreate(next, &sourceSettings, &stagedSources[i]) != IPL_STATUS_SUCCESS ||
                 !stagedSources[i] || (sources_[i].reflectionEffect &&
-                    !createReflectionEffect(stagedEffects[i], requested, nextChannels))) {
+                    !createReflectionEffect(stagedEffects[i], requested, nextChannels, nextIrSamples))) {
                 dispose(next, stagedSources, stagedEffects, stagedRegistered);
                 return false;
             }
@@ -1109,6 +1128,8 @@ private:
             previous = quality_;
         }
         const auto previousType = reflectionType_;
+        const float previousDuration = maxDurationSec_;
+        const int previousIrSamples = maxIrSamples_;
         const bool previousReset = reflectionResetPending_.load(std::memory_order_acquire);
         std::vector<IPLSimulationOutputs> oldOutputs(sources_.size());
         std::vector<SourceTelemetry> oldTelemetry;
@@ -1130,6 +1151,8 @@ private:
             slot.simRegistered = false;
         }
         reflectionType_ = requested;
+        maxDurationSec_ = nextDuration;
+        maxIrSamples_ = nextIrSamples;
         updateQualitySettings(q);
         rebuildSceneAndSimulateLocked(false, true);
 
@@ -1158,6 +1181,8 @@ private:
                 stagedRegistered[i] = currentRegistered;
             }
             reflectionType_ = previousType;
+            maxDurationSec_ = previousDuration;
+            maxIrSamples_ = previousIrSamples;
             updateQualitySettings(previous);
             reflectionResetPending_.store(previousReset, std::memory_order_release);
             {
@@ -1205,13 +1230,13 @@ private:
     }
 
     bool createReflectionEffect(IPLReflectionEffect& effect) {
-        return createReflectionEffect(effect, reflectionType_, maxAmbisonicChannels_);
+        return createReflectionEffect(effect, reflectionType_, maxAmbisonicChannels_, maxIrSamples_);
     }
 
-    bool createReflectionEffect(IPLReflectionEffect& effect, IPLReflectionEffectType type, int channels) {
+    bool createReflectionEffect(IPLReflectionEffect& effect, IPLReflectionEffectType type, int channels, int irFrames) {
         IPLReflectionEffectSettings settings{};
         settings.type = type;
-        settings.irSize = maxIrSamples_;
+        settings.irSize = irFrames;
         settings.numChannels = channels;
         const auto status = iplReflectionEffectCreate(context_, &audioSettings_, &settings, &effect);
         if (status != IPL_STATUS_SUCCESS || !effect) {

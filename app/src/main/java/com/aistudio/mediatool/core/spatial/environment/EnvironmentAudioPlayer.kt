@@ -241,6 +241,8 @@ class EnvironmentAudioPlayer(
 
     private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
     @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions()
+    private val roomAcoustics = roomPreset.toEnvironmentConfig()
+    fun reflectionDurationSeconds(options: EnvironmentSimulationOptions): Float = EnvironmentReflectionPlan.resolve(roomAcoustics, options).durationSec
     private val devices = mutableListOf<PlacedAudioDevice>()
     private val deviceReaders = arrayOfNulls<BufferedPcmReader>(MAX_DEVICES)
     private val deviceCursorFrames = Array(MAX_DEVICES) { AtomicLong(0L) }
@@ -662,17 +664,19 @@ class EnvironmentAudioPlayer(
     // Mix-only changes remain lightweight. Tier changes must drain the old engine.
     fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
         val sanitized = EnvironmentMixPolicy.options(options)
-        check(!qualityChanging.get() && sanitized.qualityTier == simulationOptions.qualityTier)
-        check(bridge?.updateSimulationOptions(sanitized) == true)
+        check(!qualityChanging.get() && sanitized.qualityTier == simulationOptions.qualityTier &&
+            sanitized.longRoomIr == simulationOptions.longRoomIr)
+        check(bridge?.updateSimulationOptions(sanitized, EnvironmentReflectionPlan.resolve(roomAcoustics, sanitized)) == true)
         simulationOptions = sanitized
     }
 
     private suspend fun awaitIdle() {
         val start = android.os.SystemClock.elapsedRealtime()
+        val watchdogMs = (EnvironmentReflectionPlan.resolve(roomAcoustics, simulationOptions).drainWatchdogSec + 5L) * 1000L
         while (!renderIdle.get()) {
             currentCoroutineContext().ensureActive()
             check(!released.get() && playbackJob?.isActive == true) { "Môi trường 3D đã đóng." }
-            check(android.os.SystemClock.elapsedRealtime() - start < 35_000L) {
+            check(android.os.SystemClock.elapsedRealtime() - start < watchdogMs) {
                 "Chưa xả hết âm thanh cũ. Hãy thử lại."
             }
             delay(10)
@@ -688,14 +692,17 @@ class EnvironmentAudioPlayer(
                 val next = EnvironmentMixPolicy.options(options)
                 val old = simulationOptions
                 if (next == old) return@withLock
+                val oldPlan = EnvironmentReflectionPlan.resolve(roomAcoustics, old)
+                val nextPlan = EnvironmentReflectionPlan.resolve(roomAcoustics, next)
                 if (old.qualityTier.fullConvolution != next.qualityTier.fullConvolution ||
-                    old.qualityTier.reflectionCapacityOrder != next.qualityTier.reflectionCapacityOrder) {
-                    EnvironmentQualityAdmission.requireSwitchMemory(appContext, next.qualityTier, TOTAL_BRIDGE_SOURCES)
+                    old.qualityTier.reflectionCapacityOrder != next.qualityTier.reflectionCapacityOrder ||
+                    oldPlan.capacitySec != nextPlan.capacitySec) {
+                    EnvironmentQualityAdmission.requireSwitchMemory(appContext, next.qualityTier, TOTAL_BRIDGE_SOURCES, nextPlan.capacitySec)
                 }
                 pauseAll()
                 awaitIdle()
                 val engine = checkNotNull(bridge)
-                check(engine.updateSimulationOptions(next)) {
+                check(engine.updateSimulationOptions(next, nextPlan)) {
                     "Không thể chuẩn bị chất lượng đã chọn. Cấu hình trước đó được giữ nguyên."
                 }
                 engine.runSimulationSync()
@@ -708,6 +715,7 @@ class EnvironmentAudioPlayer(
                 DiagnosticLogger.info("EnvironmentAudioPlayer", "quality_applied", fields = mapOf(
                     "tier" to next.qualityTier.name, "full_convolution" to next.qualityTier.fullConvolution,
                     "ambisonics_order" to field.activeOrder, "ambisonics_capacity_channels" to field.capacityChannels,
+                    "ir_duration_sec" to nextPlan.durationSec, "reflection_bounces" to nextPlan.numBounces,
                 ))
             } finally {
                 qualityChanging.set(false)

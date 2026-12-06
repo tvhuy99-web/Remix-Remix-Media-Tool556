@@ -325,6 +325,8 @@ data class EnvironmentSimulationOptions(
     val enableReflections: Boolean = true,
     // Physical time-of-flight is always active; optional pitch change on motion.
     val enableDoppler: Boolean = false,
+    // Ultra always uses a room-derived IR; other tiers can opt in.
+    val longRoomIr: Boolean = false,
 )
 
 /**

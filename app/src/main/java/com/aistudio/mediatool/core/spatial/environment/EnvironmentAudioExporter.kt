@@ -34,6 +34,7 @@ object EnvironmentAudioExporter {
     private const val SAMPLE_RATE = EnvironmentAudioPlayer.SAMPLE_RATE
     private const val FRAME_SIZE = 512
     private const val BLOCK_FRAMES = FRAME_SIZE
+    private const val MAX_TAIL_SECONDS = 30 // fail explicitly if SDK never settles; never silently truncate
 
     data class ExportResult(
         val savedDisplayName: String,
@@ -66,7 +67,8 @@ object EnvironmentAudioExporter {
             }
 
             val maxFrames = audible.maxOf { it.totalFrames }
-            SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f), "xuất môi trường 3D")
+            SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f) +
+                2L * SpatialStorageBudget.framesBytes(SAMPLE_RATE.toLong() * MAX_TAIL_SECONDS), "xuất môi trường 3D")
 
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
@@ -138,15 +140,9 @@ object EnvironmentAudioExporter {
                 bridge.runSimulationSync()
                 currentCoroutineContext().ensureActive()
 
-                val maxRt60 = audible.indices
-                    .mapNotNull { bridge.readSourceTelemetry(it)?.averageRt60Seconds }
-                    .filter { it.isFinite() && it > 0.05f }
-                    .maxOrNull() ?: 1.2f
-                val tailSec = if (safeOptions.enableReflections) (maxRt60 * 1.15f).coerceIn(0.6f, 4.0f) else 0f
-                // The native limiter has 3 ms latency; always drain direct/HRTF state.
-                val latencyFrames = (SAMPLE_RATE * 0.003f).toLong()
-                val tailFrames = (SAMPLE_RATE * tailSec).toLong() + FRAME_SIZE
-                val totalRenderFrames = maxFrames + tailFrames
+                // Query actual native latency, and drain the SDK's real effect state.
+                val latencyFrames = bridge.limiterLatencyFrames().toLong()
+                val tailLimit = maxFrames + SAMPLE_RATE.toLong() * MAX_TAIL_SECONDS
                 var skipped = 0L
                 var writtenFrames = 0L
                 BufferedOutputStream(FileOutputStream(rawPcm), 65536).use { out ->
@@ -160,7 +156,7 @@ object EnvironmentAudioExporter {
                     fun writeBlock() {
                         val start = minOf(BLOCK_FRAMES.toLong(), latencyFrames - skipped).toInt()
                         skipped += start
-                        val count = minOf((BLOCK_FRAMES - start).toLong(), totalRenderFrames - writtenFrames).toInt()
+                        val count = BLOCK_FRAMES - start
                         floatBuf.clear()
                         for (i in start * 2 until (start + count) * 2) {
                             val s = stereoOut[i]
@@ -213,16 +209,22 @@ object EnvironmentAudioExporter {
                         }
                         writeBlock()
                         rendered += chunk
-                        onProgress((rendered.toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.85f))
+                        onProgress((0.85f * rendered.toFloat() / maxFrames.toFloat()).coerceIn(0f, 0.85f))
                     }
 
-                    // Render natural room reverb tail
-                    while (writtenFrames < totalRenderFrames) {
+                    // Preserve the full final padded block, then drain every DSP stage.
+                    while (writtenFrames < maxFrames || bridge.hasPendingTail()) {
                         currentCoroutineContext().ensureActive()
+                        check(writtenFrames < tailLimit) { "Đuôi vang chưa kết thúc sau $MAX_TAIL_SECONDS giây; không xuất tệp bị cắt." }
+                        if (writtenFrames >= nextDiskCheck) {
+                            SpatialStorageBudget.requireFree(tempDir)
+                            nextDiskCheck = writtenFrames + SAMPLE_RATE * 5L
+                        }
                         check(bridge.processTail(stereoOut, BLOCK_FRAMES)) { "Lỗi xả đuôi vang môi trường 3D" }
                         writeBlock()
-                        onProgress((writtenFrames.toFloat() / totalRenderFrames.toFloat()).coerceIn(0f, 0.90f))
+                        onProgress(0.85f)
                     }
+                    onProgress(0.90f)
                     out.flush()
                 }
 

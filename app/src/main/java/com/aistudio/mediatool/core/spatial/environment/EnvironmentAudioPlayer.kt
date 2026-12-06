@@ -148,7 +148,6 @@ class EnvironmentAudioPlayer(
         const val SAMPLE_RATE = 48000
         private const val FRAME_SIZE = 512
         private const val BLOCK_FRAMES = 512 // ~10.6 ms latency for crisp 3D footsteps & wall bumps
-        private const val TAIL_HOLD_BLOCKS = 220 // ~2.3s room reverb tail after last SFX/pause
     }
 
     private val appContext = context.applicationContext
@@ -174,6 +173,7 @@ class EnvironmentAudioPlayer(
             -> {
                 hasAudioFocus = false
                 focusDuckGain = 1.0f
+                hardStopRequested.set(true)
                 pauseAll()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -189,7 +189,9 @@ class EnvironmentAudioPlayer(
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                hardStopRequested.set(true)
                 pauseAll()
+                abandonPlaybackAudioFocus()
             }
         }
     }
@@ -233,9 +235,9 @@ class EnvironmentAudioPlayer(
     private val worldTriggerSeq = AtomicLong(0L)
     @Volatile private var footstepSlotActive = false
     @Volatile private var worldSlotActive = false
-    @Volatile private var footstepHoldBlocks = 0
-    @Volatile private var worldHoldBlocks = 0
-    @Volatile private var tailHoldBlocksRemaining = 0
+    private var footstepPreparing = false // guarded by sfxLock
+    private var worldPreparing = false
+    private val hardStopRequested = AtomicBoolean(false)
 
     private val _placedDevices = MutableStateFlow<List<PlacedAudioDevice>>(emptyList())
     val placedDevices: StateFlow<List<PlacedAudioDevice>> = _placedDevices.asStateFlow()
@@ -456,7 +458,10 @@ class EnvironmentAudioPlayer(
         isFootstep: Boolean,
     ) {
         if (released.get()) return
-        val seq = seqCounter.incrementAndGet()
+        val seq = synchronized(sfxLock) {
+            if (isFootstep) footstepPreparing = true else worldPreparing = true
+            seqCounter.incrementAndGet()
+        }
         val src = EnvironmentSource(
             index = slotIndex,
             label = label,
@@ -467,29 +472,25 @@ class EnvironmentAudioPlayer(
             gain = sourceGain,
             active = true,
         ).clampedTo(roomDims())
-        if (isFootstep) {
-            footstepSlotActive = true
-            footstepHoldBlocks = TAIL_HOLD_BLOCKS
-        } else {
-            worldSlotActive = true
-            worldHoldBlocks = TAIL_HOLD_BLOCKS
-        }
         scope.launch {
-            if (released.get() || seqCounter.get() != seq) return@launch
-            bridge?.updateSource(src)
-            bridge?.runDirectSimulationSync()
-            if (released.get() || seqCounter.get() != seq) return@launch
-            synchronized(sfxLock) {
-                state.samples = clip
-                state.cursor = 0
-                state.gain = clipGain
+            try {
+                if (released.get() || seqCounter.get() != seq) return@launch
+                bridge?.updateSource(src)
+                bridge?.runDirectSimulationSync()
+                synchronized(sfxLock) {
+                    if (released.get() || seqCounter.get() != seq || hardStopRequested.get()) return@synchronized
+                    if (isFootstep) footstepSlotActive = true else worldSlotActive = true
+                    state.samples = clip
+                    state.cursor = 0
+                    state.gain = clipGain
+                }
+            } finally {
+                synchronized(sfxLock) {
+                    if (seqCounter.get() == seq) {
+                        if (isFootstep) footstepPreparing = false else worldPreparing = false
+                    }
+                }
             }
-            if (isFootstep) {
-                footstepHoldBlocks = TAIL_HOLD_BLOCKS
-            } else {
-                worldHoldBlocks = TAIL_HOLD_BLOCKS
-            }
-            tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         }
     }
 
@@ -760,7 +761,6 @@ class EnvironmentAudioPlayer(
                 requestPlaybackAudioFocus()
                 globalPlaying.set(true)
                 _isPlaying.value = true
-                tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
             }
             device
         }
@@ -913,7 +913,6 @@ class EnvironmentAudioPlayer(
                 requestPlaybackAudioFocus()
                 globalPlaying.set(true)
                 _isPlaying.value = true
-                tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
             }
             devL to devR
         }
@@ -937,6 +936,10 @@ class EnvironmentAudioPlayer(
 
     fun toggleDevicePlayback(deviceId: String): PlacedAudioDevice? {
         val updated = updateDeviceOrGroup(deviceId) { target, item ->
+            if (!target.isPlaying && deviceCursorFrames[item.slotIndex].get() >= item.totalFrames) {
+                pendingSeekFrames[item.slotIndex].set(0L)
+                deviceCursorFrames[item.slotIndex].set(0L)
+            }
             item.copy(isPlaying = !target.isPlaying)
         }
         if (updated != null && updated.isPlaying && !globalPlaying.get()) {
@@ -944,7 +947,6 @@ class EnvironmentAudioPlayer(
             globalPlaying.set(true)
             _isPlaying.value = true
         }
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         return updated
     }
 
@@ -1015,7 +1017,6 @@ class EnvironmentAudioPlayer(
             if (devices.isEmpty()) {
                 globalPlaying.set(false)
                 _isPlaying.value = false
-                abandonPlaybackAudioFocus()
             }
             toRemove
         }
@@ -1102,7 +1103,12 @@ class EnvironmentAudioPlayer(
             synchronized(deviceLock) {
                 if (devices.isNotEmpty() && devices.none { it.isPlaying }) {
                     for (i in devices.indices) {
-                        devices[i] = devices[i].copy(isPlaying = true)
+                        val device = devices[i]
+                        if (deviceCursorFrames[device.slotIndex].get() >= device.totalFrames) {
+                            pendingSeekFrames[device.slotIndex].set(0L)
+                            deviceCursorFrames[device.slotIndex].set(0L)
+                        }
+                        devices[i] = device.copy(isPlaying = true)
                     }
                     _placedDevices.value = devices.toList()
                     syncAllSourcesLocked()
@@ -1111,12 +1117,9 @@ class EnvironmentAudioPlayer(
             requestPlaybackAudioFocus()
             globalPlaying.set(true)
             _isPlaying.value = true
-            tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         } else {
             globalPlaying.set(false)
             _isPlaying.value = false
-            abandonPlaybackAudioFocus()
-            tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
         }
         return globalPlaying.get()
     }
@@ -1124,8 +1127,7 @@ class EnvironmentAudioPlayer(
     fun pauseAll() {
         globalPlaying.set(false)
         _isPlaying.value = false
-        abandonPlaybackAudioFocus()
-        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
+        // Keep focus until the natural tail and queued hardware frames have played.
     }
 
     fun readDeviceTelemetry(deviceId: String): SourceAcousticTelemetry? {
@@ -1224,32 +1226,73 @@ class EnvironmentAudioPlayer(
         val performance = SpatialPerformanceMonitor("steam_audio_environment")
         val bufferController = SpatialAudioBufferController(track, BLOCK_FRAMES, minBufBytes / 8, "steam_audio_environment")
 
+        val finished = BooleanArray(MAX_DEVICES)
+        var trackPlaying = false
+        var queued = 0L
+        var played = 0L
+        var lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
+        var idleWaitStarted = 0L
+        fun updateHead() {
+            val head = track.playbackHeadPosition.toLong() and 0xffffffffL
+            played += (head - lastHead) and 0xffffffffL
+            lastHead = head
+        }
+        fun resetTrack() {
+            track.pause()
+            track.flush()
+            trackPlaying = false
+            queued = 0L
+            played = 0L
+            lastHead = track.playbackHeadPosition.toLong() and 0xffffffffL
+            idleWaitStarted = 0L
+            performance.markTrackIdle()
+            bufferController.markIdle()
+        }
         try {
-            track.play()
             while (scope.isActive && !released.get()) {
-                val musicActive = globalPlaying.get()
+                if (hardStopRequested.getAndSet(false)) {
+                    synchronized(sfxLock) {
+                        footstepTriggerSeq.incrementAndGet(); worldTriggerSeq.incrementAndGet()
+                        sfxFootstepState.samples = null; sfxWorldState.samples = null
+                        footstepPreparing = false; worldPreparing = false
+                        if (footstepSlotActive) deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
+                        if (worldSlotActive) deactivateSfxSlot(SLOT_SFX_WORLD)
+                        footstepSlotActive = false; worldSlotActive = false
+                    }
+                    b.resetAudioState()
+                    resetTrack()
+                }
+                val snapshot = _placedDevices.value
+                val anySolo = snapshot.any { it.isPlaying && !it.muted && it.solo }
+                val musicActive = globalPlaying.get() && snapshot.any {
+                    it.isPlaying && !it.muted && (!anySolo || it.solo)
+                }
                 val sfxActive = synchronized(sfxLock) { sfxFootstepState.isActive || sfxWorldState.isActive }
-                if (!musicActive && !sfxActive && tailHoldBlocksRemaining <= 0) {
-                    if (footstepSlotActive && footstepHoldBlocks <= 0) {
-                        footstepSlotActive = false
-                        deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
+                if (!musicActive && !sfxActive && !b.hasPendingTail()) {
+                    if (trackPlaying) {
+                        updateHead()
+                        if (played < queued) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (idleWaitStarted == 0L) idleWaitStarted = now
+                            if (now - idleWaitStarted < 5_000L) {
+                                Thread.sleep(10)
+                                continue
+                            }
+                            DiagnosticLogger.info("EnvironmentAudioPlayer", "playback_drain_timeout")
+                        }
+                        resetTrack()
                     }
-                    if (worldSlotActive && worldHoldBlocks <= 0) {
-                        worldSlotActive = false
-                        deactivateSfxSlot(SLOT_SFX_WORLD)
-                    }
-                    performance.markTrackIdle()
-                    bufferController.markIdle()
-                    Thread.sleep(15)
+                    if (!globalPlaying.get()) abandonPlaybackAudioFocus()
+                    Thread.sleep(10)
                     continue
                 }
+                idleWaitStarted = 0L
+                finished.fill(false)
 
                 java.util.Arrays.fill(planarIn, 0f)
 
                 if (musicActive) {
                     val readStarted = System.nanoTime()
-                    val snapshot = _placedDevices.value
-                    val anySolo = snapshot.any { it.isPlaying && !it.muted && it.solo }
                     for (dev in snapshot) {
                         if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
                         if (dev.totalFrames <= 0L) continue
@@ -1291,50 +1334,22 @@ class EnvironmentAudioPlayer(
                                 deviceCursorFrames[slot].addAndGet(readFrames.toLong())
                                 written += readFrames
                             }
+                            finished[slot] = !dev.looping && deviceCursorFrames[slot].get() >= dev.totalFrames
                         }
                     }
                     performance.recordDiskRead(System.nanoTime() - readStarted)
-                    tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
                 }
 
-                var footstepPlayed = false
-                var worldPlayed = false
                 synchronized(sfxLock) {
-                    footstepPlayed = fillOneShotIntoPlanar(sfxFootstepState, planarIn, SLOT_SFX_FOOTSTEP)
-                    worldPlayed = fillOneShotIntoPlanar(sfxWorldState, planarIn, SLOT_SFX_WORLD)
-                    if (footstepPlayed || worldPlayed) {
-                        tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
-                    }
-                }
-                if (footstepPlayed) {
-                    footstepHoldBlocks = TAIL_HOLD_BLOCKS
-                } else if (footstepSlotActive) {
-                    val remain = footstepHoldBlocks - 1
-                    footstepHoldBlocks = remain.coerceAtLeast(0)
-                    if (remain <= 0) {
-                        footstepSlotActive = false
-                        deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
-                    }
-                }
-                if (worldPlayed) {
-                    worldHoldBlocks = TAIL_HOLD_BLOCKS
-                } else if (worldSlotActive) {
-                    val remain = worldHoldBlocks - 1
-                    worldHoldBlocks = remain.coerceAtLeast(0)
-                    if (remain <= 0) {
-                        worldSlotActive = false
-                        deactivateSfxSlot(SLOT_SFX_WORLD)
-                    }
-                }
-
-                if (!musicActive && tailHoldBlocksRemaining > 0) {
-                    tailHoldBlocksRemaining -= 1
+                    fillOneShotIntoPlanar(sfxFootstepState, planarIn, SLOT_SFX_FOOTSTEP)
+                    fillOneShotIntoPlanar(sfxWorldState, planarIn, SLOT_SFX_WORLD)
                 }
 
                 val renderStarted = System.nanoTime()
                 val rendered = b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)
                 performance.recordRender(System.nanoTime() - renderStarted, BLOCK_FRAMES, SAMPLE_RATE)
                 if (rendered) {
+                    if (!trackPlaying) { track.play(); trackPlaying = true }
                     val duck = focusDuckGain
                     if (duck < 0.999f) {
                         for (i in stereoOut.indices) {
@@ -1344,10 +1359,46 @@ class EnvironmentAudioPlayer(
                     var offset = 0
                     while (offset < stereoOut.size && !released.get()) {
                         val written = track.write(stereoOut, offset, stereoOut.size - offset, AudioTrack.WRITE_BLOCKING)
-                        check(written > 0) { "AudioTrack write failed: $written" }
+                        check(written > 0 && written % 2 == 0) { "AudioTrack write failed: $written" }
                         offset += written
+                        queued += written / 2
                     }
+                    updateHead()
                     bufferController.observe(performance.sampleTrack(track))
+                    // Finish a device only after its final PCM block has been rendered.
+                    if (finished.any { it }) synchronized(deviceLock) {
+                        var changed = false
+                        for (i in devices.indices) {
+                            val dev = devices[i]
+                            if (finished[dev.slotIndex] && !dev.looping && dev.isPlaying &&
+                                snapshot.any { it.id == dev.id } &&
+                                pendingSeekFrames[dev.slotIndex].get() < 0L &&
+                                deviceCursorFrames[dev.slotIndex].get() >= dev.totalFrames) {
+                                devices[i] = dev.copy(isPlaying = false)
+                                changed = true
+                            }
+                        }
+                        if (changed) {
+                            _placedDevices.value = devices.toList()
+                            syncAllSourcesLocked()
+                            if (devices.none { it.isPlaying }) {
+                                globalPlaying.set(false)
+                                _isPlaying.value = false
+                            }
+                        }
+                    }
+                    synchronized(sfxLock) {
+                        if (footstepSlotActive && !footstepPreparing && !sfxFootstepState.isActive &&
+                            !b.hasSourceTail(SLOT_SFX_FOOTSTEP)) {
+                            footstepSlotActive = false
+                            deactivateSfxSlot(SLOT_SFX_FOOTSTEP)
+                        }
+                        if (worldSlotActive && !worldPreparing && !sfxWorldState.isActive &&
+                            !b.hasSourceTail(SLOT_SFX_WORLD)) {
+                            worldSlotActive = false
+                            deactivateSfxSlot(SLOT_SFX_WORLD)
+                        }
+                    }
                 } else if (!released.get()) {
                     error("Steam Audio render failed")
                 }
@@ -1387,7 +1438,6 @@ class EnvironmentAudioPlayer(
             noisyReceiverRegistered = false
             runCatching { appContext.unregisterReceiver(becomingNoisyReceiver) }
         }
-        tailHoldBlocksRemaining = 0
         playbackJob?.cancelAndJoin()
         importMutex.withLock {
         for (i in 0 until MAX_DEVICES) {

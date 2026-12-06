@@ -1155,7 +1155,7 @@ private:
                 std::fabs(slot.smoothedNearL - 1.0f) > 1e-4f ||
                 std::fabs(slot.smoothedNearR - 1.0f) > 1e-4f ||
                 slot.smoothedNearBass > 1e-4f;
-            if (needNearField) {
+            if (needNearField || nearPending) {
                 float* binL = binauralTempBuf_.data[0];
                 float* binR = binauralTempBuf_.data[1];
                 float nL = slot.smoothedNearL;

@@ -1,0 +1,9 @@
+# HRTF library (P2-HRTF-01)
+
+The library admits only an HDF5 SOFA container (1 KiB–64 MiB) that passes the packaged Steam Audio SDK probe, with unchanged original bytes. Native validation renders impulses at 14 directions at 44.1, 48 and 96 kHz and order-1/2 Ambisonics at 48 kHz, checks finite/non-silent output, both ears and SDK tail completion. It is an SDK compatibility smoke test, not an AES-69 conformance checker, malware sandbox, or perceptual quality score. The file-size and memory preflight are conservative and do not bound decoded HDF5 size. Only import trusted SOFA files.
+
+SADIE II candidates: D1, D2, H4, H6, H8, H10, H12, H14. Copyright 2018 University of York. Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0. Credit Cal Armstrong, Lewis Thresh, Gavin Kearney / AudioLab, University of York. Dataset https://doi.org/10.5281/zenodo.12092466; paper https://doi.org/10.3390/app8112029; original site https://www.york.ac.uk/sadie-project/database.html; individual files https://sofacoustics.org/data/database/sadie/. No candidate is bundled or asserted to have passed the native test: each is downloaded on demand and tested on the device. SHA-256 identifies local bytes and detects corruption, not publisher authenticity (no independently verified publisher hashes for these files). HTTPS download, no redirects. Rejected files never replace the current selection.
+
+Storage: app-private immutable SHA-256 filenames, AtomicFile metadata, bounded staging, no deletion on selection. Legacy custom SOFA stays usable and can be imported without destroying the original. Max 64 entries / 512 MiB, per-file 64 MiB. Safe reference-aware deletion and listening calibration are separate future phases. Validation version must be bumped when the SDK/policy changes.
+
+Tests: SofaFileChecksTest (JVM) and SofaNativeProbeTest (ARM Android instrumentation). Device validation of the actual external data and listening tests remain required.

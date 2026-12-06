@@ -31,6 +31,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(openal_soft)
 
+# Oboe 1.9.3, pinned to the release commit. Link statically into the existing JNI library.
+set(_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+set(BUILD_SHARED_LIBS OFF)
+FetchContent_Declare(oboe URL https://github.com/google/oboe/archive/b15f5e39c01a7ada306d959e5129620b145fb8b4.tar.gz)
+FetchContent_MakeAvailable(oboe)
+set(BUILD_SHARED_LIBS "${_saved_build_shared_libs}")
+unset(_saved_build_shared_libs)
+
 add_library(
     pffft
     STATIC
@@ -70,6 +78,7 @@ add_library(
     steam_audio_environment_jni.cpp
     sofa_validation_jni.cpp
     hrtf_trial_jni.cpp
+    environment_oboe_output_jni.cpp
 )
 
 target_compile_definitions(
@@ -102,6 +111,8 @@ target_link_libraries(
     OpenAL
     pffft
     phonon
+    oboe
+    dl
     android
     log
 )

@@ -39,7 +39,7 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 
-private val profiles = listOf("Nhạc số (−14 LUFS)","Podcast stereo (−16 LUFS)","Phát sóng (−23 LUFS)")
+private val profiles = listOf("Nhạc nghe thông thường","Giọng nói / Podcast stereo","Phát sóng")
 private val targets = listOf(-14.0,-16.0,-23.0)
 private fun number(value: Double?, unit: String = "", decimals: Int = 1): String =
     if (value == null || !value.isFinite()) "—" else String.format(Locale.US,"%.${decimals}f",value) +
@@ -78,7 +78,7 @@ internal fun AudioAnalyzerScreen(
     }
     val active = if (listenSecond && b != null) state.second else state.first
     val gains = AudioComparison.gains(a,b)
-    val gain = if (!matched || gains == null) 1f else if (listenSecond && b != null) gains.second else gains.first
+    val gain = if (tab != 2 || !matched || gains == null) 1f else if (listenSecond && b != null) gains.second else gains.first
 
     ToolScaffold(title="Phân tích âm thanh",onNavigateBack=onNavigateBack) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
@@ -170,17 +170,17 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
     Text(if(warnings.isEmpty()) "Không phát hiện bất thường theo các tiêu chí đang đo."
         else "${warnings.size} điểm cần lưu ý",color=if(warnings.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
     ChoiceMenu("Mức âm lượng tham chiếu",profiles,profile,onProfile)
-    Metric("Độ lớn âm thanh",report.integratedLufs?.let {
+    Metric("Âm lượng toàn bài",report.integratedLufs?.let {
         val delta=it-target
-        if(abs(delta)<=1.0) "Gần mức tham chiếu" else if(delta>0) "Lớn hơn ${number(delta,"LU")}" else "Nhỏ hơn ${number(-delta,"LU")}"
-    } ?: "Chưa xác định",number(report.integratedLufs,"LUFS"))
-    Metric("Nguy cơ quá tải",when {
+        if(abs(delta)<=1.0) "Gần mức tham chiếu" else if(delta>0) "Lớn hơn mức tham chiếu" else "Nhỏ hơn mức tham chiếu"
+    } ?: "Chưa xác định","Mức tham chiếu chỉ để so sánh, không phải điểm chất lượng.")
+    Metric("Nguy cơ vỡ tiếng",when {
         report.silent -> "Im lặng"
         report.truePeakDbtp==null -> "Chưa xác định"
-        report.truePeakDbtp>0 -> "Vượt toàn thang"
-        report.truePeakDbtp> -1.0 -> "Sát giới hạn"
-        else -> "Trong trần −1 dBTP"
-    },number(report.truePeakDbtp,"dBTP"))
+        report.truePeakDbtp>0 -> "Có đỉnh vượt giới hạn"
+        report.truePeakDbtp> -1.0 -> "Hơi sát giới hạn"
+        else -> "Có khoảng dự phòng"
+    },"Đỉnh vượt giới hạn có thể gây méo khi phát; không khẳng định bản thu đã vỡ tiếng.")
     Metric("Cân bằng trái / phải",when {
         report.source.channels==1 -> "Một kênh (mono)"
         report.silent -> "Không có tín hiệu"
@@ -188,10 +188,11 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
         abs(balance)<=3.0 -> "Gần cân bằng"
         balance>0 -> "Bên trái lớn hơn"
         else -> "Bên phải lớn hơn"
-    },report.balanceDb?.let{number(abs(it),"dB")}.orEmpty())
-    Metric("Mẫu chạm toàn thang",report.fullScaleSamples.toString(),
-        "Không đủ để kết luận vỡ tiếng")
-    Metric("Độ biến thiên âm lượng",number(report.loudnessRangeLu,"LU"),"Chênh lệch giữa các đoạn lớn và nhỏ")
+    })
+    Metric("Tín hiệu chạm giới hạn",if(report.fullScaleSamples==0L) "Không phát hiện" else "Có ${report.fullScaleSamples} mẫu",
+        "Cần nghe lại vùng được đánh dấu trong biểu đồ nếu có.")
+    Metric("Âm lượng thay đổi",number(report.loudnessRangeLu,"LU"),
+        "LU là đơn vị chênh lệch độ lớn. Xem biểu đồ để biết đoạn nào lớn hoặc nhỏ hơn.")
     if(warnings.isNotEmpty()) {
         HorizontalDivider()
         warnings.forEach { Text("• $it",style=MaterialTheme.typography.bodyMedium) }
@@ -200,6 +201,9 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
         Text(if(detailed)"Ẩn thông số kỹ thuật" else "Xem thông số kỹ thuật")
     }
     if(detailed) {
+        Metric("Độ lớn tích hợp",number(report.integratedLufs,"LUFS"),"Mục tiêu: $target LUFS; chênh lệch ${number(report.integratedLufs?.minus(target),"LU")}")
+        Metric("Đỉnh thực",number(report.truePeakDbtp,"dBTP"),"Trần tham chiếu −1 dBTP")
+        Metric("Cân bằng trái / phải",number(report.balanceDb,"dB"))
         Metric("Đỉnh mẫu số",number(report.samplePeakDbfs,"dBFS"))
         Metric("Mức tín hiệu hiệu dụng",number(report.rmsDbfs,"dBFS"))
         Metric("Chênh đỉnh và mức hiệu dụng",number(report.crestDb,"dB"))
@@ -295,7 +299,7 @@ private fun AnalysisCharts(report: AudioAnalysisReport,chart:Int,onChart:(Int)->
             }
         }
     }
-    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+    if(chart==1 || chart==2) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
         Text("0:00",style=MaterialTheme.typography.bodySmall)
         Text(time(report.durationMs),style=MaterialTheme.typography.bodySmall)
     }

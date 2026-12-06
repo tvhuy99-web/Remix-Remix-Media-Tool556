@@ -54,9 +54,10 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
         viewModelScope.launch {
             val name = withContext(Dispatchers.IO) { DocumentUtils.displayName(context,uri) }
             _state.update { state ->
-                if (second && state.second?.uri == uri) state.copy(second=state.second.copy(name=name))
-                else if (!second && state.first?.uri == uri) state.copy(first=state.first.copy(name=name))
-                else state
+                val selected = if(second) state.second else state.first
+                if (selected != null && selected.uri == uri) {
+                    if(second) state.copy(second=selected.copy(name=name)) else state.copy(first=selected.copy(name=name))
+                } else state
             }
         }
     }

@@ -64,7 +64,7 @@ internal data class AudioAnalysisReport(
         if (truePeakDbtp != null && truePeakDbtp > ceiling + 0.005)
             add("Đỉnh âm thanh cao hơn mức tham chiếu; cân nhắc giảm âm lượng khi xuất.")
         if (overScaleSamples > 0) add("Có mẫu vượt toàn thang; có thể vỡ tiếng khi phát hoặc chuyển sang PCM số nguyên.")
-        else if (fullScaleSamples > 0) add("Có mẫu chạm toàn thang. Cần nghe lại; chưa đủ bằng chứng khẳng định vỡ tiếng.")
+        else if (fullScaleSamples > 0) add("Có mẫu chạm giới hạn. Hãy nghe lại đoạn được đánh dấu; chưa đủ bằng chứng khẳng định vỡ tiếng.")
         balanceDb?.let { if (kotlin.math.abs(it) > 3.0) add("Một bên trái/phải lớn hơn đáng kể. Có thể là chủ ý của bản phối.") }
         if (source.channels == 2 && channelRmsDbfs.count { it == null } == 1)
             add("Một kênh không có tín hiệu.")

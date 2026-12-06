@@ -10,6 +10,8 @@ import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import java.nio.ByteBuffer
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -48,6 +50,8 @@ class SpatialAudioProcessor(
     private var appliedEqKey: String? = null
     private var failedEqKey: String? = null
     private var activeSampleRate = 0
+    private val _hrtfStatus = MutableStateFlow(PreviewHrtfStatus())
+    internal val hrtfStatus = _hrtfStatus.asStateFlow()
 
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
     private var pendingInput = FloatArray(blockFrames * 2)
@@ -112,9 +116,13 @@ class SpatialAudioProcessor(
     }
 
     private fun finishTransition() {
+        val wasTransitioning = transition != null
         retire(previousSession)
         previousSession = null
         transition = null
+        if (wasTransitioning && session != null) {
+            _hrtfStatus.value = PreviewHrtfStatus(loaded = true, activePath = appliedConfig.customSofaPath)
+        }
     }
 
     private val performance = SpatialPerformanceMonitor("single_mix_brir")
@@ -243,7 +251,7 @@ class SpatialAudioProcessor(
         // Media3 may call queueInput again with the same unconsumed buffer.
         // Backpressure keeps the beginning of the track intact while preparing
         // a required HRTF/BRIR, rather than outputting non-spatial stereo.
-        if (session == null && requiresExactSession(desiredConfig.get())) return
+        if (session == null) return
         hasInput = true
         syncParamsIfNeeded()
 
@@ -328,10 +336,11 @@ class SpatialAudioProcessor(
                 prepared?.let(preparation::retire)
             } else if (prepared == null) {
                 failedKey = key
+                _hrtfStatus.value = _hrtfStatus.value.copy(pending = false, failed = true, requestedPath = target.customSofaPath)
                 val error = ready.result.exceptionOrNull()
                 val msg = error?.message ?: "Không thể khởi tạo Không gian 3D"
                 DiagnosticLogger.error(component = "SpatialAudioProcessor", event = "prepare_session_failed", message = msg, fields = mapOf("sampleRate" to rate), error = error)
-                if (requiresExactSession(target)) onRequiredHrtfError?.invoke(msg)
+                if (requiresExactSession(target) || session == null) onRequiredHrtfError?.invoke(msg)
                     ?: onInitError?.invoke(msg)
                 else onInitError?.invoke(msg)
             } else {
@@ -343,12 +352,14 @@ class SpatialAudioProcessor(
                 previousSession = old
                 session = next
                 transition = if (old != null) SpatialTransition(old.latencyFrames(), next.latencyFrames(), rate, blockFrames)
-                    else if (requiresExactSession(target)) null
-                    else SpatialTransition(0, next.latencyFrames(), rate, blockFrames)
+                    else null
                 activeKey = key
                 activeSampleRate = rate
                 failedKey = null
                 appliedConfig = target
+                _hrtfStatus.value = if (transition != null) {
+                    _hrtfStatus.value.copy(pending = true, failed = false, requestedPath = prepared.config.customSofaPath)
+                } else PreviewHrtfStatus(loaded = true, activePath = prepared.config.customSofaPath)
                 appliedEqKey = prepared.eqKey
                 appliedYawDeg = desiredYawDeg
                 appliedPitchDeg = desiredPitchDeg
@@ -358,9 +369,15 @@ class SpatialAudioProcessor(
         if (transition == null && activeKey == key) {
             // A slider/asset selection can return to the active engine while a replacement loads.
             preparation.invalidateIfPending()
+            if (_hrtfStatus.value.pending || _hrtfStatus.value.failed) {
+                _hrtfStatus.value = PreviewHrtfStatus(loaded = session != null, activePath = appliedConfig.customSofaPath)
+            }
         }
         if (transition == null && activeKey != key && failedKey != key) {
             val coldStart = session == null
+            if (!_hrtfStatus.value.pending || _hrtfStatus.value.requestedPath != target.customSofaPath) {
+                _hrtfStatus.value = _hrtfStatus.value.copy(pending = true, failed = false, requestedPath = target.customSofaPath)
+            }
             preparation.request(key) {
                 check(coldStart || spatialCanOverlapSessions(appContext)) { "Bộ nhớ đang thấp; giữ Không gian 3D hiện tại. Hãy thử lại sau khi giải phóng bộ nhớ." }
                 prepareSession(target, rate, coldStart)
@@ -407,6 +424,7 @@ class SpatialAudioProcessor(
         session = null
         activeKey = null
         activeSampleRate = 0
+        _hrtfStatus.value = PreviewHrtfStatus()
         appliedEqKey = null
         failedKey = null
         failedEqKey = null

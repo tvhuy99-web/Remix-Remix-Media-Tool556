@@ -213,6 +213,8 @@ class MultiLayerAudioPlayer(
     private val playing = AtomicBoolean(false)
     private val seekTargetFrame = AtomicLong(-1L)
 
+    private val _hrtfStatus = MutableStateFlow(PreviewHrtfStatus())
+    internal val hrtfStatus = _hrtfStatus.asStateFlow()
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
@@ -534,6 +536,7 @@ class MultiLayerAudioPlayer(
         if (tracks.isEmpty()) return
 
         playbackJob = scope.launch {
+            _hrtfStatus.value = PreviewHrtfStatus(pending = true, requestedPath = desiredConfig.get().customSofaPath)
             val numObjects = tracks.size
             val minBuf = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE,
@@ -568,6 +571,7 @@ class MultiLayerAudioPlayer(
                 playing.set(false)
                 _isPlaying.value = false
                 abandonPlaybackAudioFocus()
+                _hrtfStatus.value = PreviewHrtfStatus()
                 onInitError?.invoke(error.message ?: "Không thể mở thiết bị phát Float32.")
                 return@launch
             }
@@ -588,14 +592,15 @@ class MultiLayerAudioPlayer(
             val eqPreparation = SpatialPreparation<HeadphoneEqProfile>("multi-spatial-eq-loader")
             var previousSession: MultiSpatialSessionHandle? = null
             var transition: SpatialTransition? = null
+            var activeSofaPath = appliedConfig.customSofaPath
             fun finishTransition() {
                 previousSession?.let { preparation.retire(PreparedMulti(it, activeEqKey)) }
                 previousSession = null
+                if (transition != null) _hrtfStatus.value = PreviewHrtfStatus(loaded = true, activePath = activeSofaPath)
                 transition = null
             }
             var activeSpeed = appliedConfig.playbackSpeed
             var activePitch = appliedConfig.pitchSemitones
-            var activeSofaPath = appliedConfig.customSofaPath
 
             fun applyAudioTrackPlaybackParams(cfg: SoundstageConfig) {
                 runCatching {
@@ -637,6 +642,7 @@ class MultiLayerAudioPlayer(
                 pushAllParams(activeSession, appliedConfig, appliedCustomPoses)
                 activeSession.setHeadphoneEq(resolveEq(appliedConfig))
                 activeSession.reset()
+                _hrtfStatus.value = PreviewHrtfStatus(loaded = true, activePath = activeSofaPath)
                 applyAudioTrackPlaybackParams(appliedConfig)
 
                 for (t in tracks) {
@@ -790,6 +796,7 @@ class MultiLayerAudioPlayer(
                                 prepared?.let(preparation::retire)
                             } else if (prepared == null) {
                                 failedSofaKey = sofaKey
+                                _hrtfStatus.value = _hrtfStatus.value.copy(pending = false, failed = true, requestedPath = target.customSofaPath)
                                 onInitError?.invoke(ready.result.exceptionOrNull()?.message ?: "Không thể nạp HRTF mới")
                             } else {
                                 val next = prepared.handle
@@ -803,10 +810,19 @@ class MultiLayerAudioPlayer(
                                 activeSofaPath = target.customSofaPath
                                 activeEqKey = prepared.eqKey
                                 failedSofaKey = null
+                                _hrtfStatus.value = _hrtfStatus.value.copy(pending = true, failed = false, requestedPath = activeSofaPath)
                             }
                         }
-                        if (transition == null && target.customSofaPath == activeSofaPath) preparation.invalidateIfPending()
+                        if (transition == null && target.customSofaPath == activeSofaPath) {
+                            preparation.invalidateIfPending()
+                            if (_hrtfStatus.value.pending || _hrtfStatus.value.failed) {
+                                _hrtfStatus.value = PreviewHrtfStatus(loaded = true, activePath = activeSofaPath)
+                            }
+                        }
                         if (transition == null && target.customSofaPath != activeSofaPath && failedSofaKey != sofaKey) {
+                            if (!_hrtfStatus.value.pending || _hrtfStatus.value.requestedPath != target.customSofaPath) {
+                                _hrtfStatus.value = _hrtfStatus.value.copy(pending = true, failed = false, requestedPath = target.customSofaPath)
+                            }
                             preparation.request(sofaKey) {
                                 check(spatialCanOverlapSessions(context)) { "Bộ nhớ đang thấp; giữ HRTF hiện tại." }
                                 val eq = resolveEq(target)
@@ -886,13 +902,16 @@ class MultiLayerAudioPlayer(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                _hrtfStatus.value = PreviewHrtfStatus(failed = !_hrtfStatus.value.loaded, requestedPath = activeSofaPath)
                 onInitError?.invoke(error.message ?: "Không thể phát với HRTF đã chọn.")
             } finally {
                 playing.set(false)
                 _isPlaying.value = false
                 abandonPlaybackAudioFocus()
                 readers.forEach { runCatching { it.close() } }
+                val initFailed = _hrtfStatus.value.failed && !_hrtfStatus.value.loaded
                 finishTransition()
+                _hrtfStatus.value = PreviewHrtfStatus(failed = initFailed, requestedPath = activeSofaPath)
                 nativeSession?.let { preparation.retire(PreparedMulti(it, activeEqKey)) }
                 preparation.close()
                 eqPreparation.close()

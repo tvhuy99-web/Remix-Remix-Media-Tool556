@@ -149,6 +149,8 @@ fun SpatialSoundstageScreen(
 
     val config by vm.config.collectAsStateWithLifecycle()
     val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
+    val singleHrtfStatus by vm.spatialProcessor.hrtfStatus.collectAsStateWithLifecycle()
+    val multiHrtfStatus by multiPlayer.hrtfStatus.collectAsStateWithLifecycle()
     val multiDurMs by multiPlayer.durationMs.collectAsStateWithLifecycle()
     val exoPlaying by vm.exoPlaying.collectAsStateWithLifecycle()
     val exoDurMs by vm.exoDurMs.collectAsStateWithLifecycle()
@@ -600,10 +602,11 @@ fun SpatialSoundstageScreen(
     }
 
     var showHrtfLibrary by remember { mutableStateOf(false) }
-    var activeHrtfLabel by remember { mutableStateOf("Mặc định") }
-    LaunchedEffect(config.customSofaPath, showHrtfLibrary) {
-        val currentPath = config.customSofaPath
-        activeHrtfLabel = when {
+    val hrtfStatus = if (isMultiMode || isSpeakerRoomMode) multiHrtfStatus else singleHrtfStatus
+    var selectedHrtfLabel by remember { mutableStateOf("Mặc định") }
+    var loadedHrtfLabel by remember { mutableStateOf("Mặc định") }
+    LaunchedEffect(config.customSofaPath, hrtfStatus.activePath, showHrtfLibrary) {
+        fun label(currentPath: String?): String = when {
             currentPath == null -> "Mặc định"
             currentPath == HrtfSelection.STEAM_DEFAULT -> {
                 val snap = runCatching { HrtfProfileStore(context).load() }.getOrNull()
@@ -618,6 +621,8 @@ fun SpatialSoundstageScreen(
                 selectedProfile?.name ?: entry?.name ?: File(currentPath).nameWithoutExtension.ifBlank { "SOFA" }
             }
         }
+        selectedHrtfLabel = label(config.customSofaPath)
+        loadedHrtfLabel = label(hrtfStatus.activePath)
     }
     val exportPresetLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -819,7 +824,17 @@ fun SpatialSoundstageScreen(
                             enabled = !isSeparating && !isExporting && !isLoadingSpeakers,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("HRTF cá nhân · $activeHrtfLabel")
+                            Text("HRTF đã chọn · $selectedHrtfLabel")
+                        }
+                        if (!isEnvironmentMode) {
+                            Text(when {
+                                hrtfStatus.failed && hrtfStatus.requestedPath == config.customSofaPath ->
+                                    if (hrtfStatus.loaded) "Nạp thất bại · Engine giữ $loadedHrtfLabel" else "Nạp HRTF thất bại · Chưa có engine"
+                                hrtfStatus.pending -> if (hrtfStatus.loaded) "Đang chuyển HRTF · Trước đó: $loadedHrtfLabel" else "Đang nạp HRTF"
+                                !hrtfStatus.loaded -> "HRTF chưa được nạp vào engine"
+                                hrtfStatus.activePath != config.customSofaPath -> "Engine đã nạp $loadedHrtfLabel · Chưa áp dụng lựa chọn mới"
+                                else -> "Engine đã nạp $loadedHrtfLabel"
+                            })
                         }
                     }
 

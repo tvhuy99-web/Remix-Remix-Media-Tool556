@@ -24,6 +24,8 @@ import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioExporter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import androidx.activity.compose.BackHandler
@@ -187,13 +189,59 @@ fun InteractiveEnvironmentOverlay(
     val safePreset = remember(preset) { preset.normalized() }
     val roomDims = remember(safePreset) { RoomDimensions(safePreset.widthX, safePreset.lengthY, safePreset.heightZ) }
 
-    val player = remember(safePreset.id, sofaHrtfPath, headphoneEq) {
-        EnvironmentAudioPlayer(
-            context = context,
-            initialPreset = safePreset,
-            sofaHrtfPath = sofaHrtfPath,
-            headphoneEq = headphoneEq,
-        )
+    // Room creation can allocate large native convolution/simulation buffers.
+    // Never do it in Compose's main-thread remember calculation.
+    val engineLoad = remember(safePreset.id, sofaHrtfPath, headphoneEq) {
+        mutableStateOf<Result<EnvironmentAudioPlayer>?>(null)
+    }
+    LaunchedEffect(engineLoad) {
+        var owned: EnvironmentAudioPlayer? = null
+        try {
+            withContext(Dispatchers.IO) {
+                owned = EnvironmentAudioPlayer(
+                    context = context.applicationContext,
+                    initialPreset = safePreset,
+                    sofaHrtfPath = sofaHrtfPath,
+                    headphoneEq = headphoneEq,
+                )
+                check(owned?.isNativeReady == true) { "Không thể khởi tạo Steam Audio ở chất lượng đã chọn" }
+            }
+            engineLoad.value = Result.success(checkNotNull(owned))
+            awaitCancellation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            engineLoad.value = Result.failure(error)
+        } finally {
+            // Even if the room is closed during native initialization, the completed
+            // engine is disposed exactly once off Main.
+            owned?.let { engine ->
+                withContext(NonCancellable + Dispatchers.IO) { engine.release() }
+            }
+        }
+    }
+    val engineResult = engineLoad.value
+    val player = engineResult?.getOrNull()
+    if (player == null) {
+        Dialog(onDismissRequest = onExit) {
+            Surface(shape = MaterialTheme.shapes.large) {
+                Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        if (engineResult == null) "Đang chuẩn bị môi trường âm thanh 3D"
+                        else "Không thể mở môi trường 3D",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    if (engineResult == null) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text("Đang nạp dữ liệu HRTF và mô phỏng âm học, giữ nguyên chất lượng đã chọn.")
+                    } else {
+                        Text(engineResult.exceptionOrNull()?.message ?: "Hãy giải phóng bộ nhớ rồi thử lại.")
+                    }
+                    TextButton(onClick = onExit) { Text(if (engineResult == null) "Hủy" else "Đóng") }
+                }
+            }
+        }
+        return
     }
     val sfx = remember { EnvironmentSoundEffects(context) }
     val hostView = LocalView.current
@@ -406,12 +454,6 @@ fun InteractiveEnvironmentOverlay(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             headTracker.stop()
-        }
-    }
-
-    DisposableEffect(player) {
-        onDispose {
-            player.releaseAsync()
         }
     }
 

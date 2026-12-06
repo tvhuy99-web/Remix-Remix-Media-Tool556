@@ -400,7 +400,9 @@ class SteamAudioEnvironmentBridge private constructor(
         ): SteamAudioEnvironmentBridge? {
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
-            val handle = bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath)
+            val handle = MediaResourceManager.createNativeSession {
+                bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec, sofaPath)
+            }
             if (handle == 0L) return null
             bridge.handleRef.set(handle)
             bridge.resourceLease = MediaResourceManager.registerNativeSession()

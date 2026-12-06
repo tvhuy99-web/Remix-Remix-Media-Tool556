@@ -231,7 +231,7 @@ object EnvironmentAudioExporter {
                 // Float32 intermediate for every codec. Preserve 24-bit resolution for lossless.
                 val codec = SpatialExportFilters.codecArgs(ext, SettingsManager.getAudioCodecArg(context))
                 val finalFilter = SpatialExportFilters.finalChain(null, ext)
-                val bitrate = SettingsManager.getAudioBitrateArg(context)
+                val bitrate = if (ext.equals("wav", true) || ext.equals("flac", true)) "" else SettingsManager.getAudioBitrateArg(context)
                 val cmd = "-y -f f32le -ar $SAMPLE_RATE -ac 2 -i \"${rawPcm.absolutePath}\" -af \"$finalFilter\" $codec $bitrate \"${encodedFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
                 check(ReturnCode.isSuccess(session.returnCode) && encodedFile.isFile && encodedFile.length() > 0L) {

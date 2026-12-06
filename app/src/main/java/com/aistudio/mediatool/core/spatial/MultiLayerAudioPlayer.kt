@@ -30,6 +30,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -499,10 +500,23 @@ class MultiLayerAudioPlayer(
             var appliedCustomPoses = customSpeakerPoses.get()
             var appliedYaw = 0f
             var appliedPitch = 0f
-            var activeEqPreset = appliedConfig.headphoneEqPreset
-            var activeEqPath = appliedConfig.customEqPath
-            var activeBassBoostDb = appliedConfig.bassBoostDb
-            var activeTrebleBoostDb = appliedConfig.trebleBoostDb
+            fun eqKey(cfg: SoundstageConfig) =
+                "${cfg.headphoneEqPreset}|${cfg.customEqPath}|${cfg.bassBoostDb}|${cfg.trebleBoostDb}"
+            fun resolveEq(cfg: SoundstageConfig) = HeadphoneEqParser.resolveWithTone(
+                cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb)
+            var activeEqKey = eqKey(appliedConfig)
+            var failedEqKey: String? = null
+            var failedSofaKey: String? = null
+            data class PreparedMulti(val handle: MultiSpatialSessionHandle, val eqKey: String)
+            val preparation = SpatialPreparation<PreparedMulti>("multi-spatial-loader") { it.handle.close() }
+            val eqPreparation = SpatialPreparation<HeadphoneEqProfile>("multi-spatial-eq-loader")
+            var previousSession: MultiSpatialSessionHandle? = null
+            var transition: SpatialTransition? = null
+            fun finishTransition() {
+                previousSession?.let { preparation.retire(PreparedMulti(it, activeEqKey)) }
+                previousSession = null
+                transition = null
+            }
             var activeSpeed = appliedConfig.playbackSpeed
             var activePitch = appliedConfig.pitchSemitones
             var activeSofaPath = appliedConfig.customSofaPath
@@ -540,18 +554,61 @@ class MultiLayerAudioPlayer(
                     tracks.forEachIndexed { idx, _ ->
                         sess.updateObject(idx, currentPoseFor(idx, cfg, custom))
                     }
-                    sess.setHeadphoneEq(
-                        HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb),
-                    )
-                    applyAudioTrackPlaybackParams(cfg)
                 }
                 pushAllParams(activeSession, appliedConfig, appliedCustomPoses)
+                activeSession.setHeadphoneEq(resolveEq(appliedConfig))
+                activeSession.reset()
+                applyAudioTrackPlaybackParams(appliedConfig)
 
                 for (t in tracks) {
                     readers += BufferedStereoPcmReader(RandomAccessFile(t.pcmFile, "r"))
                 }
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
+                val previousOutput = FloatArray(BLOCK_FRAMES * 2)
+                var drainRemaining = -1
+                var queuedFrames = 0L
+                var playedFrames = 0L
+                var headLast = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
+                fun updatePlayedFrames() {
+                    val now = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
+                    playedFrames += (now - headLast) and 0xffffffffL
+                    headLast = now
+                }
+                fun resetTrackClock() {
+                    queuedFrames = 0L
+                    playedFrames = 0L
+                    headLast = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
+                }
+                var duckEnvelope = 1f
+                fun writeOutput(frames: Int) {
+                    val samples = frames * 2
+                    val targetDuck = focusDuckGain
+                    val step = 1f / (SAMPLE_RATE * 0.02f)
+                    for (i in 0 until frames) {
+                        duckEnvelope += (targetDuck - duckEnvelope).coerceIn(-step, step)
+                        mixedOutput[2 * i] *= duckEnvelope
+                        mixedOutput[2 * i + 1] *= duckEnvelope
+                    }
+                    var offset = 0
+                    while (offset < samples && isActive) {
+                        val count = audioTrack.write(mixedOutput, offset, samples - offset, AudioTrack.WRITE_BLOCKING)
+                        check(count > 0 && count % 2 == 0) { "AudioTrack write failed: $count" }
+                        offset += count
+                        queuedFrames += count / 2
+                    }
+                    updatePlayedFrames()
+                }
+                fun renderBlock() {
+                    activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
+                    val fade = transition
+                    val old = previousSession
+                    if (fade != null && old != null) {
+                        old.processMultiInterleaved(flatInputs, previousOutput, BLOCK_FRAMES)
+                        fade.mix(previousOutput, mixedOutput, BLOCK_FRAMES)
+                        if (fade.finished) finishTransition()
+                    }
+                }
                 var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
 
                 audioTrack.play()
@@ -572,15 +629,41 @@ class MultiLayerAudioPlayer(
                         audioTrack.pause()
                         audioTrack.flush()
                         activeSession.reset()
+                        finishTransition()
+                        drainRemaining = -1
+                        resetTrackClock()
                         if (playing.get()) audioTrack.play()
                     }
 
                     if (currentFrame >= totalFrames) {
+                        if (drainRemaining < 0) {
+                            drainRemaining = maxOf(activeSession.drainFrames(), previousSession?.drainFrames() ?: 0)
+                        }
+                        if (drainRemaining > 0) {
+                            Arrays.fill(flatInputs, 0f)
+                            renderBlock()
+                            val count = minOf(BLOCK_FRAMES, drainRemaining)
+                            writeOutput(count)
+                            drainRemaining -= count
+                            continue
+                        }
+                        // The AudioTrack buffer is not empty merely because the last write returned.
+                        updatePlayedFrames()
+                        if (playedFrames < queuedFrames) {
+                            delay(10)
+                            continue
+                        }
+                        audioTrack.pause()
+                        audioTrack.flush()
+                        resetTrackClock()
                         currentFrame = 0L
+                        drainRemaining = -1
                         _positionMs.value = 0L
                         playing.set(false)
                         _isPlaying.value = false
                         activeSession.reset()
+                        finishTransition()
+                        abandonPlaybackAudioFocus()
                         continue
                     }
 
@@ -588,62 +671,79 @@ class MultiLayerAudioPlayer(
                     val curPitch = desiredPitchDeg
                     if (kotlin.math.abs(curYaw - appliedYaw) > 0.25f || kotlin.math.abs(curPitch - appliedPitch) > 0.25f) {
                         activeSession.updateListenerOrientation(curYaw, curPitch)
+                        previousSession?.updateListenerOrientation(curYaw, curPitch)
                         appliedYaw = curYaw
                         appliedPitch = curPitch
                     }
 
                     val target = desiredConfig.get()
                     val targetCustom = customSpeakerPoses.get()
-                    if (target != appliedConfig || targetCustom != appliedCustomPoses) {
-                        if (target.customSofaPath != activeSofaPath) {
-                            runCatching { activeSession.close() }
-                            activeSofaPath = target.customSofaPath
-                            activeSession = RealtimeSpatialBridge.createMultiSession(
-                                sampleRate = SAMPLE_RATE,
-                                numObjects = numObjects,
-                                frameSize = BLOCK_FRAMES,
-                                sofaPath = activeSofaPath,
-                            )
-                            nativeSession = activeSession
-                            if (activeSofaPath != null && !activeSession.isSofaLoaded()) {
-                                onInitError?.invoke("Không thể nạp tệp HRTF (.sofa), tạm dùng HRTF mặc định.")
+                    val sofaKey = target.customSofaPath.orEmpty()
+                    if (transition == null) {
+                        preparation.take()?.let { ready ->
+                            val prepared = ready.result.getOrNull()
+                            if (ready.key != sofaKey || target.customSofaPath == activeSofaPath) {
+                                prepared?.let(preparation::retire)
+                            } else if (prepared == null) {
+                                failedSofaKey = sofaKey
+                                onInitError?.invoke(ready.result.exceptionOrNull()?.message ?: "Không thể nạp HRTF mới")
+                            } else {
+                                val next = prepared.handle
+                                pushAllParams(next, target, targetCustom)
+                                next.updateListenerOrientation(appliedYaw, appliedPitch)
+                                next.reset()
+                                previousSession = activeSession
+                                transition = SpatialTransition(activeSession.latencyFrames(), next.latencyFrames(), SAMPLE_RATE, BLOCK_FRAMES)
+                                activeSession = next
+                                nativeSession = next
+                                activeSofaPath = target.customSofaPath
+                                activeEqKey = prepared.eqKey
+                                failedSofaKey = null
                             }
-                            pushAllParams(activeSession, target, targetCustom)
-                            activeSession.updateListenerOrientation(appliedYaw, appliedPitch)
-                            activeEqPreset = target.headphoneEqPreset
-                            activeEqPath = target.customEqPath
-                            activeBassBoostDb = target.bassBoostDb
-                            activeTrebleBoostDb = target.trebleBoostDb
+                        }
+                        if (transition == null && target.customSofaPath != activeSofaPath && failedSofaKey != sofaKey) {
+                            preparation.request(sofaKey) {
+                                val eq = resolveEq(target)
+                                val next = RealtimeSpatialBridge.createMultiSession(SAMPLE_RATE, numObjects, BLOCK_FRAMES, target.customSofaPath)
+                                try {
+                                    check(target.customSofaPath == null || next.isSofaLoaded()) { "Không thể nạp tệp HRTF (.sofa)" }
+                                    pushAllParams(next, target, targetCustom)
+                                    next.setHeadphoneEq(eq)
+                                    next.reset()
+                                    PreparedMulti(next, eqKey(target))
+                                } catch (error: Throwable) {
+                                    next.close()
+                                    throw error
+                                }
+                            }
+                        }
+                    }
+                    if (target != appliedConfig || targetCustom != appliedCustomPoses) {
+                        pushAllParams(activeSession, target, targetCustom)
+                        if (kotlin.math.abs(target.playbackSpeed - activeSpeed) > 0.005f ||
+                            kotlin.math.abs(target.pitchSemitones - activePitch) > 0.05f
+                        ) {
+                            applyAudioTrackPlaybackParams(target)
                             activeSpeed = target.playbackSpeed
                             activePitch = target.pitchSemitones
-                        } else {
-                            activeSession.updateGlobal(target)
-                            tracks.forEachIndexed { idx, _ ->
-                                activeSession.updateObject(idx, currentPoseFor(idx, target, targetCustom))
-                            }
-                            if (target.headphoneEqPreset != activeEqPreset ||
-                                target.customEqPath != activeEqPath ||
-                                kotlin.math.abs(target.bassBoostDb - activeBassBoostDb) > 0.05f ||
-                                kotlin.math.abs(target.trebleBoostDb - activeTrebleBoostDb) > 0.05f
-                            ) {
-                                activeSession.setHeadphoneEq(
-                                    HeadphoneEqParser.resolveWithTone(target.headphoneEqPreset, target.customEqPath, target.bassBoostDb, target.trebleBoostDb),
-                                )
-                                activeEqPreset = target.headphoneEqPreset
-                                activeEqPath = target.customEqPath
-                                activeBassBoostDb = target.bassBoostDb
-                                activeTrebleBoostDb = target.trebleBoostDb
-                            }
-                            if (kotlin.math.abs(target.playbackSpeed - activeSpeed) > 0.005f ||
-                                kotlin.math.abs(target.pitchSemitones - activePitch) > 0.05f
-                            ) {
-                                applyAudioTrackPlaybackParams(target)
-                                activeSpeed = target.playbackSpeed
-                                activePitch = target.pitchSemitones
-                            }
                         }
                         appliedConfig = target
                         appliedCustomPoses = targetCustom
+                    }
+                    val targetEqKey = eqKey(target)
+                    eqPreparation.take()?.let { ready ->
+                        if (ready.key == targetEqKey) {
+                            val eq = ready.result.getOrNull()
+                            if (eq != null) {
+                                activeSession.setHeadphoneEq(eq)
+                                activeEqKey = targetEqKey
+                            } else {
+                                failedEqKey = targetEqKey
+                            }
+                        }
+                    }
+                    if (targetEqKey != activeEqKey && targetEqKey != failedEqKey) {
+                        eqPreparation.request(targetEqKey) { resolveEq(target) }
                     }
 
                     val framesToRead = minOf(BLOCK_FRAMES.toLong(), totalFrames - currentFrame).toInt()
@@ -663,17 +763,16 @@ class MultiLayerAudioPlayer(
                         )
                     }
 
-                    activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
-                    val duck = focusDuckGain
-                    val outSamples = framesToRead * 2
-                    if (duck < 0.999f) {
-                        for (i in 0 until outSamples) {
-                            mixedOutput[i] *= duck
-                        }
-                    }
-                    audioTrack.write(mixedOutput, 0, outSamples, AudioTrack.WRITE_BLOCKING)
-
+                    renderBlock()
                     currentFrame += framesToRead
+                    var framesToWrite = framesToRead
+                    if (currentFrame >= totalFrames) {
+                        drainRemaining = maxOf(activeSession.drainFrames(), previousSession?.drainFrames() ?: 0)
+                        val padding = minOf(BLOCK_FRAMES - framesToRead, drainRemaining)
+                        framesToWrite += padding
+                        drainRemaining -= padding
+                    }
+                    writeOutput(framesToWrite)
                     _positionMs.value = currentFrame * 1_000L / SAMPLE_RATE
                 }
             } finally {
@@ -681,7 +780,10 @@ class MultiLayerAudioPlayer(
                 _isPlaying.value = false
                 abandonPlaybackAudioFocus()
                 readers.forEach { runCatching { it.close() } }
-                runCatching { nativeSession?.close() }
+                finishTransition()
+                nativeSession?.let { preparation.retire(PreparedMulti(it, activeEqKey)) }
+                preparation.close()
+                eqPreparation.close()
                 runCatching {
                     audioTrack.stop()
                     audioTrack.release()

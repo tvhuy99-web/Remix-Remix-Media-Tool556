@@ -1,6 +1,8 @@
 package com.aistudio.mediatool.core.spatial
 
 import android.content.BroadcastReceiver
+import com.aistudio.mediatool.core.MediaCachePins
+import com.aistudio.mediatool.core.SpatialStorageBudget
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -245,12 +247,14 @@ class MultiLayerAudioPlayer(
             val workDir = File(context.cacheDir, "soundstage_multilayer_${System.currentTimeMillis()}")
                 .apply { mkdirs() }
             cacheDir = workDir
+            MediaCachePins.pin(workDir)
 
             val decoded = mutableListOf<LoadedStemTrack>()
             var minFrames = Long.MAX_VALUE
             for ((index, pair) in stems.withIndex()) {
                 val (layer, source) = pair
                 if (!source.isFile || source.length() <= 0L) return@withContext false
+                SpatialStorageBudget.requireDecode(source, workDir, 2)
                 val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
                 val cmd = "-y -i \"${source.absolutePath}\" -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
@@ -300,7 +304,7 @@ class MultiLayerAudioPlayer(
             val existingById = loadedTracks.associateBy { it.speakerId }
             val workDir = cacheDir?.takeIf { it.isDirectory }
                 ?: File(context.cacheDir, "soundstage_speakers_${System.currentTimeMillis()}").apply { mkdirs() }
-                    .also { cacheDir = it }
+                    .also { cacheDir = it; MediaCachePins.pin(it) }
 
             val decoded = mutableListOf<LoadedStemTrack>()
             var maxFrames = 0L
@@ -316,18 +320,20 @@ class MultiLayerAudioPlayer(
                 val pcm = File(workDir, "spk_${index}_${slot.id}.f32")
                 try {
                     val copied = runCatching {
+                        SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.uriBytes(context, uri) ?: 0L, "sao chép tệp loa")
                         if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
                             File(uri.path!!).inputStream().use { input ->
-                                localRaw.outputStream().buffered().use { out -> input.copyTo(out) }
+                                SpatialStorageBudget.copyChecked(input, localRaw)
                             }
                         } else {
                             context.contentResolver.openInputStream(uri)?.use { input ->
-                                localRaw.outputStream().buffered().use { out -> input.copyTo(out) }
+                                SpatialStorageBudget.copyChecked(input, localRaw)
                             } ?: error("Không thể mở tệp loa")
                         }
                         localRaw.isFile && localRaw.length() > 0L
                     }.getOrDefault(false)
                     if (!copied) return@withContext false
+                    SpatialStorageBudget.requireDecode(localRaw, workDir, 2)
                     val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
                     val session = FFmpegKit.execute(cmd)
                     if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME) {
@@ -413,6 +419,7 @@ class MultiLayerAudioPlayer(
             _durationMs.value = 0L
             activeJob.invokeOnCompletion {
                 runCatching { dirToDelete?.deleteRecursively() }
+                dirToDelete?.let(MediaCachePins::unpin)
                 scope.cancel()
             }
             activeJob.cancel()
@@ -435,7 +442,9 @@ class MultiLayerAudioPlayer(
         totalFrames = 0L
         _positionMs.value = 0L
         _durationMs.value = 0L
-        cacheDir?.deleteRecursively()
+        cacheDir?.let { dir ->
+            try { dir.deleteRecursively() } finally { MediaCachePins.unpin(dir) }
+        }
         cacheDir = null
     }
 

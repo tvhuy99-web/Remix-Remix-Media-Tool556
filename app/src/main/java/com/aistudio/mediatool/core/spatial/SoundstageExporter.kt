@@ -5,6 +5,8 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.MediaCachePins
+import com.aistudio.mediatool.core.SpatialStorageBudget
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.media.MediaEngine
@@ -59,7 +61,7 @@ class SoundstageExporter(
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_export_${System.currentTimeMillis()}_${taskId.take(6)}")
-            .apply { mkdirs() }
+            .apply { mkdirs(); MediaCachePins.pin(this) }
         val localSource = File(workDir, "source.bin")
         val decodedPcm = File(workDir, "decoded_48k.f32")
         val renderedPcm = File(workDir, "rendered_48k.f32")
@@ -79,6 +81,7 @@ class SoundstageExporter(
             emit(ExportState.Progress(0.05f))
             val inputSaf = FFmpegKitConfig.getSafParameterForRead(context, inputUri)
                 ?: error("Không thể mở tệp nguồn")
+            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.uriBytes(context, inputUri) ?: 0L, "sao chép nguồn xuất")
             mediaEngine.materializeInput(inputSaf, localSource)
             coroutineContext.ensureActive()
 
@@ -92,6 +95,11 @@ class SoundstageExporter(
             }
             // Keep the source PCM unchanged for spatialization, as in the current live pipeline.
             // Tempo/pitch is applied to the final stereo mix at encoding time.
+            val sourceDuration = SpatialStorageBudget.durationMs(localSource)
+            val estimatedFrames = sourceDuration?.let { Math.multiplyExact(it, 48L) } ?: 0L
+            val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed)
+            val videoBytes = if (hasVideo) localSource.length() * 2L else 0L
+            SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes, "xuất Không gian 3D")
             val decodePipe = runCatching { FFmpegKitConfig.registerNewFFmpegPipe(context) }.getOrNull()
             if (decodePipe != null) {
                 emit(ExportState.Progress(0.35f))
@@ -131,6 +139,7 @@ class SoundstageExporter(
                     runCatching { FFmpegKitConfig.closeFFmpegPipe(decodePipe) }
                 }
             } else {
+                SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes + SpatialStorageBudget.framesBytes(estimatedFrames, decodeChannels), "giải mã và xuất Không gian 3D")
                 val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
                     "-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
                 val decodeResult = runFfmpeg(decodeCmd)
@@ -192,7 +201,7 @@ class SoundstageExporter(
             throw cancelled
         } finally {
             MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
-            workDir.deleteRecursively()
+            try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
     }.flowOn(Dispatchers.IO)
@@ -207,7 +216,7 @@ class SoundstageExporter(
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_multi_export_${System.currentTimeMillis()}_${taskId.take(6)}")
-            .apply { mkdirs() }
+            .apply { mkdirs(); MediaCachePins.pin(this) }
         val localVideo = File(workDir, "source_video.bin")
         val renderedPcm = File(workDir, "rendered_multi_48k.f32")
         val ext = if (hasVideo) "mp4" else (config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context))
@@ -227,12 +236,14 @@ class SoundstageExporter(
             if (sourceVideoUri != null) {
                 val inputSaf = FFmpegKitConfig.getSafParameterForRead(context, sourceVideoUri)
                     ?: error("Không thể mở video nguồn")
+                SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.uriBytes(context, sourceVideoUri) ?: 0L, "sao chép video")
                 mediaEngine.materializeInput(inputSaf, localVideo)
                 coroutineContext.ensureActive()
             }
 
             emit(ExportState.Progress(0.25f))
             val renderInputs = tracks.map { it.pcmFile }
+            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed) + (if (hasVideo) localVideo.length() * 2L else 0L), "xuất đa lớp")
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D đa lớp")
             try {
@@ -282,7 +293,7 @@ class SoundstageExporter(
             throw cancelled
         } finally {
             MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
-            workDir.deleteRecursively()
+            try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
     }.flowOn(Dispatchers.IO)
@@ -300,7 +311,7 @@ class SoundstageExporter(
         cancelled.set(false)
         val taskId = UUID.randomUUID().toString()
         val workDir = File(context.cacheDir, "soundstage_speakers_export_${System.currentTimeMillis()}_${taskId.take(6)}")
-            .apply { mkdirs() }
+            .apply { mkdirs(); MediaCachePins.pin(this) }
         val renderedPcm = File(workDir, "rendered_speakers_48k.f32")
         val ext = config.exportFormat.ext ?: SettingsManager.getAudioFormatExt(context)
         val outputFile = FileExportManager.resultFile(context, "khong_gian_3d_nhieu_loa", ext)
@@ -310,6 +321,7 @@ class SoundstageExporter(
         try {
             emit(ExportState.Progress(0.15f))
             val renderInputs = safeTracks.map { it.pcmFile }
+            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed), "xuất nhiều loa")
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Phòng nhiều loa 3D")
             try {
@@ -346,7 +358,7 @@ class SoundstageExporter(
             throw cancelled
         } finally {
             MediaProcessingForegroundController.release(context, taskId, if (committed) "completed" else "aborted")
-            workDir.deleteRecursively()
+            try { workDir.deleteRecursively() } finally { MediaCachePins.unpin(workDir) }
             if (!committed) runCatching { outputFile.delete() }
         }
     }.flowOn(Dispatchers.IO)

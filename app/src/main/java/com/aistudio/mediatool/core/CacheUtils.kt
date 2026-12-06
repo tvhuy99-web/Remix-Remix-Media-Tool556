@@ -36,9 +36,9 @@ object CacheUtils {
                     val isExcluded = canonical in excludedPaths
                     val isOld = now - file.lastModified() >= maxAgeMs
                     val isActivePart = file.extension == "part"
-                    if (!isExcluded && !isActivePart && isOld && file.delete()) deleted++
+                    if (!isExcluded && !isActivePart && isOld && MediaCachePins.deleteIfUnpinned(file)) deleted++
                 } else if (file.isDirectory && file.listFiles().isNullOrEmpty()) {
-                    if (file.delete()) deleted++
+                    if (MediaCachePins.deleteIfUnpinned(file)) deleted++
                 }
             }.onFailure { error ->
                 failures++

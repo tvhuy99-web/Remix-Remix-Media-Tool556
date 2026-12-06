@@ -530,7 +530,7 @@ object BrirAssetStore {
                     prefixes.any { entry.name.startsWith(it) } &&
                     entry.lastModified() < cutoff
                 ) {
-                    entry.deleteRecursively()
+                    com.aistudio.mediatool.core.MediaCachePins.deleteIfUnpinned(entry, recursively = true)
                 }
             }
             // Remove legacy v1 unpacked BRIR directory after upgrading to v2 (4-ch Lecture Hall)

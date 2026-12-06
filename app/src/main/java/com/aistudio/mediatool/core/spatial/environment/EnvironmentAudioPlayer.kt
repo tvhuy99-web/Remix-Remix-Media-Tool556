@@ -1,6 +1,8 @@
 package com.aistudio.mediatool.core.spatial.environment
 
 import android.content.BroadcastReceiver
+import com.aistudio.mediatool.core.MediaCachePins
+import com.aistudio.mediatool.core.SpatialStorageBudget
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -192,6 +194,7 @@ class EnvironmentAudioPlayer(
 
     private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
         mkdirs()
+        MediaCachePins.pin(this)
     }
 
     private val bridge: SteamAudioEnvironmentBridge? = SteamAudioEnvironmentBridge.create(
@@ -646,8 +649,9 @@ class EnvironmentAudioPlayer(
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_src_$tempId.tmp")
         val copied = runCatching {
+            SpatialStorageBudget.requireFree(cacheDir, SpatialStorageBudget.uriBytes(appContext, uri) ?: 0L, "sao chép nguồn âm")
             appContext.contentResolver.openInputStream(uri)?.use { input ->
-                srcCopy.outputStream().use { output -> input.copyTo(output) }
+                SpatialStorageBudget.copyChecked(input, srcCopy)
             } ?: error("Không mở được tệp âm thanh")
         }
         if (copied.isFailure) {
@@ -689,6 +693,7 @@ class EnvironmentAudioPlayer(
             val id = "dev_${UUID.randomUUID().toString().take(8)}"
             val pcmFile = File(cacheDir, "$id.f32")
             try {
+                SpatialStorageBudget.requireDecode(File(sourcePath), cacheDir, 1)
                 val cmd = "-y -i \"$sourcePath\" -vn -ac 1 -ar $SAMPLE_RATE -f f32le \"${pcmFile.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
                 if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.isFile || pcmFile.length() < 4L) {
@@ -762,8 +767,9 @@ class EnvironmentAudioPlayer(
         val tempId = UUID.randomUUID().toString().take(8)
         val srcCopy = File(cacheDir, "env_stereo_src_$tempId.tmp")
         val copied = runCatching {
+            SpatialStorageBudget.requireFree(cacheDir, SpatialStorageBudget.uriBytes(appContext, uri) ?: 0L, "sao chép nguồn âm")
             appContext.contentResolver.openInputStream(uri)?.use { input ->
-                srcCopy.outputStream().use { output -> input.copyTo(output) }
+                SpatialStorageBudget.copyChecked(input, srcCopy)
             } ?: error("Không mở được tệp âm thanh")
         }
         if (copied.isFailure) {
@@ -787,6 +793,7 @@ class EnvironmentAudioPlayer(
             val pcmFileR = File(cacheDir, "$idR.f32")
 
             try {
+                SpatialStorageBudget.requireDecode(srcCopy, cacheDir, 2)
                 val filter = "aformat=sample_rates=$SAMPLE_RATE:channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R]"
                 val cmd = "-y -i \"${srcCopy.absolutePath}\" -vn -filter_complex \"$filter\" -map \"[L]\" -f f32le \"${pcmFileL.absolutePath}\" -map \"[R]\" -f f32le \"${pcmFileR.absolutePath}\""
                 val session = FFmpegKit.execute(cmd)
@@ -1348,6 +1355,7 @@ class EnvironmentAudioPlayer(
         bridge?.close()
         scope.cancel()
         runCatching { cacheDir.deleteRecursively() }
+        MediaCachePins.unpin(cacheDir)
         }
     }
 }

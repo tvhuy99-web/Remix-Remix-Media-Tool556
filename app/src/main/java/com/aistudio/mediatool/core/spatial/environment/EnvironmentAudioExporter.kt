@@ -2,6 +2,8 @@ package com.aistudio.mediatool.core.spatial.environment
 
 import android.content.Context
 import com.aistudio.mediatool.core.FileExportManager
+import com.aistudio.mediatool.core.MediaCachePins
+import com.aistudio.mediatool.core.SpatialStorageBudget
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialExportFilters
 import com.aistudio.mediatool.core.SettingsManager
@@ -61,6 +63,7 @@ object EnvironmentAudioExporter {
             }
 
             val maxFrames = audible.maxOf { it.totalFrames }
+            SpatialStorageBudget.requireFree(context.cacheDir, SpatialStorageBudget.exportBytes(maxFrames, 1f), "xuất môi trường 3D")
 
             val bridge = SteamAudioEnvironmentBridge.create(
                 sampleRate = SAMPLE_RATE,
@@ -73,6 +76,7 @@ object EnvironmentAudioExporter {
 
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {
                 mkdirs()
+                MediaCachePins.pin(this)
             }
             val rawPcm = File(tempDir, "render.f32")
             val ext = SettingsManager.getAudioFormatExt(context)
@@ -163,7 +167,12 @@ object EnvironmentAudioExporter {
                     }
 
                     var rendered = 0L
+                    var nextDiskCheck = 0L
                     while (rendered < maxFrames) {
+                        if (rendered >= nextDiskCheck) {
+                            SpatialStorageBudget.requireFree(tempDir)
+                            nextDiskCheck = rendered + SAMPLE_RATE * 5L
+                        }
                         currentCoroutineContext().ensureActive()
                         val chunk = minOf(BLOCK_FRAMES.toLong(), maxFrames - rendered).toInt()
                         java.util.Arrays.fill(planarIn, 0f)
@@ -243,6 +252,7 @@ object EnvironmentAudioExporter {
                 }
                 bridge.close()
                 runCatching { tempDir.deleteRecursively() }
+                MediaCachePins.unpin(tempDir)
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err

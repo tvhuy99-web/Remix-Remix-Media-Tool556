@@ -50,6 +50,8 @@ import androidx.navigation.NavController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.media.RecordingManager
+import androidx.compose.runtime.mutableStateOf
+import com.aistudio.mediatool.ui.components.AccessibleSwitchRow
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.ui.components.ToolScaffold
 import com.aistudio.mediatool.ui.components.VideoPlayer
@@ -69,6 +71,10 @@ fun RecordScreen(navController: NavController) {
     val hasUnsavedFile by RecordingManager.hasUnsavedFile.collectAsStateWithLifecycle()
     val lastError by RecordingManager.lastError.collectAsStateWithLifecycle()
     var selectedSource by rememberSaveable { mutableIntStateOf(SOURCE_MICROPHONE) }
+    val recordPrefs = remember { context.applicationContext.getSharedPreferences("record_prefs", Context.MODE_PRIVATE) }
+    var includeUnknownUsage by remember {
+        mutableStateOf(recordPrefs.getBoolean("internal_include_unknown_usage", false))
+    }
 
     val projectionManager = remember {
         context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -78,7 +84,7 @@ fun RecordScreen(navController: NavController) {
     ) { result ->
         val permissionData = result.data
         if (result.resultCode == Activity.RESULT_OK && permissionData != null) {
-            RecordingManager.startInternalRecording(context, result.resultCode, permissionData)
+            RecordingManager.startInternalRecording(context, result.resultCode, permissionData, includeUnknownUsage)
         } else {
             Toast.makeText(context, "Bạn chưa cấp quyền ghi âm hệ thống", Toast.LENGTH_SHORT).show()
         }
@@ -155,6 +161,17 @@ fun RecordScreen(navController: NavController) {
                         onClick = { selectedSource = SOURCE_INTERNAL },
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     ) { Text("Âm thanh hệ thống") }
+                }
+                if (selectedSource == SOURCE_INTERNAL) {
+                    AccessibleSwitchRow(
+                        checked = includeUnknownUsage,
+                        onCheckedChange = { checked ->
+                            includeUnknownUsage = checked
+                            recordPrefs.edit().putBoolean("internal_include_unknown_usage", checked).apply()
+                        },
+                        text = "Thu thêm luồng chưa phân loại (TTS / app cũ)",
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
                 }
             }
 

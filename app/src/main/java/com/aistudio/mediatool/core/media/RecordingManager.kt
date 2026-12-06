@@ -82,7 +82,12 @@ object RecordingManager {
         }
     }
 
-    fun startInternalRecording(context: Context, resultCode: Int, permissionData: Intent) {
+    fun startInternalRecording(
+        context: Context,
+        resultCode: Int,
+        permissionData: Intent,
+        includeUnknownUsage: Boolean = false,
+    ) {
         if (!canStartNewRecording() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         prepareStartingState(context, captureMode = "internal_audio")
         try {
@@ -91,7 +96,8 @@ object RecordingManager {
                 Intent(context, RecordingService::class.java)
                     .setAction(RecordingService.ACTION_START_INTERNAL)
                     .putExtra(RecordingService.EXTRA_RESULT_CODE, resultCode)
-                    .putExtra(RecordingService.EXTRA_PERMISSION_DATA, permissionData),
+                    .putExtra(RecordingService.EXTRA_PERMISSION_DATA, permissionData)
+                    .putExtra(RecordingService.EXTRA_INCLUDE_UNKNOWN_USAGE, includeUnknownUsage),
             )
         } catch (error: Exception) {
             onCaptureFailed(context, error)
@@ -158,12 +164,16 @@ object RecordingManager {
     }
 
     @Synchronized
-    internal fun beginInternalCapture(context: Context, mediaProjection: MediaProjection) {
+    internal fun beginInternalCapture(
+        context: Context,
+        mediaProjection: MediaProjection,
+        includeUnknownUsage: Boolean = false,
+    ) {
         if (_isRecording.value || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         usingWav = true
         val target = newRecordingFile(context, "wav")
         try {
-            WavRecorder.startRecording(mediaProjection, target)
+            WavRecorder.startRecording(mediaProjection, target, includeUnknownUsage)
             onCaptureStarted(context, target)
         } catch (error: Exception) {
             runCatching { WavRecorder.stopRecording() }

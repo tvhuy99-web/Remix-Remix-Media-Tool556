@@ -36,7 +36,7 @@ object WavRecorder {
     @RequiresApi(Build.VERSION_CODES.Q)
     @Synchronized
     @SuppressLint("MissingPermission")
-    fun startRecording(mediaProjection: MediaProjection, target: File) {
+    fun startRecording(mediaProjection: MediaProjection, target: File, includeUnknownUsage: Boolean = false) {
         check(!running.get()) { "Một phiên ghi âm hệ thống đang chạy" }
         check(audioRecord == null && recordingThread?.isAlive != true) {
             "Phiên ghi âm trước chưa giải phóng xong"
@@ -55,7 +55,11 @@ object WavRecorder {
         val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .apply {
+                if (includeUnknownUsage) {
+                    addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                }
+            }
             .build()
         val format = AudioFormat.Builder()
             .setSampleRate(SAMPLE_RATE)

@@ -14,6 +14,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
+import com.aistudio.mediatool.core.spatial.SpatialPerformanceMonitor
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -1166,6 +1167,7 @@ class EnvironmentAudioPlayer(
 
         val planarIn = FloatArray(TOTAL_BRIDGE_SOURCES * BLOCK_FRAMES)
         val stereoOut = FloatArray(BLOCK_FRAMES * 2)
+        val performance = SpatialPerformanceMonitor("steam_audio_environment")
 
         try {
             track.play()
@@ -1181,6 +1183,7 @@ class EnvironmentAudioPlayer(
                         worldSlotActive = false
                         deactivateSfxSlot(SLOT_SFX_WORLD)
                     }
+                    performance.markTrackIdle()
                     Thread.sleep(15)
                     continue
                 }
@@ -1188,7 +1191,8 @@ class EnvironmentAudioPlayer(
                 java.util.Arrays.fill(planarIn, 0f)
 
                 if (musicActive) {
-                    val snapshot = synchronized(deviceLock) { devices.toList() }
+                    val readStarted = System.nanoTime()
+                    val snapshot = _placedDevices.value
                     val anySolo = snapshot.any { it.isPlaying && !it.muted && it.solo }
                     for (dev in snapshot) {
                         if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
@@ -1233,6 +1237,7 @@ class EnvironmentAudioPlayer(
                             }
                         }
                     }
+                    performance.recordDiskRead(System.nanoTime() - readStarted)
                     tailHoldBlocksRemaining = TAIL_HOLD_BLOCKS
                 }
 
@@ -1270,7 +1275,10 @@ class EnvironmentAudioPlayer(
                     tailHoldBlocksRemaining -= 1
                 }
 
-                if (b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)) {
+                val renderStarted = System.nanoTime()
+                val rendered = b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)
+                performance.recordRender(System.nanoTime() - renderStarted, BLOCK_FRAMES, SAMPLE_RATE)
+                if (rendered) {
                     val duck = focusDuckGain
                     if (duck < 0.999f) {
                         for (i in stereoOut.indices) {
@@ -1283,6 +1291,9 @@ class EnvironmentAudioPlayer(
                         check(written > 0) { "AudioTrack write failed: $written" }
                         offset += written
                     }
+                    performance.sampleTrack(track)
+                } else if (!released.get()) {
+                    error("Steam Audio render failed")
                 }
             }
         } catch (t: Throwable) {

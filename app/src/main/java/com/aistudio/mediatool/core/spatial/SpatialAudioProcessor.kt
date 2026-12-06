@@ -113,7 +113,13 @@ class SpatialAudioProcessor(
         transition = null
     }
 
+    private val performance = SpatialPerformanceMonitor("single_mix_brir")
+
+    fun recordAudioUnderrun() { performance.recordUnderrun() }
+
     private fun renderBlock() {
+        val started = System.nanoTime()
+        try {
         val active = session
         if (active != null) {
             active.processInterleaved(pendingInput, blockOutput, blockFrames, bufferedChannels)
@@ -129,6 +135,9 @@ class SpatialAudioProcessor(
         }
         fade.mix(previousOutput, blockOutput, blockFrames)
         if (fade.finished) finishTransition()
+        } finally {
+            performance.recordRender(System.nanoTime() - started, blockFrames, inputAudioFormat.sampleRate, appliedConfig.playbackSpeed)
+        }
     }
 
     fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) {

@@ -11,6 +11,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.aistudio.mediatool.core.media.MediaEngine
@@ -96,6 +97,11 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
             .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+                    spatialProcessor.recordAudioUnderrun()
+                }
+            })
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     _exoPlaying.value = playing

@@ -581,6 +581,7 @@ class MultiLayerAudioPlayer(
                     playedFrames = 0L
                     headLast = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
                 }
+                val performance = SpatialPerformanceMonitor("multi_layer_speaker")
                 var duckEnvelope = 1f
                 fun writeOutput(frames: Int) {
                     val samples = frames * 2
@@ -599,8 +600,10 @@ class MultiLayerAudioPlayer(
                         queuedFrames += count / 2
                     }
                     updatePlayedFrames()
+                    performance.sampleTrack(audioTrack)
                 }
                 fun renderBlock() {
+                    val started = System.nanoTime()
                     activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
                     val fade = transition
                     val old = previousSession
@@ -609,6 +612,7 @@ class MultiLayerAudioPlayer(
                         fade.mix(previousOutput, mixedOutput, BLOCK_FRAMES)
                         if (fade.finished) finishTransition()
                     }
+                    performance.recordRender(System.nanoTime() - started, BLOCK_FRAMES, SAMPLE_RATE, activeSpeed)
                 }
                 var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
 
@@ -618,6 +622,7 @@ class MultiLayerAudioPlayer(
                         if (audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
                             audioTrack.pause()
                         }
+                        performance.markTrackIdle()
                         _isPlaying.first { it }
                         drainWaitStarted = 0L
                         continue
@@ -758,6 +763,7 @@ class MultiLayerAudioPlayer(
 
                     val framesToRead = minOf(BLOCK_FRAMES.toLong(), totalFrames - currentFrame).toInt()
                     Arrays.fill(flatInputs, 0f)
+                    val readStarted = System.nanoTime()
 
                     for (obj in 0 until numObjects) {
                         val trackFrames = tracks[obj].frames.takeIf { it > 0L } ?: totalFrames
@@ -773,6 +779,7 @@ class MultiLayerAudioPlayer(
                         )
                     }
 
+                    performance.recordDiskRead(System.nanoTime() - readStarted)
                     renderBlock()
                     currentFrame += framesToRead
                     var framesToWrite = framesToRead

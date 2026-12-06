@@ -75,6 +75,19 @@ internal object MediaResourceManager {
         return minOf(requested.coerceAtLeast(1), ceiling, thermalCeiling)
     }
 
+    // Prefetch is a speed optimization only. Keep the same model, chunk, FFT and
+    // precision when memory or thermal pressure requires sequential execution.
+    fun allowSpectrogramPrefetch(context: Context, extraBytes: Long): Boolean {
+        val info = memory(context)
+        val runtime = Runtime.getRuntime()
+        val heapFree = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        val recentPressure = SystemClock.elapsedRealtime() - lastPressureAt < 15_000L
+        return !recentPressure && !info.lowMemory && thermalStatus(context) < 3 &&
+            nativeSessions.get() == 0 &&
+            info.availableBytes - info.thresholdBytes > extraBytes + 384L * 1024 * 1024 &&
+            heapFree > extraBytes + 64L * 1024 * 1024
+    }
+
     private fun logSnapshot(context: Context, name: String, event: String) {
         runCatching {
             val info = memory(context)

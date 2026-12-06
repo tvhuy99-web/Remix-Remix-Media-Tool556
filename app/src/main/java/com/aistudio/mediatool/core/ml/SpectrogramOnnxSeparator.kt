@@ -255,8 +255,16 @@ class SpectrogramOnnxSeparator(
                         DataOutputStream(BufferedOutputStream(FileOutputStream(file), 512 * 1024))
                     }
                     try {
-                        val prefetchDsp = SpectrogramOnnxDsp(contract)
-                        val specSlots = arrayOf(inputSpec, FloatArray(inputSpec.size))
+                        val extraPrefetchBytes = inputSpec.size.toLong() * Float.SIZE_BYTES +
+                            contract.paddedFrames.toLong() * 4L * Float.SIZE_BYTES
+                        val allowPrefetch = com.aistudio.mediatool.core.MediaResourceManager
+                            .allowSpectrogramPrefetch(context, extraPrefetchBytes)
+                        val prefetchDsp = if (allowPrefetch) SpectrogramOnnxDsp(contract) else null
+                        val specSlots = if (allowPrefetch) arrayOf(inputSpec, FloatArray(inputSpec.size)) else arrayOf(inputSpec)
+                        DiagnosticLogger.info(
+                            component = TAG, event = "prefetch_policy",
+                            fields = mapOf("enabled" to allowPrefetch, "estimated_extra_bytes" to extraPrefetchBytes),
+                        )
                         val inputDirectBuffer = ByteBuffer
                             .allocateDirect(inputSpec.size * Float.SIZE_BYTES)
                             .order(ByteOrder.nativeOrder())
@@ -270,7 +278,7 @@ class SpectrogramOnnxSeparator(
                                 try {
                                     coroutineScope {
                                         var writtenFrames = 0L
-                                        var prefetched = if (chunkCount > 0) {
+                                        var prefetched = if (prefetchDsp != null && chunkCount > 0) {
                                             async(Dispatchers.IO) {
                                                 readChunk(mixInput, totalFrames, 0L, inputLeft, inputRight, pcmScratch)
                                                 prefetchDsp.forward(inputLeft, inputRight, specSlots[0])
@@ -284,9 +292,14 @@ class SpectrogramOnnxSeparator(
                                             coroutineContext.ensureActive()
                                             if (cancelRequested.get()) throw CancellationException("Đã hủy xử lý")
                                             val chunkStartedAt = SystemClock.elapsedRealtime()
-                                            val curSpec = prefetched?.await() ?: specSlots[chunkIndex and 1]
-                                            // Overlap next chunk disk read + STFT with ONNX inference of current chunk.
-                                            prefetched = if (chunkIndex + 1 < chunkCount) {
+                                            val curSpec = prefetched?.await() ?: run {
+                                                // Sequential path shares the exact FFT implementation and input tensor shape.
+                                                readChunk(mixInput, totalFrames, chunkIndex.toLong() * stepFrames, inputLeft, inputRight, pcmScratch)
+                                                dsp.forward(inputLeft, inputRight, inputSpec)
+                                                inputSpec
+                                            }
+                                            // Overlap next chunk disk read + STFT only when the extra buffers were admitted.
+                                            prefetched = if (prefetchDsp != null && chunkIndex + 1 < chunkCount) {
                                                 val nextIndex = chunkIndex + 1
                                                 val nextSlot = specSlots[nextIndex and 1]
                                                 val nextStart = nextIndex.toLong() * stepFrames

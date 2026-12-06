@@ -315,6 +315,7 @@ fun SpatialSoundstageScreen(
             val sepTaskId = "soundstage_sep_${UUID.randomUUID().toString().take(8)}"
             MediaProcessingForegroundController.acquire(context, sepTaskId, "Đang tách lớp cho Không gian 3D")
             try {
+                multiPlayer.releaseIdleEngineForHeavyWork()
                 val downloader = ModelDownloader(context)
                 val chosenModel = config.preferredStemModelId?.let(StemModelRegistry::find)
                 val readyModel = if (chosenModel != null) {

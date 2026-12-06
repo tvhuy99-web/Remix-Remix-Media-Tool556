@@ -453,6 +453,14 @@ class MultiLayerAudioPlayer(
         }
     }
 
+    /**
+     * Release idle DSP/AudioTrack before model inference without deleting PCM, poses
+     * or the saved playhead. Call only after pause, from the separation workflow.
+     */
+    suspend fun releaseIdleEngineForHeavyWork() {
+        if (!playing.get()) stopPlaybackSuspend()
+    }
+
     private suspend fun stopPlaybackSuspend() {
         playing.set(false)
         _isPlaying.value = false

@@ -1,0 +1,25 @@
+package com.aistudio.mediatool.core.spatial
+
+/** Modes 1/2 render at source rate, with identical supported channel counts.
+ * Mono is duplicated at unity (not FFmpeg's default mono-to-stereo rematrix).
+ * Other layouts must be converted explicitly before entering this pipeline.
+ */
+internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int) {
+    init {
+        require(supports(channels, sampleRate)) {
+            "Không gian 3D hỗ trợ mono, stereo, 5.1 và 7.1 ở 8–192 kHz; nguồn này có $channels kênh, $sampleRate Hz."
+        }
+    }
+
+    val engineChannels: Int get() = if (channels == 1) 2 else channels
+
+    fun ffmpegDecodeArgs(): String = buildString {
+        if (channels == 1) append("-af \"pan=stereo|c0=c0|c1=c0\" ")
+        append("-ac $engineChannels -ar $sampleRate")
+    }
+
+    companion object {
+        fun supports(channels: Int, sampleRate: Int): Boolean =
+            sampleRate in 8_000..192_000 && (channels == 1 || channels == 2 || channels == 6 || channels == 8)
+    }
+}

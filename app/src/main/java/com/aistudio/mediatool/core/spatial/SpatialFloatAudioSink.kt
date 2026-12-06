@@ -49,8 +49,6 @@ internal class SpatialFloatAudioSink(
     private var eosQueued = false
     private var ended = false
 
-    private fun supportedChannels(ch: Int) = ch == 1 || ch == 2 || ch == 6 || ch == 8
-
     private fun outputFormat(input: Format) = input.buildUpon()
         .setSampleMimeType(MimeTypes.AUDIO_RAW)
         .setPcmEncoding(C.ENCODING_PCM_FLOAT)
@@ -61,8 +59,8 @@ internal class SpatialFloatAudioSink(
 
     override fun getFormatSupport(format: Format): Int {
         if (format.sampleMimeType != MimeTypes.AUDIO_RAW ||
-            !Util.isEncodingLinearPcm(format.pcmEncoding) || format.sampleRate <= 0 ||
-            !supportedChannels(format.channelCount)) return AudioSink.SINK_FORMAT_UNSUPPORTED
+            !Util.isEncodingLinearPcm(format.pcmEncoding) ||
+            !SpatialInputFormat.supports(format.channelCount, format.sampleRate)) return AudioSink.SINK_FORMAT_UNSUPPORTED
         return if (downstream.getFormatSupport(outputFormat(format)) == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
             // Advertise Float32 to MediaCodec; 16-bit-only decoders may still output int16.
             if (format.pcmEncoding == C.ENCODING_PCM_FLOAT) AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
@@ -81,8 +79,8 @@ internal class SpatialFloatAudioSink(
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         val mappedCount = outputChannels?.size ?: inputFormat.channelCount
-        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW || inputFormat.sampleRate <= 0 ||
-            !Util.isEncodingLinearPcm(inputFormat.pcmEncoding) || !supportedChannels(mappedCount) ||
+        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW || !SpatialInputFormat.supports(mappedCount, inputFormat.sampleRate) ||
+            !Util.isEncodingLinearPcm(inputFormat.pcmEncoding) ||
             inputFormat.channelCount <= 0 || inputFormat.encoderDelay < 0 || inputFormat.encoderPadding < 0 ||
             outputChannels?.any { it !in 0 until inputFormat.channelCount } == true ||
             downstream.getFormatSupport(outputFormat(inputFormat)) != AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {

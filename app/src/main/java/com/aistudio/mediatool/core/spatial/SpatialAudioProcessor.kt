@@ -161,7 +161,7 @@ class SpatialAudioProcessor(
         val supportedEncoding = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
             inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         val ch = inputAudioFormat.channelCount
-        if (!supportedEncoding || (ch != 1 && ch != 2 && ch != 6 && ch != 8) || inputAudioFormat.sampleRate <= 0) {
+        if (!supportedEncoding || !SpatialInputFormat.supports(ch, inputAudioFormat.sampleRate)) {
             // Refuse unsupported layouts instead of silently bypassing HRTF/BRIR.
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }

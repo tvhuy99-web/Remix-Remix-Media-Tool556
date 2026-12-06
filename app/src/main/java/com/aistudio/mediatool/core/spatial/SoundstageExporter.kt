@@ -77,8 +77,8 @@ class SoundstageExporter(
         val workDir = File(context.cacheDir, "soundstage_export_${System.currentTimeMillis()}_${taskId.take(6)}")
             .apply { mkdirs(); MediaCachePins.pin(this) }
         val localSource = File(workDir, "source.bin")
-        val decodedPcm = File(workDir, "decoded_48k.f32")
-        val renderedPcm = File(workDir, "rendered_48k.f32")
+        val decodedPcm = File(workDir, "decoded_native.f32")
+        val renderedPcm = File(workDir, "rendered_native.f32")
         val audioFormat = SpatialExportFilters.resolveFormat(config.exportFormat, SettingsManager.getAudioOutputFormat(context))
         val bitrate = SettingsManager.getAudioBitrateInt(context)
         val ext = if (hasVideo) "mp4" else audioFormat.extension
@@ -105,17 +105,14 @@ class SoundstageExporter(
             val brirPath = BrirAssetStore.resolveBrirPath(context, config)
             if (config.mode == SoundstageMode.BRIR_ROOM) check(brirPath != null) { "Không tìm thấy BRIR đã chọn." }
             HrtfSelection.requireUsable(if (brirPath == null) config.customSofaPath else null)
-            val sourceChannels = probeAudioChannels(localSource)
-            val decodeChannels = when {
-                sourceChannels >= 8 -> 8
-                sourceChannels >= 6 -> 6
-                else -> 2
-            }
+            val sourceFormat = probeSpatialInput(localSource)
+            val decodeChannels = sourceFormat.engineChannels
+            val renderRate = sourceFormat.sampleRate
             // Keep the source PCM unchanged for spatialization, as in the current live pipeline.
             // Tempo/pitch is applied to the final stereo mix at encoding time.
             val sourceDuration = SpatialStorageBudget.durationMs(localSource)
-            val estimatedFrames = sourceDuration?.let { Math.multiplyExact(it, 48L) } ?: 0L
-            val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed)
+            val estimatedFrames = sourceDuration?.let { Math.addExact(Math.multiplyExact(it, renderRate.toLong()), 999L) / 1_000L } ?: 0L
+            val exportBytes = SpatialStorageBudget.exportBytes(estimatedFrames, config.normalized().playbackSpeed, sampleRate = renderRate)
             val videoBytes = if (hasVideo) localSource.length() * 2L else 0L
             SpatialStorageBudget.requireFree(workDir, exportBytes + videoBytes, "xuất Không gian 3D")
             // A FIFO writer can block forever if HRTF/BRIR native initialization
@@ -127,7 +124,7 @@ class SoundstageExporter(
             emit(ExportState.Progress(0.35f))
             MediaProcessingForegroundController.update(context, taskId, "Đang giải mã PCM Float32")
             val decodeCmd = "-y -i \"${localSource.absolutePath}\" -map 0:a:0? -vn " +
-                "-ac $decodeChannels -ar 48000 -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
+                "${sourceFormat.ffmpegDecodeArgs()} -c:a pcm_f32le -f f32le \"${decodedPcm.absolutePath}\""
             val decodeResult = runFfmpeg(decodeCmd)
             val frameBytes = decodeChannels * 4L
             require(ReturnCode.isSuccess(decodeResult) && decodedPcm.isFile &&
@@ -138,7 +135,7 @@ class SoundstageExporter(
             // Recheck with measured frame count (metadata can be absent or wrong).
             val actualFrames = decodedPcm.length() / frameBytes
             SpatialStorageBudget.requireFree(workDir, Math.addExact(
-                SpatialStorageBudget.exportBytes(actualFrames, config.normalized().playbackSpeed), videoBytes),
+                SpatialStorageBudget.exportBytes(actualFrames, config.normalized().playbackSpeed, sampleRate = renderRate), videoBytes),
                 "render Không gian 3D")
             emit(ExportState.Progress(0.45f))
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D")
@@ -150,7 +147,7 @@ class SoundstageExporter(
                         config = config,
                         brirPath = brirPath,
                         inputChannels = decodeChannels,
-                        sampleRate = 48_000,
+                        sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo,
                     )
@@ -173,11 +170,11 @@ class SoundstageExporter(
             val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat)
             val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = if (hasVideo) {
-                "-y -i \"${localSource.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "-y -i \"${localSource.absolutePath}\" -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${bitrate / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
-                "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "-y -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-af \"$finalFilter\" $codecArgs \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
@@ -376,20 +373,23 @@ class SoundstageExporter(
     private suspend fun runFfmpeg(command: String): ReturnCode =
         com.aistudio.mediatool.core.media.OwnedFfmpeg.execute(command, activeSessionId).returnCode
 
-    private fun probeAudioChannels(file: File): Int {
+    private fun probeSpatialInput(file: File): SpatialInputFormat {
         val extractor = MediaExtractor()
-        return try {
+        try {
             extractor.setDataSource(file.absolutePath)
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/") && fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                    return fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                    require(fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        "Không xác định được định dạng PCM của nguồn; không tự suy đoán số kênh hoặc tần số lấy mẫu."
+                    }
+                    return SpatialInputFormat(
+                        sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+                        channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                    )
                 }
             }
-            2
-        } catch (_: Exception) {
-            2
+            error("Không tìm thấy luồng âm thanh tương thích để nghe thử và xuất.")
         } finally {
             runCatching { extractor.release() }
         }

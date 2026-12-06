@@ -1399,6 +1399,7 @@ public:
     int frameSize() const { return frameSize_; }
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
+    int hrtfTailFrames() const { return sofaBank_.tailFrames(); }
     int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
     int drainFrames() {
         std::lock_guard<std::mutex> lock(audioMutex_);
@@ -1409,7 +1410,7 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             if (brirConvolver_.isLoaded() && params_.brirWet > 0.001f) acoustic = std::max(acoustic, brirTailFrames());
         }
-        return latencyFrames() + frameSize_ + std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic);
+        return latencyFrames() + frameSize_ + std::max(hrtfTailFrames(), std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
     }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
@@ -2100,10 +2101,13 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
         acousticTail = std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds, std::max(session.brirTailFrames(),
             static_cast<int>(std::ceil(efxTailSec * session.sampleRate()))));
     }
+    const int hrtfTail = flushTail == JNI_TRUE ? session.hrtfTailFrames() : 0;
+    const bool hrtfDominates = hrtfTail >= acousticTail;
+    acousticTail = std::max(acousticTail, hrtfTail);
     // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
     const int64_t targetFrames = inputFrames + acousticTail +
         (flushTail == JNI_TRUE ? session.directLatencyFrames() + session.frameSize() : 0);
-    const int fadeFrames = session.isBrirLoaded() ? 0 : std::min(acousticTail / 3, session.sampleRate() / 50);
+    const int fadeFrames = (session.isBrirLoaded() || hrtfDominates) ? 0 : std::min(acousticTail / 3, session.sampleRate() / 50);
     auto writeTail = [&](float* samples, int count) -> bool {
         const int skip = std::min(skipFrames, count);
         for (int i = skip; i < count; ++i) {

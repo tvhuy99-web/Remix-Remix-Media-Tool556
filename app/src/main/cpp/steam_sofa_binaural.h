@@ -123,6 +123,14 @@ public:
     bool isLoaded() const { return loaded_; }
     int directDelaySamples() const { return directDelaySamples_; }
 
+    int tailFrames() const {
+        int frames = 0;
+        for (auto effect : effects_) {
+            if (effect) frames = std::max(frames, static_cast<int>(iplBinauralEffectGetTailSize(effect)));
+        }
+        return frames;
+    }
+
     /**
      * Renders [numSources_] mono source buffers at `(azDegs[s], elDegs[s], distMs[s])`
      * into stereo interleaved [outStereoInterleaved] (`count <= frameSize_`).
@@ -184,12 +192,14 @@ public:
 
             float* dst = monoInBuf_.data[0];
             float lp = rearLpState_[static_cast<size_t>(s)];
+            bool hasInput = false;
             for (int i = 0; i < n; ++i) {
                 const float x = src[i] * gain;
                 lp += (x - lp) * lpAlpha;
                 dst[i] = x * (1.0f - rearBlend) + lp * rearBlend;
+                hasInput = hasInput || dst[i] != 0.0f;
             }
-            rearLpState_[static_cast<size_t>(s)] = lp;
+            rearLpState_[static_cast<size_t>(s)] = std::fabs(lp) < 1e-12f ? 0.0f : lp;
             if (n < frameSize_) {
                 std::memset(dst + n, 0, static_cast<size_t>(frameSize_ - n) * sizeof(float));
             }
@@ -202,7 +212,14 @@ public:
             binParams.hrtf = hrtf_;
             binParams.peakDelays = nullptr;
 
-            iplBinauralEffectApply(effects_[static_cast<size_t>(s)], &binParams, &monoInBuf_, &binTempBuf_);
+            auto effect = effects_[static_cast<size_t>(s)];
+            if (hasInput) {
+                iplBinauralEffectApply(effect, &binParams, &monoInBuf_, &binTempBuf_);
+            } else if (iplBinauralEffectGetTailSize(effect) > 0) {
+                iplBinauralEffectGetTail(effect, &binTempBuf_);
+            } else {
+                continue;
+            }
             iplAudioBufferMix(context_, &binTempBuf_, &binMixBuf_);
         }
 

@@ -355,6 +355,7 @@ public:
     int frameSize() const { return frameSize_; }
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
+    int hrtfTailFrames() const { return sofaBank_.tailFrames(); }
     int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
     int drainFrames() {
         std::lock_guard<std::mutex> lock(audioMutex_);
@@ -365,7 +366,7 @@ public:
             acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
             
         }
-        return latencyFrames() + frameSize_ + std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic);
+        return latencyFrames() + frameSize_ + std::max(hrtfTailFrames(), std::min(sampleRate_ * mediatool_openal::kMaxAcousticTailSeconds, acoustic));
     }
     int numObjects() const { return numObjects_; }
     bool hasTail() const {
@@ -1217,10 +1218,13 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
             gp.roomPreset, gp.roomWet, gp.reverbDecayScale, gp.auxEffect, gp.auxEffectMix);
         acousticTail = std::min(session.sampleRate() * mediatool_openal::kMaxAcousticTailSeconds, static_cast<int>(std::ceil(tailSec * session.sampleRate())));
     }
+    const int hrtfTail = flushTail == JNI_TRUE ? session.hrtfTailFrames() : 0;
+    const bool hrtfDominates = hrtfTail >= acousticTail;
+    acousticTail = std::max(acousticTail, hrtfTail);
     // The padded end of the last DSP block is valid audio; consume it before advancing the engine.
     const int64_t targetFrames = renderedFrames + acousticTail +
         (flushTail == JNI_TRUE ? session.directLatencyFrames() + session.frameSize() : 0);
-    const int fadeFrames = std::min(acousticTail / 3, session.sampleRate() / 50);
+    const int fadeFrames = hrtfDominates ? 0 : std::min(acousticTail / 3, session.sampleRate() / 50);
     auto writeTail = [&](float* samples, int count) -> bool {
         const int skip = std::min(skipFrames, count);
         for (int i = skip; i < count; ++i) {

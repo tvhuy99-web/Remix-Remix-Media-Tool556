@@ -221,9 +221,11 @@ internal fun HrtfProfilesDialog(
                 }
                 snapshot = store.save(profile, replacing = launch.previous != null, select = use)
                 status = "Đã lưu hồ sơ."
+                // Keep the calibration coroutine alive until the suspend apply
+                // completes; closing its composition first could cancel selection.
+                if (use) onSelect(path)
                 calibration = null
                 detailId = null
-                if (use) onSelect(path)
             },
             onDismiss = { calibration = null },
         )

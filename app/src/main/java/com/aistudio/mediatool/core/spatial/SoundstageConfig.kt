@@ -444,7 +444,11 @@ data class SoundstageConfig(
             "room_wet" to v.roomWet,
             "preserve_bass" to v.preserveBass,
             "hoa_order" to v.hoaOrder.order,
-            "hrtf_type" to if (v.customSofaPath == null) "built_in" else "custom_sofa",
+            "hrtf_type" to when (v.customSofaPath) {
+                null -> "engine_default"
+                HrtfSelection.STEAM_DEFAULT -> "steam_default"
+                else -> "custom_sofa"
+            },
             "brir_preset" to v.brirPreset.name,
             "headphone_eq" to v.headphoneEqPreset.name,
         )

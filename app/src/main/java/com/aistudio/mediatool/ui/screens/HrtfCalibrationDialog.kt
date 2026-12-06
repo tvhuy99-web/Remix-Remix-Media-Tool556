@@ -355,7 +355,7 @@ internal fun HrtfCalibrationDialog(
                     TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) "Thu gọn" else "Chi tiết kết quả") }
                     if (showDetails) {
                         Text("Ứng viên cuối: ${name(result.finalist)} · ${result.answered} mẫu.")
-                        Text("Điểm nghe thử theo giao thức v${HrtfCalibrationScoring.VERSION}, không phải phép đo HRTF cá nhân. Mốc mặc định là Steam Audio, khác OpenAL mặc định.")
+                        Text("Điểm nghe thử theo giao thức v${HrtfCalibrationScoring.VERSION}, không phải phép đo HRTF cá nhân. Hồ sơ dùng đúng bộ Steam Audio hoặc SOFA đã kiểm tra.")
                     }
                     OutlinedTextField(value = profileName, onValueChange = { profileName = it.take(80) },
                         label = { Text("Tên hồ sơ tai nghe") }, singleLine = true,

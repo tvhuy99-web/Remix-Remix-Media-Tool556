@@ -1396,8 +1396,8 @@ fun SpatialSoundstageScreen(
     }
 
     activeEnvironmentPreset?.let { envPreset ->
-        val resolvedEq = remember(config.headphoneEqPreset, config.customEqPath) {
-            HeadphoneEqParser.resolve(config.headphoneEqPreset, config.customEqPath)
+        val resolvedEq = remember(config.headphoneEqPreset, config.customEqPath, config.bassBoostDb, config.trebleBoostDb) {
+            HeadphoneEqParser.resolveWithTone(config.headphoneEqPreset, config.customEqPath, config.bassBoostDb, config.trebleBoostDb)
         }
         InteractiveEnvironmentOverlay(
             preset = envPreset,

@@ -573,34 +573,7 @@ fun SpatialSoundstageScreen(
         }
     }
 
-    val sofaPicker = rememberLauncherForActivityResult(GetContentWithMimeTypes()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val dir = File(context.filesDir, "sofa").apply { mkdirs() }
-                val rawName = DocumentUtils.displayName(context, uri)
-                    .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
-                    .trim('_')
-                    .ifBlank { "custom_hrtf.sofa" }
-                val safeName = if (rawName.endsWith(".sofa", ignoreCase = true)) rawName else "$rawName.sofa"
-                val target = File(dir, "${System.currentTimeMillis()}_$safeName")
-                context.contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "Không thể mở tệp SOFA HRTF" }
-                    target.outputStream().use(input::copyTo)
-                }
-                require(target.length() in 1_024L..(64L * 1024L * 1024L)) { "Tệp SOFA HRTF không hợp lệ" }
-                withContext(Dispatchers.Main) {
-                    config.customSofaPath?.let(::File)?.takeIf { it.absolutePath != target.absolutePath }?.delete()
-                    updateConfig(config.copy(customSofaPath = target.absolutePath), preservePreset = true)
-                    Toast.makeText(context, "Đã nạp HRTF cá nhân: $safeName", Toast.LENGTH_SHORT).show()
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, err.message ?: "Không thể nạp tệp SOFA HRTF", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
+    var showHrtfLibrary by remember { mutableStateOf(false) }
     val exportPresetLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
@@ -705,6 +678,20 @@ fun SpatialSoundstageScreen(
     }
     val canExport = canPlay
 
+    if (showHrtfLibrary) {
+        HrtfLibraryDialog(
+            currentPath = config.customSofaPath,
+            onSelect = { path ->
+                val latest = vm.config.value
+                if (latest.mode != SoundstageMode.BRIR_ROOM) {
+                    updateConfig(latest.copy(customSofaPath = path), preservePreset = true)
+                }
+                showHrtfLibrary = false
+            },
+            onDismiss = { showHrtfLibrary = false },
+        )
+    }
+
     ToolScaffold(
         title = "Không gian 3D",
         onNavigateBack = onNavigateBack,
@@ -769,32 +756,12 @@ fun SpatialSoundstageScreen(
                     }
 
                     if (!isBrirActive) {
-                        val sofaName = config.customSofaPath
-                            ?.let { File(it).name.substringAfter('_') }
-                            ?.takeIf(String::isNotBlank)
                         OutlinedButton(
-                            onClick = { sofaPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                            onClick = { showHrtfLibrary = true },
+                            enabled = !isSeparating && !isExporting && !isLoadingSpeakers,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                if (sofaName == null) {
-                                    "Chọn HRTF cá nhân (.sofa) — Mặc định"
-                                } else {
-                                    "HRTF (.sofa): $sofaName"
-                                },
-                            )
-                        }
-                        if (config.customSofaPath != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    config.customSofaPath?.let(::File)?.delete()
-                                    updateConfig(config.copy(customSofaPath = null), preservePreset = true)
-                                    Toast.makeText(context, "Đã quay về HRTF mặc định", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Dùng HRTF mặc định")
-                            }
+                            Text(if (config.customSofaPath == null) "Thư viện HRTF — Mặc định" else "Thư viện HRTF — Đang dùng SOFA")
                         }
                     }
 

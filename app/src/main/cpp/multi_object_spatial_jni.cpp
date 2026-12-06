@@ -1041,6 +1041,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderMulti
     MultiObjectSpatialSession session(sampleRate, frameSize, numObjects, sofaPath, false);
     std::string err;
     if (!session.init(err)) return JNI_FALSE;
+    if (!sofaPath.empty() && !session.isSofaLoaded()) return JNI_FALSE;
 
     MultiGlobalParams gp{};
     gp.enabled = (enabled == JNI_TRUE);

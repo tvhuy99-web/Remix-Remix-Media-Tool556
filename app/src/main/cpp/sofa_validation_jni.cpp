@@ -2,7 +2,6 @@
 #include <phonon.h>
 #include <algorithm>
 #include <cmath>
-#include <exception>
 #include <string>
 
 namespace {
@@ -143,13 +142,11 @@ Java_com_aistudio_mediatool_core_spatial_SofaNativeProbe_nativeValidate(
     const char* chars = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
     if (path && !chars) return nullptr; // JVM has a pending exception.
     const char* error = nullptr;
-    try {
+    {
+        // The native target is compiled with -fno-exceptions. SDK status codes
+        // are checked at each stage, and the stack owner releases all handles.
         Probe probe;
         error = probe.run(chars, rate, ambisonics == JNI_TRUE);
-    } catch (const std::exception&) {
-        error = "Steam Audio validation allocation or processing failed";
-    } catch (...) {
-        error = "Unknown Steam Audio validation failure";
     }
     if (chars) env->ReleaseStringUTFChars(path, chars);
     return error ? env->NewStringUTF(error) : nullptr;

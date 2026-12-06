@@ -274,6 +274,7 @@ fun InteractiveEnvironmentOverlay(
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportJob by remember { mutableStateOf<Job?>(null) }
+    var exportStopping by remember { mutableStateOf(false) }
     var showGestureGuideDialog by remember { mutableStateOf(false) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
 
@@ -571,19 +572,16 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun cancelExport() {
+        if (!isExporting || exportStopping) return
+        exportStopping = true
         exportJob?.cancel()
-        exportJob = null
-        if (isExporting) {
-            isExporting = false
-            exportProgress = 0f
-            sfx.playMenuClose()
-            speak("Đã hủy lưu.")
-        }
+        speak("Đang dừng lưu.")
     }
 
     fun startExportWithName(customName: String?) {
         showSaveDialog = false
-        exportJob?.cancel()
+        if (isExporting || exportJob?.isCompleted == false) return
+        exportStopping = false
         isExporting = true
         exportProgress = 0f
         speak("Đang lưu.")
@@ -601,8 +599,6 @@ fun InteractiveEnvironmentOverlay(
                     exportFormat = exportFormat,
                     onProgress = { exportProgress = it },
                 )
-                isExporting = false
-                exportJob = null
                 result.onSuccess { res ->
                     sfx.playDevicePlace()
                     Toast.makeText(context, "Đã lưu: ${res.savedDisplayName}", Toast.LENGTH_LONG).show()
@@ -612,8 +608,16 @@ fun InteractiveEnvironmentOverlay(
                     Toast.makeText(context, err.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
                     speak(err.message ?: "Lưu thất bại.")
                 }
-            } catch (_: CancellationException) {
+            } catch (cancelled: CancellationException) {
+                sfx.playMenuClose()
+                speak("Đã hủy lưu.")
+                throw cancelled
+            } catch (error: Exception) {
+                Toast.makeText(context, error.message ?: "Lưu thất bại", Toast.LENGTH_LONG).show()
+                speak(error.message ?: "Lưu thất bại.")
+            } finally {
                 isExporting = false
+                exportStopping = false
                 exportJob = null
             }
         }
@@ -2092,7 +2096,7 @@ fun InteractiveEnvironmentOverlay(
             if (isExporting) {
                 AlertDialog(
                     onDismissRequest = { cancelExport() },
-                    title = { Text("Đang lưu âm thanh 3D") },
+                    title = { Text(if (exportStopping) "Đang dừng lưu" else "Đang lưu âm thanh 3D") },
                     text = {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -2107,7 +2111,7 @@ fun InteractiveEnvironmentOverlay(
                     },
                     confirmButton = {},
                     dismissButton = {
-                        TextButton(onClick = { cancelExport() }) { Text("Hủy") }
+                        TextButton(onClick = { cancelExport() }, enabled = !exportStopping) { Text("Hủy") }
                     },
                 )
             }

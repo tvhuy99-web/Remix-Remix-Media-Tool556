@@ -589,21 +589,8 @@ class EnvironmentAudioPlayer(
     }
 
     private fun pushSourceToBridgeLocked(dev: PlacedAudioDevice) {
-        val anySolo = devices.any { it.isPlaying && !it.muted && it.solo }
-        val audible = dev.isPlaying && !dev.muted && (!anySolo || dev.solo)
-        val clamped = EnvironmentSource(
-            index = dev.slotIndex,
-            label = dev.displayName,
-            x = dev.x,
-            y = dev.y,
-            z = dev.z,
-            radiusM = dev.radiusM,
-            gain = if (audible) dev.gain else 0f,
-            directivityWeight = dev.directivityWeight,
-            directivityPower = 1.5f,
-            yawDeg = dev.yawDeg,
-            active = audible,
-        ).clampedTo(roomDims())
+        val audible = EnvironmentMixPolicy.isAudible(dev, EnvironmentMixPolicy.hasSolo(devices))
+        val clamped = EnvironmentMixPolicy.source(dev, dev.slotIndex, audible, roomDims())
         bridge?.updateSource(clamped)
     }
 
@@ -616,11 +603,7 @@ class EnvironmentAudioPlayer(
     }
 
     fun updateSimulationOptions(options: EnvironmentSimulationOptions) {
-        val sanitized = options.copy(
-            directMix = options.directMix.coerceIn(0.5f, 1.5f),
-            reflectionsMix = options.reflectionsMix.coerceIn(0.0f, 1.5f),
-            enableReflections = options.enableReflections && options.reflectionsMix > 0.001f,
-        )
+        val sanitized = EnvironmentMixPolicy.options(options)
         simulationOptions = sanitized
         bridge?.updateSimulationOptions(sanitized)
     }
@@ -1295,10 +1278,8 @@ class EnvironmentAudioPlayer(
                     resetTrack()
                 }
                 val snapshot = _placedDevices.value
-                val anySolo = snapshot.any { it.isPlaying && !it.muted && it.solo }
-                val musicActive = globalPlaying.get() && snapshot.any {
-                    it.isPlaying && !it.muted && (!anySolo || it.solo)
-                }
+                val anySolo = EnvironmentMixPolicy.hasSolo(snapshot)
+                val musicActive = globalPlaying.get() && snapshot.any { EnvironmentMixPolicy.isAudible(it, anySolo) }
                 val sfxActive = synchronized(sfxLock) { sfxFootstepState.isActive || sfxWorldState.isActive }
                 if (!musicActive && !sfxActive && !b.hasPendingTail()) {
                     releaseDrainedSlots(b)
@@ -1327,8 +1308,7 @@ class EnvironmentAudioPlayer(
                 if (musicActive) {
                     val readStarted = System.nanoTime()
                     for (dev in snapshot) {
-                        if (!dev.isPlaying || dev.muted || (anySolo && !dev.solo)) continue
-                        if (dev.totalFrames <= 0L) continue
+                        if (!EnvironmentMixPolicy.isAudible(dev, anySolo)) continue
                         val slot = dev.slotIndex
                         synchronized(slotIoLocks[slot]) {
                             if (slotOwners[slot] != dev.id) return@synchronized

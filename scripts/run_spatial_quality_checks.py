@@ -22,6 +22,9 @@ CLASSES = {
     "SteamAudioQualityTest": 3,
     "SpatialQualityRegressionTest": 7,
     "EnvironmentRenderBudgetTest": 1,
+    "EnvironmentDryParityTest": 1,
+    "SpatialExportEncodingTest": 1,
+    "AudioAnalyzerIntegrationTest": 1,
 }
 
 

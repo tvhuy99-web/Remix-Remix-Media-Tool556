@@ -58,11 +58,7 @@ object EnvironmentAudioExporter {
         val lease = MediaResourceManager.acquireOffline(context, "steam_audio_export")
         try {
         runCatching {
-            val unmuted = devices.filter { !it.muted && it.totalFrames > 0L }
-            val playingUnmuted = unmuted.filter { it.isPlaying }
-            val candidates = if (playingUnmuted.isNotEmpty()) playingUnmuted else unmuted
-            val anySolo = candidates.any { it.solo }
-            val audible = (if (anySolo) candidates.filter { it.solo } else candidates).sortedBy { it.slotIndex }
+            val audible = EnvironmentMixPolicy.forExport(devices)
             if (audible.isEmpty()) {
                 error("Không có loa nào để lưu.")
             }
@@ -75,7 +71,7 @@ object EnvironmentAudioExporter {
                 frameSize = FRAME_SIZE,
                 maxSources = audible.size, // Same quality, compact indices for sources actually exported.
                 maxOrder = 2,
-                maxDurationSec = 4.0f,
+                maxDurationSec = 2.5f, // same supported IR capacity as the live engine
                 sofaPath = sofaHrtfPath,
             ) ?: error("Không khởi tạo được Steam Audio/HRTF đã chọn để xuất tệp.")
 
@@ -96,11 +92,7 @@ object EnvironmentAudioExporter {
             try {
                 val safePreset = preset.normalized()
                 val dims = RoomDimensions(safePreset.widthX, safePreset.lengthY, safePreset.heightZ)
-                val safeOptions = simulationOptions.copy(
-                    directMix = simulationOptions.directMix.coerceIn(0.5f, 1.5f),
-                    reflectionsMix = simulationOptions.reflectionsMix.coerceIn(0.0f, 1.5f),
-                    enableReflections = simulationOptions.enableReflections && simulationOptions.reflectionsMix > 0.001f,
-                )
+                val safeOptions = EnvironmentMixPolicy.options(simulationOptions)
                 val baseConfig = safePreset.toEnvironmentConfig().copy(
                     listener = listenerPose.clampedTo(dims),
                     options = safeOptions,
@@ -127,21 +119,7 @@ object EnvironmentAudioExporter {
                     check(reader.length() == Math.multiplyExact(dev.totalFrames, 4L)) {
                         "Dữ liệu PCM của loa không đầy đủ; không xuất tệp thiếu âm thanh."
                     }
-                    bridge.updateSource(
-                        EnvironmentSource(
-                            index = slot,
-                            label = dev.displayName,
-                            x = dev.x,
-                            y = dev.y,
-                            z = dev.z,
-                            radiusM = dev.radiusM,
-                            gain = dev.gain,
-                            directivityWeight = dev.directivityWeight,
-                            directivityPower = 1.5f,
-                            yawDeg = dev.yawDeg,
-                            active = true,
-                        ).clampedTo(dims),
-                    )
+                    bridge.updateSource(EnvironmentMixPolicy.source(dev, slot, true, dims))
                 }
                 bridge.runSimulationSync()
                 currentCoroutineContext().ensureActive()

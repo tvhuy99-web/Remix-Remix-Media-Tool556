@@ -239,6 +239,10 @@ object RealtimeSpatialBridge {
     internal fun multiLatencyFrames(handle: Long): Int = nativeMultiLatencyFrames(handle)
     private external fun nativeLatencyFrames(handle: Long): Int
     private external fun nativeMultiLatencyFrames(handle: Long): Int
+    internal fun drainFrames(handle: Long): Int = nativeDrainFrames(handle)
+    internal fun multiDrainFrames(handle: Long): Int = nativeMultiDrainFrames(handle)
+    private external fun nativeDrainFrames(handle: Long): Int
+    private external fun nativeMultiDrainFrames(handle: Long): Int
 
     internal fun isBrirLoaded(handle: Long): Boolean = nativeIsBrirLoaded(handle)
     internal fun isSofaLoaded(handle: Long): Boolean = nativeIsSofaLoaded(handle)
@@ -369,6 +373,11 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
         if (ptr != 0L) RealtimeSpatialBridge.latencyFrames(ptr) else 0
     }
 
+    fun drainFrames(): Int = rwLock.read {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.drainFrames(ptr) else 0
+    }
+
     fun isBrirLoaded(): Boolean = rwLock.read {
         val ptr = handle.get()
         ptr != 0L && RealtimeSpatialBridge.isBrirLoaded(ptr)
@@ -424,6 +433,11 @@ class MultiSpatialSessionHandle internal constructor(initialHandle: Long) : Clos
     fun latencyFrames(): Int = rwLock.read {
         val ptr = handle.get()
         if (ptr != 0L) RealtimeSpatialBridge.multiLatencyFrames(ptr) else 0
+    }
+
+    fun drainFrames(): Int = rwLock.read {
+        val ptr = handle.get()
+        if (ptr != 0L) RealtimeSpatialBridge.multiDrainFrames(ptr) else 0
     }
 
     fun isSofaLoaded(): Boolean = rwLock.read {

@@ -1400,6 +1400,17 @@ public:
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
     int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
+    int drainFrames() {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        int acoustic = 0;
+        if (params_.enabled && hasTail()) {
+            const float sec = mediatool_openal::estimateEfxTailSeconds(
+                params_.roomPreset, params_.roomWet, params_.reverbDecayScale, params_.auxEffect, params_.auxEffectMix);
+            acoustic = static_cast<int>(std::ceil(sec * sampleRate_));
+            if (brirConvolver_.isLoaded() && params_.brirWet > 0.001f) acoustic = std::max(acoustic, brirTailFrames());
+        }
+        return latencyFrames() + frameSize_ + std::min(sampleRate_ * 4, acoustic);
+    }
     bool hasTail() const {
         return hasTailCached_.load(std::memory_order_acquire);
     }
@@ -2170,4 +2181,9 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeSetRenderCa
 extern "C" JNIEXPORT jint JNICALL
 Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeLatencyFrames(JNIEnv*, jobject, jlong handle) {
     return handle ? reinterpret_cast<RealtimeSpatialSession*>(handle)->latencyFrames() : 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeDrainFrames(JNIEnv*, jobject, jlong handle) {
+    return handle ? reinterpret_cast<RealtimeSpatialSession*>(handle)->drainFrames() : 0;
 }

@@ -739,7 +739,7 @@ public:
 
         iplSimulatorCommit(simulator_);
         if (!anyRegistered) return;
-        iplSimulatorRunDirect(simulator_);
+        runTimedDirectSimulation();
 
         std::lock_guard<std::mutex> outLock(outputsMutex_);
         for (int s = 0; s < numSources_; ++s) {
@@ -915,11 +915,35 @@ public:
         return true;
     }
 
+    // Read-only cumulative worker telemetry; no simulator lock on the audio path.
+    void readSimulationStats(int64_t* out) const {
+        out[0] = directRuns_.load(std::memory_order_relaxed);
+        out[1] = directNanos_.load(std::memory_order_relaxed);
+        out[2] = reflectionRuns_.load(std::memory_order_relaxed);
+        out[3] = reflectionNanos_.load(std::memory_order_relaxed);
+    }
+
     int sampleRate() const { return sampleRate_; }
     int frameSize() const { return frameSize_; }
     int numSources() const { return numSources_; }
 
 private:
+    void runTimedDirectSimulation() {
+        const auto start = std::chrono::steady_clock::now();
+        iplSimulatorRunDirect(simulator_);
+        directNanos_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
+        directRuns_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void runTimedReflectionSimulation() {
+        const auto start = std::chrono::steady_clock::now();
+        iplSimulatorRunReflections(simulator_);
+        reflectionNanos_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
+        reflectionRuns_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     bool createReflectionEffect(IPLReflectionEffect& effect) {
         IPLReflectionEffectSettings settings{};
         settings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
@@ -1486,9 +1510,9 @@ private:
             }
             return;
         }
-        iplSimulatorRunDirect(simulator_);
+        runTimedDirectSimulation();
         if (runReflections && qSnap.enableReflections) {
-            iplSimulatorRunReflections(simulator_);
+            runTimedReflectionSimulation();
             std::lock_guard<std::mutex> stateLock(stateMutex_);
             lastReflRunTime_ = std::chrono::steady_clock::now();
         }
@@ -1632,6 +1656,8 @@ private:
     std::mutex reflectionPreparationMutex_;
 
     std::condition_variable workerCv_;
+    std::atomic<int64_t> directRuns_{0}, directNanos_{0};
+    std::atomic<int64_t> reflectionRuns_{0}, reflectionNanos_{0};
     std::atomic<bool> stopWorker_{false};
     std::atomic<bool> reflectionResetPending_{false};
     std::thread workerThread_;

@@ -94,6 +94,20 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadSimulationStats(
+    JNIEnv* env, jobject, jlong handle, jlongArray output
+) {
+    auto* session = fromHandle(handle);
+    if (!session || !output || env->GetArrayLength(output) < 4) return JNI_FALSE;
+    int64_t stats[4]{};
+    session->engine.readSimulationStats(stats);
+    jlong values[4] = {static_cast<jlong>(stats[0]), static_cast<jlong>(stats[1]),
+                      static_cast<jlong>(stats[2]), static_cast<jlong>(stats[3])};
+    env->SetLongArrayRegion(output, 0, 4, values);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativePrepareSourceReflection(
     JNIEnv*, jobject, jlong handle, jint index
 ) {

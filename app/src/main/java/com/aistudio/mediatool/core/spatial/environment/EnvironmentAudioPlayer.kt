@@ -31,6 +31,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -279,6 +280,7 @@ class EnvironmentAudioPlayer(
         )
         scope.launch { preloadSpatialSfxAssets() }
         startAudioEngine()
+        startSimulationDiagnostics()
     }
 
     private fun requestPlaybackAudioFocus() {
@@ -1135,6 +1137,34 @@ class EnvironmentAudioPlayer(
         val b = bridge ?: return null
         val activeSlot = synchronized(deviceLock) { devices.firstOrNull()?.slotIndex } ?: SLOT_SFX_FOOTSTEP
         return b.readSourceTelemetry(activeSlot)?.averageRt60Seconds?.takeIf { it > 0.01f }
+    }
+
+    private fun startSimulationDiagnostics() {
+        val engine = bridge ?: return
+        scope.launch {
+            val previous = LongArray(4)
+            val current = LongArray(4)
+            if (!engine.readSimulationStats(previous)) return@launch
+            while (!released.get()) {
+                delay(5_000)
+                if (!engine.readSimulationStats(current)) break
+                val directCount = current[0] - previous[0]
+                val reflectionCount = current[2] - previous[2]
+                if (directCount > 0 || reflectionCount > 0) {
+                    DiagnosticLogger.info(
+                        component = "SpatialPerformance", event = "simulation_window",
+                        fields = mapOf(
+                            "quality_tier" to simulationOptions.qualityTier.name,
+                            "direct_runs" to directCount,
+                            "direct_mean_ms" to if (directCount > 0) (current[1] - previous[1]).toDouble() / directCount / 1e6 else null,
+                            "reflection_runs" to reflectionCount,
+                            "reflection_mean_ms" to if (reflectionCount > 0) (current[3] - previous[3]).toDouble() / reflectionCount / 1e6 else null,
+                        ),
+                    )
+                }
+                current.copyInto(previous)
+            }
+        }
     }
 
     private fun startAudioEngine() {

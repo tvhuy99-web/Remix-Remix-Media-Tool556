@@ -274,6 +274,13 @@ class SteamAudioEnvironmentBridge private constructor(
         h != 0L && index in 0 until maxSources && nativePrepareSourceReflection(h, index)
     }
 
+    internal fun readSimulationStats(output: LongArray): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && output.size >= 4 && nativeReadSimulationStats(h, output)
+    }
+
+    private external fun nativeReadSimulationStats(handle: Long, output: LongArray): Boolean
+
     private external fun nativePrepareSourceReflection(handle: Long, index: Int): Boolean
 
     private external fun nativeCreate(

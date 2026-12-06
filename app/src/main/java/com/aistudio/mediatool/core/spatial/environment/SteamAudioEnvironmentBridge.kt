@@ -279,6 +279,25 @@ class SteamAudioEnvironmentBridge private constructor(
         h != 0L && output.size >= 4 && nativeReadSimulationStats(h, output)
     }
 
+    fun hasPendingTail(): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && nativeHasPendingTail(h)
+    }
+
+    fun hasSourceTail(index: Int): Boolean = lifetime.read {
+        val h = handleRef.get()
+        h != 0L && index in 0 until maxSources && nativeHasSourceTail(h, index)
+    }
+
+    fun limiterLatencyFrames(): Int = lifetime.read {
+        val h = handleRef.get()
+        if (h == 0L) 0 else nativeLimiterLatencyFrames(h)
+    }
+
+    private external fun nativeHasPendingTail(handle: Long): Boolean
+    private external fun nativeHasSourceTail(handle: Long, index: Int): Boolean
+    private external fun nativeLimiterLatencyFrames(handle: Long): Int
+
     private external fun nativeReadSimulationStats(handle: Long, output: LongArray): Boolean
 
     private external fun nativePrepareSourceReflection(handle: Long, index: Int): Boolean

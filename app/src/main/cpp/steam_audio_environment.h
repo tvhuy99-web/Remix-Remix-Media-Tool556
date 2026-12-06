@@ -298,13 +298,7 @@ public:
             return false;
         }
 
-        IPLReflectionEffectSettings mixerSettings{};
-        mixerSettings.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-        mixerSettings.irSize = maxIrSamples_;
-        mixerSettings.numChannels = maxAmbisonicChannels_;
-        if (iplReflectionMixerCreate(context_, &audioSettings_, &mixerSettings, &reflectionMixer_) != IPL_STATUS_SUCCESS) {
-            reflectionMixer_ = nullptr; // Safe fallback to per-source Ambisonics sum
-        }
+        // HYBRID cannot use IPLReflectionMixer; sum full per-source Ambisonics instead.
 
         sources_.resize(static_cast<size_t>(numSources_));
         sourceSpecs_.resize(static_cast<size_t>(numSources_));
@@ -428,7 +422,6 @@ public:
         outputFifo_.clear();
         blockStereoScratch_.clear();
 
-        if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectRelease(&ambiDecodeEffect_);
         if (context_) {
             // Some earlier allocations may have succeeded even if a later one failed.
@@ -770,7 +763,9 @@ public:
             if (slot.directEffect) iplDirectEffectReset(slot.directEffect);
             if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
             if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
-            slot.tailFramesRemaining = 0;
+            slot.directTail = false;
+            slot.binauralTail = false;
+            slot.reflectionTail = false;
             slot.smoothedNearL = 1.0f;
             slot.smoothedNearR = 1.0f;
             slot.smoothedNearBass = 0.0f;
@@ -778,7 +773,6 @@ public:
             slot.nearBassStateR = 0.0f;
         }
         hasRenderedListener_ = false;
-        if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
@@ -788,6 +782,9 @@ public:
         outputFifoReadPos_ = 0;
         headphoneEq_.reset();
         limiter_.reset();
+        decodeTail_ = false;
+        postQuietBlocks_ = kPostQuietBlocks;
+        tailPending_ = false;
     }
 
     // Accepts ANY arbitrary `numFrames` (even non-multiples of `frameSize_`) via internal FIFO framing
@@ -890,6 +887,21 @@ public:
         return processBlock(ptrs, numSources_, numFrames, outStereoInterleaved);
     }
 
+    bool hasPendingTail() {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        return tailPending_ || inputFifoFill_ > 0 || outputFifoReadPos_ < outputFifo_.size();
+    }
+
+    bool hasSourceTail(int index) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        if (index < 0 || index >= numSources_) return false;
+        const auto& slot = sources_[static_cast<size_t>(index)];
+        return slot.directTail || slot.binauralTail || slot.reflectionTail ||
+            std::fabs(slot.nearBassStateL) > kTailSilence || std::fabs(slot.nearBassStateR) > kTailSilence;
+    }
+
+    int limiterLatencyFrames() const { return limiter_.latencySamples(); }
+
     // Called only from a preparation/import worker. Keep prepared effects for the
     // lifetime of the room: never free or truncate an in-flight convolution tail.
     bool prepareSourceReflection(int index) {
@@ -969,7 +981,9 @@ private:
         float smoothedNearBass = 0.0f;
         float nearBassStateL = 0.0f;
         float nearBassStateR = 0.0f;
-        int tailFramesRemaining = 0;
+        bool directTail = false;
+        bool binauralTail = false;
+        bool reflectionTail = false;
         bool simRegistered = false;
     };
 
@@ -1020,9 +1034,10 @@ private:
         if (reflectionResetPending_.exchange(false, std::memory_order_acq_rel)) {
             for (auto& slot : sources_) {
                 if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
+                slot.reflectionTail = false;
             }
-            if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
             if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
+            decodeTail_ = false;
         }
         const int activeOrder = std::max(1, std::min(maxOrder_, qSnap.ambisonicsOrder));
         const int activeAmbiCh = (activeOrder + 1) * (activeOrder + 1);
@@ -1033,67 +1048,30 @@ private:
             std::memset(ambiMixBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         }
         bool mixedAnyReflection = false;
-        IPLReflectionEffectParams mixerParams{};
+        bool hadDspActivity = false;
+        bool sourceTailPending = false;
 
         for (int s = 0; s < numSources_; ++s) {
             const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
             SourceSlot& slot = sources_[static_cast<size_t>(s)];
             const float targetGain = spec.active ? spec.gain : 0.0f;
 
-            if (targetGain <= 1e-5f && slot.smoothedGain <= 1e-5f) {
-                slot.smoothedGain = 0.0f;
-                if (slot.reflectionEffect && slot.tailFramesRemaining > 0 && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f) {
-                    IPLSimulationOutputs tailSimOut{};
-                    {
-                        std::lock_guard<std::mutex> outLock(outputsMutex_);
-                        tailSimOut = slot.latestOutputs;
-                    }
-                    if (tailSimOut.reflections.ir != nullptr) {
-                        std::memset(monoInBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                        IPLReflectionEffectParams reflParams = tailSimOut.reflections;
-                        reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-                        reflParams.numChannels = activeAmbiCh;
-                        reflParams.irSize = std::min(
-                            maxIrSamples_,
-                            static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
-                        );
-                        if (reflectionMixer_) {
-                            iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, nullptr, reflectionMixer_);
-                            if (!mixedAnyReflection) {
-                                mixerParams = reflParams;
-                                mixedAnyReflection = true;
-                            }
-                        } else {
-                            for (int c = 0; c < activeAmbiCh; ++c) {
-                                std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                            }
-                            iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
-                            for (int c = 0; c < activeAmbiCh; ++c) {
-                                float* dst = ambiMixBuf_.data[c];
-                                const float* src = ambiTempBuf_.data[c];
-                                for (int i = 0; i < frameSize_; ++i) {
-                                    dst[i] += src[i];
-                                }
-                            }
-                            mixedAnyReflection = true;
-                        }
-                    }
-                    slot.tailFramesRemaining = std::max(0, slot.tailFramesRemaining - frameSize_);
-                    if (slot.tailFramesRemaining == 0 && slot.reflectionEffect) {
-                        iplReflectionEffectReset(slot.reflectionEffect);
-                    }
-                }
-                continue;
-            }
-
             const float* srcPtr = inputFifo_[static_cast<size_t>(s)].data();
             float* monoDst = monoInBuf_.data[0];
             float g = slot.smoothedGain;
+            bool hasInput = false;
             for (int i = 0; i < frameSize_; ++i) {
                 g += (targetGain - g) * gainSmoothCoeff_;
-                monoDst[i] = srcPtr[i] * g;
+                const float sample = std::isfinite(srcPtr[i]) ? srcPtr[i] * g : 0.0f;
+                monoDst[i] = sample;
+                hasInput = hasInput || sample != 0.0f;
             }
-            slot.smoothedGain = g;
+            slot.smoothedGain = targetGain == 0.0f && g < 1e-7f ? 0.0f : g;
+            const bool nearPending = std::fabs(slot.nearBassStateL) > kTailSilence ||
+                                     std::fabs(slot.nearBassStateR) > kTailSilence;
+            if (!hasInput && !slot.directTail && !slot.binauralTail &&
+                !slot.reflectionTail && !nearPending) continue;
+            hadDspActivity = true;
 
             IPLSimulationOutputs simOut{};
             {
@@ -1113,7 +1091,16 @@ private:
             directParams.flags = static_cast<IPLDirectEffectFlags>(directFlags);
             directParams.transmissionType = IPL_TRANSMISSIONTYPE_FREQDEPENDENT;
 
-            iplDirectEffectApply(slot.directEffect, &directParams, &monoInBuf_, &directOutBuf_);
+            bool directProduced = false;
+            if (hasInput) {
+                slot.directTail = iplDirectEffectApply(slot.directEffect, &directParams, &monoInBuf_, &directOutBuf_)
+                    == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                directProduced = true;
+            } else if (slot.directTail) {
+                slot.directTail = iplDirectEffectGetTail(slot.directEffect, &directOutBuf_)
+                    == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                directProduced = true;
+            }
 
             // 2. Direct Binaural HRTF spatialization using live listener pose.
             const IPLVector3 srcSteamPos = archToSteam(spec.x, spec.y, spec.z);
@@ -1127,7 +1114,15 @@ private:
             binParams.hrtf = hrtf_;
             binParams.peakDelays = nullptr;
 
-            iplBinauralEffectApply(slot.binauralEffect, &binParams, &directOutBuf_, &binauralTempBuf_);
+            std::memset(binauralTempBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            std::memset(binauralTempBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            if (directProduced) {
+                slot.binauralTail = iplBinauralEffectApply(slot.binauralEffect, &binParams, &directOutBuf_, &binauralTempBuf_)
+                    == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            } else if (slot.binauralTail) {
+                slot.binauralTail = iplBinauralEffectGetTail(slot.binauralEffect, &binauralTempBuf_)
+                    == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            }
 
             // 2b. Near-Field Acoustic Model (< 1.0 m): smooth sub-1m loudness extension,
             // ear-spacing ILD contrast, and subtle low-frequency proximity warmth.
@@ -1188,50 +1183,41 @@ private:
 
             iplAudioBufferMix(context_, &binauralTempBuf_, &directMixBuf_);
 
-            // 3. Physics-based Hybrid Reflections (directional early convolution + parametric late tail).
-            if (slot.reflectionEffect && qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr) {
-                IPLReflectionEffectParams reflParams = simOut.reflections;
-                reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
-                reflParams.numChannels = activeAmbiCh;
-                reflParams.irSize = std::min(
-                    maxIrSamples_,
-                    static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
-                );
-
-                if (reflectionMixer_) {
-                    iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, nullptr, reflectionMixer_);
-                    if (!mixedAnyReflection) {
-                        mixerParams = reflParams;
-                        mixedAnyReflection = true;
-                    }
-                } else {
-                    for (int c = 0; c < activeAmbiCh; ++c) {
-                        std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                    }
-                    iplReflectionEffectApply(slot.reflectionEffect, &reflParams, &monoInBuf_, &ambiTempBuf_, nullptr);
-                    for (int c = 0; c < activeAmbiCh; ++c) {
-                        float* dst = ambiMixBuf_.data[c];
-                        const float* src = ambiTempBuf_.data[c];
-                        for (int i = 0; i < frameSize_; ++i) {
-                            dst[i] += src[i];
-                        }
-                    }
-                    mixedAnyReflection = true;
+            // SDK tail state is independent of a removed source's simulation outputs.
+            const bool reflectInput = hasInput && slot.reflectionEffect &&
+                qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr;
+            if (slot.reflectionEffect && (reflectInput || slot.reflectionTail)) {
+                for (int c = 0; c < maxAmbisonicChannels_; ++c) {
+                    std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
                 }
-                slot.tailFramesRemaining = std::max(
-                    frameSize_,
-                    static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))
-                );
+                if (reflectInput) {
+                    IPLReflectionEffectParams reflParams = simOut.reflections;
+                    reflParams.type = IPL_REFLECTIONEFFECTTYPE_HYBRID;
+                    reflParams.numChannels = activeAmbiCh;
+                    reflParams.irSize = std::min(maxIrSamples_,
+                        static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
+                    slot.reflectionTail = iplReflectionEffectApply(slot.reflectionEffect, &reflParams,
+                        &monoInBuf_, &ambiTempBuf_, nullptr) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                } else {
+                    slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &ambiTempBuf_, nullptr)
+                        == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                }
+                for (int c = 0; c < activeAmbiCh; ++c) {
+                    float* dst = ambiMixBuf_.data[c];
+                    const float* src = ambiTempBuf_.data[c];
+                    for (int i = 0; i < frameSize_; ++i) dst[i] += src[i];
+                }
+                mixedAnyReflection = true;
             }
+            sourceTailPending = sourceTailPending || slot.directTail || slot.binauralTail ||
+                slot.reflectionTail || std::fabs(slot.nearBassStateL) > kTailSilence ||
+                std::fabs(slot.nearBassStateR) > kTailSilence;
         }
 
         // 4. Decode combined room Ambisonics reflections to binaural stereo (live head rotation).
         std::memset(reflStereoBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(reflStereoBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-        if (qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && mixedAnyReflection) {
-            if (reflectionMixer_) {
-                iplReflectionMixerApply(reflectionMixer_, &mixerParams, &ambiMixBuf_);
-            }
+        if (mixedAnyReflection) {
             IPLAmbisonicsDecodeEffectParams decParams{};
             decParams.order = activeOrder;
             decParams.hrtf = hrtf_;
@@ -1243,12 +1229,19 @@ private:
             ambiView.numSamples = frameSize_;
             ambiView.data = ambiMixBuf_.data;
 
-            iplAmbisonicsDecodeEffectApply(ambiDecodeEffect_, &decParams, &ambiView, &reflStereoBuf_);
+            decodeTail_ = iplAmbisonicsDecodeEffectApply(ambiDecodeEffect_, &decParams, &ambiView, &reflStereoBuf_)
+                == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            hadDspActivity = true;
+        } else if (decodeTail_) {
+            decodeTail_ = iplAmbisonicsDecodeEffectGetTail(ambiDecodeEffect_, &reflStereoBuf_)
+                == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            hadDspActivity = true;
         }
 
         // 5. Smooth mix combine + Headphone Parametric EQ + Lookahead Limiter.
         const float targetDirectMix = qSnap.directMix;
         const float targetReflMix = qSnap.enableReflections ? qSnap.reflectionsMix : 0.0f;
+        float peak = 0.0f;
         for (int i = 0; i < frameSize_; ++i) {
             smoothedDirectMix_ += (targetDirectMix - smoothedDirectMix_) * gainSmoothCoeff_;
             smoothedReflMix_ += (targetReflMix - smoothedReflMix_) * gainSmoothCoeff_;
@@ -1260,7 +1253,16 @@ private:
             limiter_.processStereo(outL, outR);
             outStereoInterleaved[i * 2] = outL;
             outStereoInterleaved[i * 2 + 1] = outR;
+            peak = std::max(peak, std::max(std::fabs(outL), std::fabs(outR)));
         }
+        // After SDK tail completion, settle IIR EQ and limiter. Do not stop on
+        // silence alone while a reflection or HRTF tail is still pending.
+        if (hadDspActivity || sourceTailPending || decodeTail_ || peak > kTailSilence) {
+            postQuietBlocks_ = 0;
+        } else {
+            postQuietBlocks_ = std::min(kPostQuietBlocks, postQuietBlocks_ + 1);
+        }
+        tailPending_ = sourceTailPending || decodeTail_ || postQuietBlocks_ < kPostQuietBlocks;
     }
 
     bool createHrtfLocked(const char* sofaFilePath, std::string& errorOut) {
@@ -1613,7 +1615,6 @@ private:
     IPLScene scene_ = nullptr;
     IPLStaticMesh staticMesh_ = nullptr;
     IPLSimulator simulator_ = nullptr;
-    IPLReflectionMixer reflectionMixer_ = nullptr;
     IPLAmbisonicsDecodeEffect ambiDecodeEffect_ = nullptr;
 
     bool buffersAllocated_ = false;
@@ -1652,6 +1653,11 @@ private:
     mutable std::mutex stateMutex_;
     mutable std::mutex outputsMutex_;
     std::mutex simRunMutex_;
+    static constexpr float kTailSilence = 1e-6f;
+    static constexpr int kPostQuietBlocks = 4;
+    bool decodeTail_ = false;
+    int postQuietBlocks_ = kPostQuietBlocks;
+    bool tailPending_ = false;
     std::mutex audioMutex_;
     std::mutex reflectionPreparationMutex_;
 

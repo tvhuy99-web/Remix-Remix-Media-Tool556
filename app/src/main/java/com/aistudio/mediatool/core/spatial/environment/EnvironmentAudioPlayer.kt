@@ -260,6 +260,8 @@ class EnvironmentAudioPlayer(
     private var playbackJob: Job? = null
     private val _playbackError = MutableStateFlow<String?>(null)
     val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+    private val _performanceWarning = MutableStateFlow<String?>(null)
+    val performanceWarning: StateFlow<String?> = _performanceWarning.asStateFlow()
 
     init {
         bridge?.let { b ->
@@ -337,6 +339,7 @@ class EnvironmentAudioPlayer(
         if (!qualityChanging.get() && requestPlaybackAudioFocus()) {
             outputNeedsUserResume = false
             _playbackError.value = null
+            _performanceWarning.value = null
             globalPlaying.set(true)
             _isPlaying.value = true
         }
@@ -676,6 +679,7 @@ class EnvironmentAudioPlayer(
                 }
                 engine.runSimulationSync()
                 simulationOptions = next
+                _performanceWarning.value = null
                 check(engine.isFullConvolution() == next.qualityTier.fullConvolution)
                 DiagnosticLogger.info("EnvironmentAudioPlayer", "quality_applied", fields = mapOf(
                     "tier" to next.qualityTier.name, "full_convolution" to next.qualityTier.fullConvolution,
@@ -1305,6 +1309,7 @@ class EnvironmentAudioPlayer(
         val planarIn = FloatArray(TOTAL_BRIDGE_SOURCES * BLOCK_FRAMES)
         val stereoOut = FloatArray(BLOCK_FRAMES * 2)
         val performance = SpatialPerformanceMonitor("steam_audio_environment")
+        val ultraLoad = UltraRealtimeLoadGuard()
         val finished = BooleanArray(MAX_DEVICES)
         var output: EnvironmentRealtimeOutput? = null
         var idleWaitStarted = 0L
@@ -1313,6 +1318,7 @@ class EnvironmentAudioPlayer(
             output = null
             idleWaitStarted = 0L
             performance.markTrackIdle()
+            ultraLoad.reset()
         }
         try {
             while (scope.isActive && !released.get()) {
@@ -1428,7 +1434,8 @@ class EnvironmentAudioPlayer(
 
                 val renderStarted = System.nanoTime()
                 val rendered = b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)
-                performance.recordRender(System.nanoTime() - renderStarted, BLOCK_FRAMES, SAMPLE_RATE)
+                val renderNanos = System.nanoTime() - renderStarted
+                performance.recordRender(renderNanos, BLOCK_FRAMES, SAMPLE_RATE)
                 if (rendered) {
                     val duck = focusDuckGain
                     if (duck < 0.999f) {
@@ -1451,7 +1458,12 @@ class EnvironmentAudioPlayer(
                         }
                     }
                     if (released.get() || hardStopRequested.get()) continue
-                    activeOutput.sample(performance)
+                    val underruns = activeOutput.sample(performance)
+                    if (musicActive && simulationOptions.qualityTier.fullConvolution) {
+                        if (ultraLoad.observe(renderNanos, underruns)) {
+                            _performanceWarning.value = "Thiết bị đang quá tải khi phát Ultra. Chất lượng vẫn được giữ nguyên."
+                        }
+                    } else ultraLoad.reset()
                     releaseDrainedSlots(b)
                     // Finish a device only after its final PCM block has been rendered.
                     if (finished.any { it }) synchronized(deviceLock) {

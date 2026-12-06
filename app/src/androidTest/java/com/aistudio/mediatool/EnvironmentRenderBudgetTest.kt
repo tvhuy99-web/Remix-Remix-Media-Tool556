@@ -32,9 +32,10 @@ class EnvironmentRenderBudgetTest {
             val beforePss = Debug.getPss()
             val bridge = checkNotNull(SteamAudioEnvironmentBridge.create(
                 sampleRate = rate, frameSize = frames, maxSources = 6, maxOrder = 2,
-                maxDurationSec = 2.5f, sofaPath = HrtfSelection.STEAM_DEFAULT,
+                maxDurationSec = 2.5f, sofaPath = HrtfSelection.STEAM_DEFAULT, qualityTier = tier,
             ))
             bridge.use {
+                assertEquals(tier.fullConvolution, bridge.isFullConvolution())
                 assertTrue(bridge.applyConfig(AcousticEnvironmentConfig(
                     listener = ListenerPose(x = 0f, y = 0f),
                     sources = sources,
@@ -68,7 +69,7 @@ class EnvironmentRenderBudgetTest {
                 fun pct(p: Double) = sorted[(ceil(p * sorted.size).toInt()-1).coerceIn(0, sorted.lastIndex)] / 1e6
                 val misses = times.count { it > budget }
                 val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else -1
-                val message = "tier=${tier.name},sources=6,blocks=${times.size},p50_ms=${pct(.50)},p95_ms=${pct(.95)},p99_ms=${pct(.99)},max_ms=${sorted.last()/1e6},deadline_ms=${budget/1e6},misses=$misses,pss_before_kib=$beforePss,pss_live_kib=${Debug.getPss()},thermal=$thermal,peak=$peak"
+                val message = "tier=${tier.name},full_convolution=${bridge.isFullConvolution()},sources=6,blocks=${times.size},p50_ms=${pct(.50)},p95_ms=${pct(.95)},p99_ms=${pct(.99)},max_ms=${sorted.last()/1e6},deadline_ms=${budget/1e6},misses=$misses,pss_before_kib=$beforePss,pss_live_kib=${Debug.getPss()},thermal=$thermal,peak=$peak"
                 InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("spatial_quality", message) })
             }
         }

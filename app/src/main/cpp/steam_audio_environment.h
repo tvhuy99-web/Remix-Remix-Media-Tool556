@@ -573,6 +573,15 @@ public:
         // Capacity checks are explicit: do not label a clamped configuration Ultra.
         if (!initialized_ || q.ambisonicsOrder > maxOrder_ || q.durationSec > maxDurationSec_) return false;
         if (requested != reflectionType_) return switchReflectionType(requested, q);
+        std::lock_guard<std::mutex> audioLock(audioMutex_);
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            const bool tierChange = q.ambisonicsOrder != quality_.ambisonicsOrder ||
+                q.numRays != quality_.numRays || q.numBounces != quality_.numBounces ||
+                q.durationSec != quality_.durationSec || q.occlusionSamples != quality_.occlusionSamples ||
+                q.numTransmissionRays != quality_.numTransmissionRays;
+            if (tierChange && (tailPending_ || inputFifoFill_ > 0 || outputFifoReadPos_ < outputFifo_.size())) return false;
+        }
         updateQualitySettings(q);
         return true;
     }

@@ -23,7 +23,7 @@ internal interface EnvironmentRealtimeOutput : Closeable {
     val backendName: String
     /** May start a final short prefill. True only once queued content has drained. */
     fun drained(): Boolean
-    fun sample(performance: SpatialPerformanceMonitor)
+    fun sample(performance: SpatialPerformanceMonitor): Long
 
     companion object {
         fun open(): EnvironmentRealtimeOutput {
@@ -95,9 +95,9 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
         return status == 1
     }
 
-    override fun sample(performance: SpatialPerformanceMonitor) {
+    override fun sample(performance: SpatialPerformanceMonitor): Long {
         val now = System.nanoTime()
-        if (sampledAt != 0L && now - sampledAt < 1_000_000_000L) return
+        if (sampledAt != 0L && now - sampledAt < 1_000_000_000L) return 0L
         readStats(stats)
         sampledAt = now
         val underruns = (stats[0] - previousUnderruns).coerceAtLeast(0)
@@ -114,6 +114,7 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
             "estimated_output_pending_frames" to stats[11],
             "accepted_frames" to stats[12], "callback_consumed_frames" to stats[13],
         ))
+        return maxOf(underruns, xruns)
     }
 
     internal fun readStats(destination: LongArray) {
@@ -222,9 +223,11 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         return false
     }
 
-    override fun sample(performance: SpatialPerformanceMonitor) {
+    override fun sample(performance: SpatialPerformanceMonitor): Long {
         checkRoute()
-        bufferController.observe(performance.sampleTrack(track))
+        val delta = performance.sampleTrack(track)
+        bufferController.observe(delta)
+        return delta.toLong()
     }
 
     override fun close() {

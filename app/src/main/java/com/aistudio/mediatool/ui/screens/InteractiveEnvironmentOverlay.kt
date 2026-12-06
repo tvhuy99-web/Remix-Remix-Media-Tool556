@@ -253,6 +253,10 @@ fun InteractiveEnvironmentOverlay(
     LaunchedEffect(playbackError) {
         playbackError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
     }
+    val performanceWarning by player.performanceWarning.collectAsState()
+    LaunchedEffect(performanceWarning) {
+        performanceWarning?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+    }
 
     val startZ = remember(roomDims) { 1.65f.coerceIn(0.4f, roomDims.heightZ - 0.25f) }
     var listenerPose by remember(safePreset.id) {

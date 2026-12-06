@@ -71,9 +71,10 @@ class SteamAudioQualityTest {
     private fun drainImpulse(reflections: Boolean, tier: EnvironmentQualityTier, remove: Boolean): Drained {
         val bridge = checkNotNull(SteamAudioEnvironmentBridge.create(
             sampleRate = 48_000, frameSize = 512, maxSources = 1,
-            maxOrder = 2, maxDurationSec = 2.5f, lazyMusicSlots = 1,
+            maxOrder = 2, maxDurationSec = 2.5f, lazyMusicSlots = 1, qualityTier = tier,
         ))
         bridge.use {
+            assertTrue(bridge.isFullConvolution() == tier.fullConvolution)
             assertTrue(bridge.prepareSourceReflection(0))
             val source = EnvironmentSource(index = 0, label = "EOF impulse", x = 1.2f, y = 1.8f)
             assertTrue(bridge.applyConfig(AcousticEnvironmentConfig(

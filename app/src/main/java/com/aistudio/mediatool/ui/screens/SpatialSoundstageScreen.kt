@@ -606,7 +606,7 @@ fun SpatialSoundstageScreen(
     var selectedHrtfLabel by remember { mutableStateOf("Mặc định") }
     var loadedHrtfLabel by remember { mutableStateOf("Mặc định") }
     LaunchedEffect(config.customSofaPath, hrtfStatus.activePath, showHrtfLibrary) {
-        fun label(currentPath: String?): String = when {
+        suspend fun label(currentPath: String?): String = when {
             currentPath == null -> "Mặc định"
             currentPath == HrtfSelection.STEAM_DEFAULT -> {
                 val snap = runCatching { HrtfProfileStore(context).load() }.getOrNull()

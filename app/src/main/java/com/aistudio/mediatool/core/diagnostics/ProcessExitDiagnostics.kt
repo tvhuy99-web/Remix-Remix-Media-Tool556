@@ -199,8 +199,7 @@ object ProcessExitDiagnostics {
                 var lines = 0
                 while (lines < 35 && sb.length < 2400) {
                     val line = reader.readLine() ?: break
-                    sb.append(line).append('
-')
+                    sb.append(line).append('\n')
                     lines++
                 }
                 sb.toString().trim().takeIf { it.isNotEmpty() }

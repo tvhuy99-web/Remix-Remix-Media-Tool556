@@ -688,6 +688,10 @@ fun SpatialSoundstageScreen(
                 }
                 showHrtfLibrary = false
             },
+            onPreviewStart = {
+                player.pause()
+                multiPlayer.pause()
+            },
             onDismiss = { showHrtfLibrary = false },
         )
     }

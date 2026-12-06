@@ -122,6 +122,7 @@ internal class HrtfTrialPlayer(context: Context) {
                     check(n >= 0 && n % 2 == 0) { "Không ghi được buffer âm thử." }
                     queued += n / 2
                 }
+                checkFocus()
                 output.play()
                 val start = SystemClock.elapsedRealtime()
                 while (output.routedDevice?.id != target.id) {
@@ -163,9 +164,11 @@ internal class HrtfTrialPlayer(context: Context) {
                     runCatching { it.release() }
                 }
                 if (focused) {
-                    @Suppress("DEPRECATION")
-                    if (Build.VERSION.SDK_INT >= 26 && request != null) manager.abandonAudioFocusRequest(request)
-                    else manager.abandonAudioFocus(focusListener)
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        if (Build.VERSION.SDK_INT >= 26 && request != null) manager.abandonAudioFocusRequest(request)
+                        else manager.abandonAudioFocus(focusListener)
+                    }
                 }
                 if (registered) runCatching { app.unregisterReceiver(noisy) }
             }

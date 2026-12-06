@@ -18,6 +18,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,6 +35,16 @@ import androidx.compose.ui.unit.dp
 import com.aistudio.mediatool.core.spatial.HrtfCatalog
 import com.aistudio.mediatool.core.spatial.HrtfLibrary
 import com.aistudio.mediatool.core.spatial.HrtfLibraryEntry
+import com.aistudio.mediatool.core.spatial.HrtfDirection
+import com.aistudio.mediatool.core.spatial.HrtfStimulus
+import com.aistudio.mediatool.core.spatial.HrtfTrialSpec
+import com.aistudio.mediatool.core.spatial.HrtfTrialEngine
+import com.aistudio.mediatool.core.spatial.HrtfTrialPlayer
+import com.aistudio.mediatool.core.spatial.HrtfTrialSignals
+import com.aistudio.mediatool.ui.components.CompactDropdown
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -45,11 +56,15 @@ import kotlinx.coroutines.launch
 internal fun HrtfLibraryDialog(
     currentPath: String?,
     onSelect: (String?) -> Unit,
+    onPreviewStart: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val library = remember(context.applicationContext) { HrtfLibrary(context.applicationContext) }
     val scope = rememberCoroutineScope()
+    val trialEngine = remember(context.applicationContext) { HrtfTrialEngine(context.applicationContext) }
+    val trialPlayer = remember(context.applicationContext) { HrtfTrialPlayer(context.applicationContext) }
+    val lifecycleOwner = LocalLifecycleOwner.current
     var entries by remember { mutableStateOf<List<HrtfLibraryEntry>>(emptyList()) }
     var busy by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("Đang đọc thư viện HRTF…") }
@@ -58,6 +73,20 @@ internal fun HrtfLibraryDialog(
     var job by remember { mutableStateOf<Job?>(null) }
     val progress = remember { MutableStateFlow(0L) }
     val received by progress.collectAsState()
+    var showPreview by remember { mutableStateOf(false) }
+    var directionIndex by remember { mutableStateOf(0) }
+    var stimulusIndex by remember { mutableStateOf(0) }
+    var comparisonName by remember { mutableStateOf("") }
+    var comparison by remember { mutableStateOf<Pair<HrtfTrialEngine.Clip, HrtfTrialEngine.Clip>?>(null) }
+    fun spec() = HrtfTrialSpec(HrtfDirection.standard[directionIndex], HrtfStimulus.entries[stimulusIndex])
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) job?.cancel()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer); job?.cancel() }
+    }
 
     LaunchedEffect(library) {
         try {
@@ -90,6 +119,16 @@ internal fun HrtfLibraryDialog(
                 busy = false
                 progress.value = 0L
             }
+        }
+    }
+
+    fun playTrial(label: String, data: suspend () -> FloatArray) {
+        perform("Đang chuẩn bị $label…") {
+            onPreviewStart()
+            val samples = data()
+            status = "Đang phát $label…"
+            trialPlayer.play(samples)
+            status = "Đã phát hết $label. Bạn có thể nghe lại."
         }
     }
 
@@ -130,6 +169,62 @@ internal fun HrtfLibraryDialog(
                     if (received > 0) Text("Đã đọc ${received / 1024} KiB — sau đó kiểm tra bằng Steam Audio.")
                 }
                 if (status.isNotBlank()) Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                OutlinedButton(
+                    onClick = { showPreview = !showPreview; if (!showPreview) comparison = null },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (showPreview) "Thu gọn nghe thử định vị" else "Nghe thử định vị HRTF") }
+                if (showPreview) {
+                    Text("Đeo tai nghe stereo, hạ âm lượng hệ thống trước khi phát. Nên dùng tai nghe có dây, tắt EQ và hiệu ứng không gian của thiết bị. Giữ đầu cố định.")
+                    Text("Âm thử khô 48 kHz Float32, không vang phòng hoặc EQ của ứng dụng. Đây là nghe thử có chỉ dẫn, chưa phải bài kiểm tra ẩn danh.")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !busy, modifier = Modifier.weight(1f),
+                            onClick = { playTrial("kênh trái") { HrtfTrialSignals.channelCheck(true) } },
+                        ) { Text("Kênh trái") }
+                        OutlinedButton(
+                            enabled = !busy, modifier = Modifier.weight(1f),
+                            onClick = { playTrial("kênh phải") { HrtfTrialSignals.channelCheck(false) } },
+                        ) { Text("Kênh phải") }
+                    }
+                    CompactDropdown(
+                        label = "Hướng nghe thử",
+                        values = HrtfDirection.standard.map { it.label },
+                        selectedIndex = directionIndex,
+                        onSelected = { if (!busy) { directionIndex = it; comparison = null } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CompactDropdown(
+                        label = "Tín hiệu nghe thử",
+                        values = HrtfStimulus.entries.map { it.label },
+                        selectedIndex = stimulusIndex,
+                        onSelected = { if (!busy) { stimulusIndex = it; comparison = null } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            val trial = spec()
+                            playTrial("Steam Audio Default") { trialEngine.prepare(null, listOf(trial)).single().stereo }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Nghe thử Steam Audio Default") }
+                    comparison?.let { pair ->
+                        Text("A/B đã cân bằng RMS: A = Steam Audio Default, B = $comparisonName")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !busy, modifier = Modifier.weight(1f),
+                                onClick = { playTrial("mẫu A") { pair.first.stereo } },
+                            ) { Text("Phát A") }
+                            OutlinedButton(
+                                enabled = !busy, modifier = Modifier.weight(1f),
+                                onClick = { playTrial("mẫu B") { pair.second.stereo } },
+                            ) { Text("Phát B") }
+                        }
+                    }
+                    Text("Để so sánh A/B, chọn nút Chuẩn bị A/B bên dưới HRTF đã lưu. Mỗi mẫu chỉ phát khi bạn nhấn nút; không đổi HRTF đang dùng.")
+                }
+
                 Text("Mặc định", style = MaterialTheme.typography.titleSmall)
                 OutlinedButton(
                     onClick = { onSelect(null) },
@@ -170,6 +265,30 @@ internal fun HrtfLibraryDialog(
                             modifier = Modifier.weight(1f),
                         ) { Text(if (entry.path == currentPath) "Đang dùng" else "Áp dụng") }
                         TextButton(onClick = { details = entry }, enabled = !busy) { Text("Chi tiết") }
+                    }
+                    if (showPreview) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val trial = spec()
+                                playTrial(entry.name) { trialEngine.prepare(entry.id, listOf(trial)).single().stereo }
+                            },
+                        ) { Text("Nghe thử ${entry.name}") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val trial = spec()
+                                comparison = null
+                                perform("Đang chuẩn bị cặp A/B…") {
+                                    val pair = trialEngine.preparePair(null, entry.id, trial)
+                                    comparisonName = entry.name
+                                    comparison = pair
+                                    status = "Đã chuẩn bị A/B với cùng hướng và mức RMS. Dùng nút Phát A/B ở phần nghe thử."
+                                }
+                            },
+                        ) { Text("Chuẩn bị A/B — ${entry.name}") }
                     }
                 }
 

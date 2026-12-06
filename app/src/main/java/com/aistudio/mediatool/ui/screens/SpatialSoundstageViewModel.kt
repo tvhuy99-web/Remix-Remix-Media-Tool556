@@ -30,6 +30,8 @@ import com.aistudio.mediatool.core.spatial.SoundstagePresetStore
 import com.aistudio.mediatool.core.spatial.SoundstageSpeakerSlot
 import com.aistudio.mediatool.core.spatial.SpatialAudioProcessor
 import com.aistudio.mediatool.core.spatial.SpatialFloatAudioSink
+import com.aistudio.mediatool.core.spatial.SpatialDecodeOnlyAudioSink
+import androidx.media3.common.PlaybackException
 import com.aistudio.mediatool.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,11 +103,11 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
                         .build()
                     return SpatialFloatAudioSink(floatSink, spatialProcessor) { spatialProcessor.drainFullRoomTail = it }
                 }
-                return DefaultAudioSink.Builder(context)
+                return SpatialDecodeOnlyAudioSink(DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(false) // Compatibility path retains the spatial processor.
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(spatialProcessor))
-                    .build()
+                    .build())
             }
         }
         val mediaAudioAttributes = AudioAttributes.Builder()
@@ -125,6 +127,10 @@ class SpatialSoundstageViewModel(application: Application) : AndroidViewModel(ap
                 }
             })
             addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    _toastMessages.tryEmit("Không thể phát Không gian 3D: " + (error.cause?.message ?: error.message ?: error.errorCodeName))
+                }
+
                 override fun onIsPlayingChanged(playing: Boolean) {
                     _exoPlaying.value = playing
                 }

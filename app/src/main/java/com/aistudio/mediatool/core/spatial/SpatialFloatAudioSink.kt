@@ -13,7 +13,6 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ChannelMappingAudioProcessor
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.audio.ToFloatPcmAudioProcessor
-import androidx.media3.exoplayer.audio.TrimmingAudioProcessor
 import com.google.common.collect.ImmutableList
 import java.nio.ByteBuffer
 
@@ -33,10 +32,11 @@ internal class SpatialFloatAudioSink(
     private val setFullTail: (Boolean) -> Unit = {},
 ) : ForwardingAudioSink(downstream) {
 
-    private data class Configuration(val format: Format, val bufferBytes: Int, val map: IntArray?)
+    private data class Configuration(val format: Format, val map: IntArray?)
     private var pending: Configuration? = null
     private var active: Configuration? = null
     private var pipeline: AudioProcessingPipeline? = null
+    private var trimming: SpatialPcmTrimProcessor? = null
     private var timeline: SpatialFloatTimeline? = null
     private var retainedInput: ByteBuffer? = null
     private var retainedOutput: ByteBuffer? = null
@@ -82,12 +82,13 @@ internal class SpatialFloatAudioSink(
             downstream.getFormatSupport(outputFormat(inputFormat)) != AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
             throw AudioSink.ConfigurationException("Unsupported Float32 spatial input", inputFormat)
         }
-        pending = Configuration(inputFormat, specifiedBufferSize, outputChannels?.clone())
+        pending = Configuration(inputFormat, outputChannels?.clone()) // Float32 delegate infers its own byte capacity.
     }
 
     private fun clearPipeline() {
         pipeline?.reset()
         pipeline = null
+        trimming = null
         timeline = null
         retainedInput = null
         retainedOutput = null
@@ -99,14 +100,13 @@ internal class SpatialFloatAudioSink(
         clearPipeline()
         val input = config.format
         val mapping = ChannelMappingAudioProcessor().apply { setChannelMap(config.map) }
-        val trimming = TrimmingAudioProcessor().apply {
-            setTrimFrameCount(if (trimStart) input.encoderDelay else 0, input.encoderPadding)
-        }
+        val trim = SpatialPcmTrimProcessor(if (trimStart) input.encoderDelay else 0, input.encoderPadding)
+        trimming = trim
         val converter = if (Util.isEncodingHighResolutionPcm(input.pcmEncoding)) ToFloatPcmAudioProcessor()
             else LowResolutionFloatProcessor()
-        val next = AudioProcessingPipeline(ImmutableList.of<AudioProcessor>(mapping, trimming, converter, spatial))
+        val next = AudioProcessingPipeline(ImmutableList.of<AudioProcessor>(mapping, trim, converter, spatial))
         val output = next.configure(AudioProcessor.AudioFormat(input))
-        check(output.encoding == C.ENCODING_PCM_FLOAT && output.channelCount == 2 &&
+        check(spatial.isActive && output.encoding == C.ENCODING_PCM_FLOAT && output.channelCount == 2 &&
             output.sampleRate == input.sampleRate) { "Spatial processor cannot be bypassed or change Float32 contract" }
         next.flush()
         check(next.isOperational)
@@ -144,11 +144,12 @@ internal class SpatialFloatAudioSink(
         }
     }
 
-    private fun drain(fullTail: Boolean): Boolean {
+    private fun drain(fullTail: Boolean, discardPadding: Boolean = true): Boolean {
         val current = pipeline ?: return true
         if (!pumpOutput()) return false
         if (!eosQueued) {
             setFullTail(fullTail)
+            trimming?.discardPaddingAtEnd = discardPadding
             current.queueEndOfStream()
             eosQueued = true
         }
@@ -160,7 +161,9 @@ internal class SpatialFloatAudioSink(
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         pending?.let { config ->
             if (!drain(false)) return false
+            val previous = active != null
             activateChecked(config, trimStart = true, configureOutput = true)
+            if (previous) downstream.handleDiscontinuity()
             pending = null
             discontinuity = false
         }
@@ -170,7 +173,7 @@ internal class SpatialFloatAudioSink(
         if (retainedInput == null) {
             var clock = checkNotNull(timeline)
             if (clock.hasAnchor() && (discontinuity || clock.isDiscontinuous(presentationTimeUs))) {
-                if (!drain(false)) return false
+                if (!drain(false, discardPadding = false)) return false
                 activateChecked(config, trimStart = false, configureOutput = false)
                 downstream.handleDiscontinuity()
                 clock = checkNotNull(timeline)
@@ -205,7 +208,8 @@ internal class SpatialFloatAudioSink(
     }
 
     override fun isEnded(): Boolean = (ended || pipeline == null && pending == null) && downstream.isEnded
-    override fun hasPendingData(): Boolean = retainedOutput != null || retainedInput != null || downstream.hasPendingData()
+    override fun hasPendingData(): Boolean = retainedOutput != null || retainedInput != null ||
+        (!ended && timeline?.mayHavePendingFrames() == true) || downstream.hasPendingData()
 
     override fun flush() {
         // A seek discards old DSP and output, rather than playing a stale room tail.
@@ -227,5 +231,26 @@ internal class SpatialFloatAudioSink(
         pending = null
         active = null
         downstream.release()
+    }
+}
+
+/** Compatibility sink still uses Media3's int16 pipeline, but encoded audio
+ * must be decoded by a renderer before reaching the spatial processor. */
+@OptIn(UnstableApi::class)
+internal class SpatialDecodeOnlyAudioSink(private val pcm: AudioSink) : ForwardingAudioSink(pcm) {
+    override fun getFormatSupport(format: Format): Int =
+        if (format.sampleMimeType == MimeTypes.AUDIO_RAW) pcm.getFormatSupport(format)
+        else AudioSink.SINK_FORMAT_UNSUPPORTED
+
+    override fun supportsFormat(format: Format) = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
+    override fun getFormatOffloadSupport(format: Format) = AudioOffloadSupport.DEFAULT_UNSUPPORTED
+    override fun setOffloadMode(offloadMode: Int) { pcm.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED) }
+    override fun enableTunnelingV21() { throw IllegalStateException("Spatial playback does not support tunneling") }
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW) {
+            throw AudioSink.ConfigurationException("Spatial audio requires decoded PCM", inputFormat)
+        }
+        pcm.configure(inputFormat, specifiedBufferSize, outputChannels)
     }
 }

@@ -65,4 +65,71 @@ internal class SpatialFloatTimeline(private val sampleRate: Int) {
     fun acceptInput(frames: Int) { submittedInputFrames += frames }
     fun nextOutputTimeUs(): Long = checkNotNull(anchorUs) + us(submittedOutputFrames)
     fun acceptOutput(frames: Int) { submittedOutputFrames += frames }
+    fun mayHavePendingFrames(): Boolean = submittedInputFrames > submittedOutputFrames
+}
+
+/** Gapless trim before HRTF/BRIR. Retain only the declared end-padding bytes,
+ * never a full decoded track. At an internal discontinuity, emit the holdback
+ * rather than treating those valid samples as encoder padding.
+ */
+@OptIn(UnstableApi::class)
+internal class SpatialPcmTrimProcessor(
+    private val startFrames: Int,
+    private val endFrames: Int,
+) : BaseAudioProcessor() {
+    private var skipBytes = 0
+    private var held = ByteArray(0)
+    private var heldCount = 0
+    var discardPaddingAtEnd = true
+
+    override fun onConfigure(input: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        require(startFrames >= 0 && endFrames >= 0 && input.bytesPerFrame > 0)
+        require(startFrames.toLong() * input.bytesPerFrame <= 16L * 1024 * 1024)
+        require(endFrames.toLong() * input.bytesPerFrame <= 16L * 1024 * 1024)
+        return if (startFrames != 0 || endFrames != 0) input else AudioProcessor.AudioFormat.NOT_SET
+    }
+
+    override fun onFlush() {
+        val frameBytes = inputAudioFormat.bytesPerFrame.coerceAtLeast(0)
+        skipBytes = startFrames * frameBytes
+        held = ByteArray(endFrames * frameBytes)
+        heldCount = 0
+        discardPaddingAtEnd = true
+    }
+
+    override fun queueInput(input: ByteBuffer) {
+        require(input.remaining() % inputAudioFormat.bytesPerFrame == 0)
+        val skip = minOf(skipBytes, input.remaining())
+        input.position(input.position() + skip)
+        skipBytes -= skip
+        if (!input.hasRemaining()) return
+        val emit = (heldCount + input.remaining() - held.size).coerceAtLeast(0)
+        val out = replaceOutputBuffer(emit)
+        val fromHeld = minOf(heldCount, emit)
+        out.put(held, 0, fromHeld)
+        heldCount -= fromHeld
+        System.arraycopy(held, fromHeld, held, 0, heldCount)
+        val fromInput = emit - fromHeld
+        val end = input.limit()
+        input.limit(input.position() + fromInput)
+        out.put(input)
+        input.limit(end)
+        val remaining = input.remaining()
+        input.get(held, heldCount, remaining)
+        heldCount += remaining
+        out.flip()
+    }
+
+    override fun onQueueEndOfStream() {
+        if (!discardPaddingAtEnd && heldCount > 0) {
+            replaceOutputBuffer(heldCount).put(held, 0, heldCount).flip()
+        }
+        heldCount = 0
+    }
+
+    override fun onReset() {
+        held = ByteArray(0)
+        heldCount = 0
+        skipBytes = 0
+    }
 }

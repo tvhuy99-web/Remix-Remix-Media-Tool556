@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 
 internal data class AudioAnalysisProgress(val message: String, val fraction: Float? = null)
@@ -87,7 +88,7 @@ internal object AudioAnalysisEngine {
                 ?: error("Đang có tác vụ AI hoặc phân tích khác. Hãy dừng hoặc hoàn tất tác vụ đó.")
             val completed = CompletableDeferred<Boolean>()
             val cleanupDone = AtomicBoolean(false)
-            var activeDone: CompletableDeferred<*>? = null
+            val activeDone = AtomicReference<CompletableDeferred<*>?>(null)
             var id = -1L
             var pipe: String? = null
             var fd: FileDescriptor? = null
@@ -100,10 +101,10 @@ internal object AudioAnalysisEngine {
                 val probeCommand = "-v error -protocol_whitelist file,saf,pipe -show_entries " +
                     "stream=codec_type,codec_name,sample_rate,channels,channel_layout,sample_fmt,bits_per_raw_sample,bits_per_sample,duration:format=duration " +
                     "-of json ${MixRenderPlan.quoted(probePath)}"
-                activeDone = probeDone
+                activeDone.set(probeDone)
                 val probeSession = FFprobeKit.getMediaInformationFromCommandAsync(probeCommand, { result ->
                     probeDone.complete(if (ReturnCode.isSuccess(result.returnCode)) result.mediaInformation else null)
-                    if (cleanupDone.get()) gate.release(lease)
+                    if (cleanupDone.get() && activeDone.get() === probeDone) gate.release(lease)
                 }, null, 5000)
                 id = probeSession.sessionId
                 val media = withTimeoutOrNull(60_000L) { probeDone.await() }
@@ -122,10 +123,11 @@ internal object AudioAnalysisEngine {
                     // conversion. Reject a changed rate/layout instead of silently
                     // resampling/downmixing; fail rather than publish partial audio.
                     val command = AudioAnalysisDecodeCommand.build(input,pipePath,source)
-                    activeDone = completed
+                    id = -1L
+                    activeDone.set(completed)
                     val session = FFmpegKit.executeAsync(command) { result ->
                         completed.complete(ReturnCode.isSuccess(result.returnCode))
-                        if (cleanupDone.get()) gate.release(lease)
+                        if (cleanupDone.get() && activeDone.get() === completed) gate.release(lease)
                     }
                     id = session.sessionId
                     val frameBytes = source.channels*8
@@ -191,7 +193,7 @@ internal object AudioAnalysisEngine {
                     AudioAnalysisReport.fromNative(source,native.finish(),timeline.points(),findings.finish())
                 }
             } finally {
-                val done = activeDone
+                val done = activeDone.get()
                 if (id >= 0L && done?.isCompleted == false) runCatching { FFmpegKit.cancel(id) }
                 fd?.let { runCatching { Os.close(it) } }
                 if (id >= 0L && done?.isCompleted == false) withContext(NonCancellable) {

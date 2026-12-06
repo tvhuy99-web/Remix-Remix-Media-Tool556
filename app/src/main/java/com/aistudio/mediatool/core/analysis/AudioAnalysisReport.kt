@@ -64,7 +64,8 @@ internal data class AudioAnalysisReport(
     }
 
     fun warnings(ceiling: Double): List<String> = buildList {
-        if (silent) add("Tệp không chứa tín hiệu âm thanh khác 0.")
+        if (silent) add("Tệp hoàn toàn im lặng.")
+        if (truePeakOversampling == 1 && !silent) add("Ở 192 kHz, đỉnh thực chỉ là đỉnh mẫu số; không nội suy giữa mẫu.")
         if (truePeakDbtp != null && truePeakDbtp > ceiling + 0.005)
             add("Đỉnh âm thanh cao hơn mức tham chiếu; cân nhắc giảm âm lượng khi xuất.")
         if (overScaleSamples > 0) add("Có mẫu vượt toàn thang; có thể vỡ tiếng khi phát hoặc chuyển sang PCM số nguyên.")

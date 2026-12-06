@@ -22,6 +22,7 @@ internal data class AnalysisUiState(
     val first: AnalysisSelection? = null,
     val second: AnalysisSelection? = null,
     val busy: Boolean = false,
+    val exporting: Boolean = false,
     val progress: AudioAnalysisProgress? = null,
     val message: String? = null,
 )
@@ -65,15 +66,21 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
     fun analyze(second: Boolean = false) {
         if (_state.value.busy || job?.isActive == true) return
         val selection = (if (second) _state.value.second else _state.value.first) ?: return
-        _state.update { it.copy(busy=true,progress=AudioAnalysisProgress("Đang chuẩn bị..."),message=null) }
+        // A failed or cancelled remeasurement must not leave an old report
+        // displayed as if it were a result of the new analysis.
+        _state.update {
+            val next = selection.copy(report=null)
+            if (second) it.copy(second=next,busy=true,progress=AudioAnalysisProgress("Đang chuẩn bị..."),message=null)
+            else it.copy(first=next,busy=true,progress=AudioAnalysisProgress("Đang chuẩn bị..."),message=null)
+        }
         job = viewModelScope.launch {
             try {
                 val report = AudioAnalysisEngine.analyze(getApplication<Application>(),selection.uri) { progress ->
                     _state.update { it.copy(progress=progress) }
                 }
                 _state.update {
-                    if (second) it.copy(second=selection.copy(report=report),message="Đã phân tích bản so sánh")
-                    else it.copy(first=selection.copy(report=report),message="Đã phân tích hoàn tất")
+                    if (second) it.copy(second=selection.copy(name=report.source.name,report=report),message="Đã phân tích bản so sánh")
+                    else it.copy(first=selection.copy(name=report.source.name,report=report),message="Đã phân tích hoàn tất")
                 }
             } catch (cancelled: CancellationException) {
                 _state.update { it.copy(message="Đã dừng phân tích") }
@@ -83,17 +90,17 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
             } catch (_: LinkageError) {
                 _state.update { it.copy(message="Bộ phân tích native không khả dụng trên thiết bị này") }
             } finally {
-                _state.update { it.copy(busy=false,progress=null) }
+                _state.update { it.copy(busy=false,exporting=false,progress=null) }
             }
         }
     }
     fun cancel() {
-        if (_state.value.busy) job?.cancel()
+        if (_state.value.busy && !_state.value.exporting) job?.cancel()
     }
     fun export(uri: Uri, report: AudioAnalysisReport, comparison: AudioAnalysisReport?) {
         if (_state.value.busy) return
         // CreateDocument chooses a distinct report destination, not the source audio.
-        _state.update { it.copy(busy=true,progress=AudioAnalysisProgress("Đang lưu báo cáo..."),message=null) }
+        _state.update { it.copy(busy=true,exporting=true,progress=AudioAnalysisProgress("Đang lưu báo cáo..."),message=null) }
         job = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -114,7 +121,7 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
             } catch (error: Exception) {
                 _state.update { it.copy(message=error.message ?: "Không thể lưu báo cáo") }
             } finally {
-                _state.update { it.copy(busy=false,progress=null) }
+                _state.update { it.copy(busy=false,exporting=false,progress=null) }
             }
         }
     }

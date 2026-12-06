@@ -11,6 +11,7 @@ internal object AudioAnalysisExport {
             .put("measurement_engine","libebur128 1.2.6; PFFFT 1.0.0; FFmpeg")
             .put("name",source.name).put("codec",source.codec).put("sample_rate_hz",source.sampleRate)
             .put("channels",source.channels).put("bits",source.bits ?: JSONObject.NULL)
+            .put("audio_stream_count",source.audioStreams).put("has_video",source.hasVideo)
             .put("sample_format",source.sampleFormat).put("analyzed_frames",frames).put("duration_ms",durationMs)
             .put("integrated_lufs",optional(integratedLufs)).put("loudness_range_lu",optional(loudnessRangeLu))
             .put("true_peak_dbtp",optional(truePeakDbtp)).put("true_peak_oversampling",truePeakOversampling)

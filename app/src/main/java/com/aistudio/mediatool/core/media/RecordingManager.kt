@@ -3,6 +3,7 @@ package com.aistudio.mediatool.core.media
 import android.content.Context
 import android.content.Intent
 import android.media.MediaRecorder
+import android.media.MediaMetadataRetriever
 import android.media.projection.MediaProjection
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -48,6 +50,7 @@ object RecordingManager {
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
     fun restore(context: Context) {
+        if (_isRecording.value || _isStarting.value || _isFinalizing.value || WavRecorder.hasPendingWriter) return
         val state = TaskStateStore.load(context, TASK_TYPE) ?: return
         if (state.type != TASK_TYPE) return
         val file = state.outputPaths.firstOrNull()?.let(::File)
@@ -55,8 +58,32 @@ object RecordingManager {
             _outputFile.value = file
             _hasUnsavedFile.value = true
             _recordingTimeSec.value = 0
-        } else if (state.status == PersistentTaskStatus.INTERRUPTED) {
+            _lastError.value = state.message
+        } else if (state.status == PersistentTaskStatus.INTERRUPTED || state.status == PersistentTaskStatus.FAILED) {
             _lastError.value = "Phiên ghi trước đã bị hệ thống dừng trước khi hoàn tất"
+            if (file != null && file.isFile && file.length() > 0L) {
+                _isFinalizing.value = true
+                val appContext = context.applicationContext
+                scope.launch {
+                    try {
+                        val recovered = withContext(Dispatchers.IO) { recoverRecording(file) }
+                        _outputFile.value = file
+                        _hasUnsavedFile.value = recovered
+                        if (recovered) {
+                            _lastError.value = "Đã khôi phục phần âm thanh ghi được từ phiên trước. Hãy lưu bản ghi."
+                            _recordingTimeSec.value = withContext(Dispatchers.IO) { recordingDurationSeconds(file) }
+                            TaskStateStore.save(appContext, state.copy(
+                                status = PersistentTaskStatus.SUCCESS, progress = 1f,
+                                message = _lastError.value,
+                            ))
+                        } else {
+                            _lastError.value = "Không thể hoàn thiện bản ghi trước. Tệp gốc vẫn được giữ lại."
+                        }
+                    } finally {
+                        _isFinalizing.value = false
+                    }
+                }
+            }
         }
         DiagnosticLogger.info(
             component = TAG,
@@ -99,7 +126,7 @@ object RecordingManager {
     }
 
     private fun canStartNewRecording(): Boolean {
-        if (_isRecording.value || _isStarting.value || _isFinalizing.value) return false
+        if (_isRecording.value || _isStarting.value || _isFinalizing.value || WavRecorder.hasPendingWriter) return false
         if (_hasUnsavedFile.value) {
             _lastError.value = "Hãy lưu hoặc xóa bản ghi hiện tại trước khi bắt đầu bản mới"
             return false
@@ -158,12 +185,12 @@ object RecordingManager {
     }
 
     @Synchronized
-    internal fun beginInternalCapture(context: Context, mediaProjection: MediaProjection) {
+    internal fun beginInternalCapture(context: Context, mediaProjection: MediaProjection, onCaptureEnded: () -> Unit = {}) {
         if (_isRecording.value || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         usingWav = true
         val target = newRecordingFile(context, "wav")
         try {
-            WavRecorder.startRecording(mediaProjection, target)
+            WavRecorder.startRecording(mediaProjection, target, onCaptureEnded)
             onCaptureStarted(context, target)
         } catch (error: Exception) {
             runCatching { WavRecorder.stopRecording() }
@@ -173,7 +200,7 @@ object RecordingManager {
     }
 
     private fun newRecordingFile(context: Context, extension: String): File =
-        File(File(context.cacheDir, "recordings").apply { mkdirs() }, "record_${System.currentTimeMillis()}.$extension")
+        File(File(context.filesDir, "recordings").apply { mkdirs() }, "record_${System.currentTimeMillis()}_${UUID.randomUUID()}.$extension")
 
     private fun onCaptureStarted(context: Context, target: File) {
         _outputFile.value = target
@@ -292,17 +319,32 @@ object RecordingManager {
         _isRecording.value = false
         _isPaused.value = false
         val file = _outputFile.value
+        val nonEmpty = file?.isFile == true && file.length() > 0L
+        val recovered = !success && nonEmpty && !WavRecorder.hasPendingWriter &&
+            recoverRecording(requireNotNull(file))
         val minimumBytes = if (usingWav) WavHeader.HEADER_SIZE.toLong() else 0L
-        val fileIsValid = file?.isFile == true && file.length() > minimumBytes
-        _hasUnsavedFile.value = success && fileIsValid
-        _isFinalizing.value = false
-        if (!success || !fileIsValid) {
-            file?.delete()
-            _outputFile.value = null
+        val fileIsValid = !WavRecorder.hasPendingWriter && file?.isFile == true && file.length() > minimumBytes
+        _hasUnsavedFile.value = (success || recovered) && fileIsValid
+        if (recovered) {
+            _lastError.value = "Ghi âm bị gián đoạn; đã giữ và khôi phục phần âm thanh ghi được. Hãy lưu bản ghi."
+            _recordingTimeSec.value = recordingDurationSeconds(requireNotNull(file))
+        }
+        if (!_hasUnsavedFile.value) {
+            // Never discard non-empty audio just because finalization failed.
+            if (!nonEmpty) {
+                file?.delete()
+                _outputFile.value = null
+            }
             if (_lastError.value == null) _lastError.value = "Bản ghi không chứa dữ liệu hợp lệ"
+            if (nonEmpty) _lastError.value = "${_lastError.value}. Tệp gốc vẫn được giữ lại."
             TaskStateStore.save(
                 context,
-                PersistentTaskState(taskId ?: "recording", TASK_TYPE, PersistentTaskStatus.FAILED, message = _lastError.value),
+                PersistentTaskState(
+                    taskId ?: "recording", TASK_TYPE,
+                    if (nonEmpty) PersistentTaskStatus.INTERRUPTED else PersistentTaskStatus.FAILED,
+                    message = _lastError.value,
+                    outputPaths = if (nonEmpty) listOf(requireNotNull(file).absolutePath) else emptyList(),
+                ),
             )
             DiagnosticLogger.error(
                 component = TAG,
@@ -325,6 +367,7 @@ object RecordingManager {
                     TASK_TYPE,
                     PersistentTaskStatus.SUCCESS,
                     progress = 1f,
+                    message = _lastError.value,
                     outputPaths = listOf(completedFile.absolutePath),
                 ),
             )
@@ -340,6 +383,35 @@ object RecordingManager {
                     "elapsed_ms" to android.os.SystemClock.elapsedRealtime() - finishStartedAt,
                 ),
             )
+        }
+        _isFinalizing.value = false
+    }
+
+    private fun recoverRecording(file: File): Boolean = runCatching {
+        if (file.extension.equals("wav", ignoreCase = true)) {
+            WavRecovery.repair(file) > 0L
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true) &&
+                    (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) > 0L
+            } finally {
+                retriever.release()
+            }
+        }
+    }.getOrDefault(false)
+
+    private fun recordingDurationSeconds(file: File): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            ((retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000L)
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        } catch (_: Exception) {
+            0
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

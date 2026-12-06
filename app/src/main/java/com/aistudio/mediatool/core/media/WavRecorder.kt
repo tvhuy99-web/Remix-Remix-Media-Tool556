@@ -11,19 +11,18 @@ import androidx.annotation.RequiresApi
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
 
 object WavRecorder {
-    private const val SAMPLE_RATE = 44_100
-    private const val CHANNEL_COUNT = 2
-    private const val BITS_PER_SAMPLE = 16
+    private const val SAMPLE_RATE = WavRecovery.SAMPLE_RATE
+    private const val CHANNEL_COUNT = WavRecovery.CHANNELS
+    private const val BITS_PER_SAMPLE = WavRecovery.BITS_PER_SAMPLE
     private const val STOP_TIMEOUT_MS = 12_000L
 
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
-    private var recordingThread: Thread? = null
+    @Volatile private var recordingThread: Thread? = null
     private var outputFile: File? = null
 
     @Volatile
@@ -32,11 +31,12 @@ object WavRecorder {
 
     val isRecording: Boolean get() = running.get()
     val isPaused: Boolean get() = paused.get()
+    val hasPendingWriter: Boolean get() = recordingThread?.isAlive == true
 
     @RequiresApi(Build.VERSION_CODES.Q)
     @Synchronized
     @SuppressLint("MissingPermission")
-    fun startRecording(mediaProjection: MediaProjection, target: File) {
+    fun startRecording(mediaProjection: MediaProjection, target: File, onCaptureEnded: () -> Unit = {}) {
         check(!running.get()) { "Một phiên ghi âm hệ thống đang chạy" }
         check(audioRecord == null && recordingThread?.isAlive != true) {
             "Phiên ghi âm trước chưa giải phóng xong"
@@ -78,7 +78,7 @@ object WavRecorder {
             outputFile = target
             audioRecord = recorder
             running.set(true)
-            recordingThread = Thread({ writeAudioData(target, bufferSize) }, "MediaTool-WavRecorder").apply {
+            recordingThread = Thread({ writeAudioData(target, bufferSize, onCaptureEnded) }, "MediaTool-WavRecorder").apply {
                 isDaemon = true
                 start()
             }
@@ -113,7 +113,7 @@ object WavRecorder {
         audioRecord = null
         recordingThread = thread?.takeIf { it.isAlive }
         outputFile = null
-        return lastError == null && target?.isFile == true && target.length() > WavHeader.HEADER_SIZE.toLong()
+        return !hasPendingWriter && lastError == null && target?.isFile == true && target.length() > WavHeader.HEADER_SIZE.toLong()
     }
 
     fun pauseRecording() {
@@ -124,21 +124,25 @@ object WavRecorder {
         if (running.get()) paused.set(false)
     }
 
-    private fun writeAudioData(target: File, bufferSize: Int) {
+    private fun writeAudioData(target: File, bufferSize: Int, onCaptureEnded: () -> Unit) {
         val data = ByteArray(bufferSize.coerceAtMost(256 * 1024))
         var totalAudioLength = 0L
         try {
             BufferedOutputStream(FileOutputStream(target)).use { output ->
-                output.write(ByteArray(WavHeader.HEADER_SIZE))
+                output.write(WavHeader.create(0, SAMPLE_RATE, CHANNEL_COUNT, BITS_PER_SAMPLE))
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val read = audioRecord?.read(data, 0, data.size, AudioRecord.READ_BLOCKING) ?: break
                     when {
                         read > 0 && !paused.get() -> {
-                            if (totalAudioLength + read > WavHeader.MAX_PCM_BYTES) {
-                                error("Bản ghi vượt giới hạn WAV 4 GB. Hãy dừng và bắt đầu tệp mới.")
+                            val remaining = WavRecovery.maxAlignedPcmBytes - totalAudioLength
+                            val writable = minOf(read.toLong(), remaining).toInt()
+                            if (writable > 0) {
+                                output.write(data, 0, writable)
+                                totalAudioLength += writable
                             }
-                            output.write(data, 0, read)
-                            totalAudioLength += read
+                            if (writable < read || totalAudioLength >= WavRecovery.maxAlignedPcmBytes) {
+                                error("Đã đạt giới hạn WAV 4 GB. Phần đã ghi sẽ được giữ lại.")
+                            }
                         }
                         read == AudioRecord.ERROR_DEAD_OBJECT -> error("AudioRecord đã mất kết nối")
                         read < 0 && running.get() -> error("AudioRecord.read thất bại: $read")
@@ -149,19 +153,10 @@ object WavRecorder {
         } catch (error: Throwable) {
             if (lastError == null) lastError = error
         } finally {
-            runCatching { finalizeWav(target, totalAudioLength) }
+            runCatching { WavRecovery.repair(target) }
                 .onFailure { if (lastError == null) lastError = it }
-            running.set(false)
-        }
-    }
-
-    private fun finalizeWav(target: File, audioLength: Long) {
-        require(audioLength > 0L) { "Bản ghi không chứa dữ liệu âm thanh" }
-        val header = WavHeader.create(audioLength, SAMPLE_RATE, CHANNEL_COUNT, BITS_PER_SAMPLE)
-        RandomAccessFile(target, "rw").use { file ->
-            file.seek(0)
-            file.write(header)
-            file.fd.sync()
+            val unexpectedEnd = running.getAndSet(false)
+            if (unexpectedEnd) runCatching(onCaptureEnded)
         }
     }
 }

@@ -106,7 +106,9 @@ class RecordingService : Service() {
             projectionCallback = callback
             mediaProjection = projection
             serviceScope.launch {
-                RecordingManager.beginInternalCapture(this@RecordingService, projection)
+                RecordingManager.beginInternalCapture(this@RecordingService, projection) {
+                    mainHandler.post { stopCaptureAndSelf() }
+                }
                 if (!RecordingManager.isRecording.value) stopCaptureAndSelf()
             }
         }.onFailure { error ->

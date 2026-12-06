@@ -21,13 +21,23 @@ internal class SpatialPreparation<T>(
         Thread(task, name).apply { isDaemon = true }
     }
     private var busy = false
+    private var inFlightKey: String? = null
     private var closed = false
     private var generation = 0L
     private var ready: Completed<T>? = null
 
     fun request(key: String, create: () -> T) = synchronized(lock) {
-        if (closed || busy || ready != null) return@synchronized
+        if (closed) return@synchronized
+        if (busy) {
+            if (inFlightKey != key) {
+                generation++
+                inFlightKey = key
+            }
+            return@synchronized
+        }
+        if (ready != null) return@synchronized
         busy = true
+        inFlightKey = key
         val token = generation
         executor.execute {
             val result = runCatching(create)
@@ -36,12 +46,13 @@ internal class SpatialPreparation<T>(
                 if (!invalid) {
                     ready = Completed(key, result)
                     busy = false
+                    inFlightKey = null
                 }
                 invalid
             }
             if (stale) {
                 result.getOrNull()?.let { runCatching { dispose(it) } }
-                synchronized(lock) { busy = false }
+                synchronized(lock) { busy = false; inFlightKey = null }
             }
         }
     }
@@ -54,6 +65,10 @@ internal class SpatialPreparation<T>(
         if (!closed) executor.execute { runCatching { dispose(value) } }
         else runCatching { dispose(value) }
         Unit
+    }
+
+    fun invalidateIfPending() = synchronized(lock) {
+        if (busy || ready != null) invalidate()
     }
 
     fun invalidate() = synchronized(lock) {

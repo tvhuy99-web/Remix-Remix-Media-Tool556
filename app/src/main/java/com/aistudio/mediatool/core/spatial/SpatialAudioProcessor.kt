@@ -330,6 +330,10 @@ class SpatialAudioProcessor(
                 prepared.warning?.let { onInitError?.invoke(it) }
             }
         }
+        if (transition == null && activeKey == key) {
+            // A slider/asset selection can return to the active engine while a replacement loads.
+            preparation.invalidateIfPending()
+        }
         if (transition == null && activeKey != key && failedKey != key) {
             val coldStart = session == null
             preparation.request(key) {

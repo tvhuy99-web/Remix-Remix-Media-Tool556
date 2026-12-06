@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import com.aistudio.mediatool.core.diagnostics.DiagnosticLogger
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
 import com.aistudio.mediatool.core.spatial.SpatialPerformanceMonitor
+import com.aistudio.mediatool.core.spatial.SpatialAudioBufferController
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -1168,13 +1169,14 @@ class EnvironmentAudioPlayer(
                     .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                     .build(),
             )
-            .setBufferSizeInBytes(minBufBytes)
+            .setBufferSizeInBytes(if (Build.VERSION.SDK_INT >= 24) maxOf(minBufBytes, BLOCK_FRAMES * 2 * 4 * 8) else minBufBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
         val planarIn = FloatArray(TOTAL_BRIDGE_SOURCES * BLOCK_FRAMES)
         val stereoOut = FloatArray(BLOCK_FRAMES * 2)
         val performance = SpatialPerformanceMonitor("steam_audio_environment")
+        val bufferController = SpatialAudioBufferController(track, BLOCK_FRAMES, minBufBytes / 8, "steam_audio_environment")
 
         try {
             track.play()
@@ -1191,6 +1193,7 @@ class EnvironmentAudioPlayer(
                         deactivateSfxSlot(SLOT_SFX_WORLD)
                     }
                     performance.markTrackIdle()
+                    bufferController.markIdle()
                     Thread.sleep(15)
                     continue
                 }
@@ -1298,7 +1301,7 @@ class EnvironmentAudioPlayer(
                         check(written > 0) { "AudioTrack write failed: $written" }
                         offset += written
                     }
-                    performance.sampleTrack(track)
+                    bufferController.observe(performance.sampleTrack(track))
                 } else if (!released.get()) {
                     error("Steam Audio render failed")
                 }

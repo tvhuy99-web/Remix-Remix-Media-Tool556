@@ -35,16 +35,16 @@ internal class SpatialPerformanceMonitor(private val mode: String) {
         trackSampleAt = 0L
     }
 
-    fun sampleTrack(track: AudioTrack) {
-        if (Build.VERSION.SDK_INT < 24) return
+    fun sampleTrack(track: AudioTrack): Int {
+        if (Build.VERSION.SDK_INT < 24) return 0
         val now = System.nanoTime()
-        if (now - trackSampleAt < 1_000_000_000L) return
+        if (now - trackSampleAt < 1_000_000_000L) return 0
         trackSampleAt = now
         val value = track.underrunCount
-        if (lastTrackUnderrun >= 0 && value >= lastTrackUnderrun) {
-            underruns.addAndGet((value - lastTrackUnderrun).toLong())
-        }
+        val delta = if (lastTrackUnderrun >= 0 && value >= lastTrackUnderrun) value - lastTrackUnderrun else 0
+        if (delta > 0) underruns.addAndGet(delta.toLong())
         lastTrackUnderrun = value
+        return delta
     }
 
     fun recordRender(elapsedNs: Long, frames: Int, sampleRate: Int, speed: Float = 1f) {
@@ -95,4 +95,52 @@ internal class SpatialPerformanceMonitor(private val mode: String) {
         buckets.fill(0L)
         count = 0; sumNs = 0; maxNs = 0; missed = 0; diskCount = 0; diskSumNs = 0
     }
+}
+
+/**
+ * A latency-only adaptation: allocate bounded capacity, start at the original
+ * effective buffer size, then grow one DSP block after repeated underruns.
+ * Never changes HRTF, reflection quality, sample rate, or PCM precision.
+ */
+internal class SpatialAudioBufferController(
+    private val track: AudioTrack,
+    private val blockFrames: Int,
+    initialFrames: Int,
+    private val mode: String,
+) {
+    private var lastIncrease = 0L
+    private var pendingUnderruns = 0
+    private var pendingSince = 0L
+
+    init {
+        if (Build.VERSION.SDK_INT >= 24) {
+            val requested = initialFrames.coerceIn(1, track.bufferCapacityInFrames.coerceAtLeast(1))
+            track.setBufferSizeInFrames(requested)
+        }
+    }
+
+    fun observe(delta: Int) {
+        if (Build.VERSION.SDK_INT < 24 || delta <= 0) return
+        val now = System.nanoTime()
+        if (pendingSince == 0L || now - pendingSince > 5_000_000_000L) {
+            pendingSince = now
+            pendingUnderruns = 0
+        }
+        pendingUnderruns += delta
+        if (pendingUnderruns < 2 || now - lastIncrease < 3_000_000_000L) return
+        val before = track.bufferSizeInFrames
+        val target = minOf(track.bufferCapacityInFrames, before + blockFrames)
+        pendingUnderruns = 0
+        pendingSince = now
+        if (target > before) {
+            val actual = track.setBufferSizeInFrames(target)
+            if (actual > before) {
+                lastIncrease = now
+                DiagnosticLogger.info("SpatialPerformance", "audio_buffer_increased",
+                    fields = mapOf("mode" to mode, "previous_frames" to before, "actual_frames" to actual))
+            }
+        }
+    }
+
+    fun markIdle() { pendingUnderruns = 0; pendingSince = 0L }
 }

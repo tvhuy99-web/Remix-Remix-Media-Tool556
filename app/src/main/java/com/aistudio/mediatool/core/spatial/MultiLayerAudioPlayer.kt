@@ -501,7 +501,7 @@ class MultiLayerAudioPlayer(
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .build(),
                 )
-                .setBufferSizeInBytes(minBuf)
+                .setBufferSizeInBytes(if (Build.VERSION.SDK_INT >= 24) maxOf(minBuf, BLOCK_FRAMES * BYTES_PER_FRAME * 8) else minBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
 
@@ -591,6 +591,7 @@ class MultiLayerAudioPlayer(
                     headLast = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
                 }
                 val performance = SpatialPerformanceMonitor("multi_layer_speaker")
+                val bufferController = SpatialAudioBufferController(audioTrack, BLOCK_FRAMES, minBuf / BYTES_PER_FRAME, "multi_layer_speaker")
                 var duckEnvelope = 1f
                 fun writeOutput(frames: Int) {
                     val samples = frames * 2
@@ -609,7 +610,7 @@ class MultiLayerAudioPlayer(
                         queuedFrames += count / 2
                     }
                     updatePlayedFrames()
-                    performance.sampleTrack(audioTrack)
+                    bufferController.observe(performance.sampleTrack(audioTrack))
                 }
                 fun renderBlock() {
                     val started = System.nanoTime()
@@ -632,6 +633,7 @@ class MultiLayerAudioPlayer(
                             audioTrack.pause()
                         }
                         performance.markTrackIdle()
+                        bufferController.markIdle()
                         _isPlaying.first { it }
                         drainWaitStarted = 0L
                         continue
@@ -724,6 +726,7 @@ class MultiLayerAudioPlayer(
                                 failedSofaKey = null
                             }
                         }
+                        if (transition == null && target.customSofaPath == activeSofaPath) preparation.invalidateIfPending()
                         if (transition == null && target.customSofaPath != activeSofaPath && failedSofaKey != sofaKey) {
                             preparation.request(sofaKey) {
                                 check(spatialCanOverlapSessions(context)) { "Bộ nhớ đang thấp; giữ HRTF hiện tại." }

@@ -42,6 +42,19 @@ enum class HeadphoneEqPreset(val label: String) {
 object HeadphoneEqParser {
     const val MAX_BANDS = 10
 
+    private data class EqFileKey(val path: String, val size: Long, val modified: Long)
+    private val parsedFiles = object : LinkedHashMap<EqFileKey, HeadphoneEqProfile>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<EqFileKey, HeadphoneEqProfile>?): Boolean = size > 12
+    }
+
+    @Synchronized private fun resolveCustom(file: File): HeadphoneEqProfile {
+        val key = EqFileKey(file.canonicalPath, file.length(), file.lastModified())
+        parsedFiles[key]?.let { return it }
+        val profile = parse(file.readText())
+        if (key.size == file.length() && key.modified == file.lastModified()) parsedFiles[key] = profile
+        return profile
+    }
+
     private val preampRegex = Regex("""(?i)^\s*Preamp:\s*([+-]?\d+(?:\.\d+)?)\s*dB""")
     private val filterRegex = Regex(
         """(?i)^\s*Filter\s+\d+:\s*ON\s+(PK|LSC|LS|HSC|HS)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(\d+(?:\.\d+)?))?""",
@@ -94,7 +107,7 @@ object HeadphoneEqParser {
         )
         HeadphoneEqPreset.CUSTOM_AUTOEQ -> {
             val file = customPath?.let(::File)?.takeIf { it.isFile && it.length() in 1L..262_144L }
-            if (file != null) runCatching { parse(file.readText()) }.getOrDefault(HeadphoneEqProfile())
+            if (file != null) runCatching { resolveCustom(file) }.getOrDefault(HeadphoneEqProfile())
             else HeadphoneEqProfile()
         }
     }

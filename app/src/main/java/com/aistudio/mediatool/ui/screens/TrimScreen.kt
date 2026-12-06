@@ -54,6 +54,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
@@ -665,6 +666,12 @@ fun TrimScreen(navController: NavController) {
                                 mimeType = outputMimeType,
                                 onCommitted = { outputIsPending = false },
                             )
+                            // Pending SAF outputs are intentionally deleted on leaving
+                            // their screen. Analyze only after explicit user commit.
+                            if (!outputIsPending) OutlinedButton(
+                                onClick = { navController.navigate(Route.AudioAnalyzer.forSources(directUri)) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Phân tích kết quả đã lưu") }
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
                                 "▶ Xem/Nghe file kết quả:",
@@ -679,6 +686,8 @@ fun TrimScreen(navController: NavController) {
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             ResultFileActions(file = File(outputPath))
+                            OutlinedButton(onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(File(outputPath)))) },
+                                modifier = Modifier.fillMaxWidth()) { Text("Phân tích kết quả") }
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
                                 "▶ Xem/Nghe file kết quả:",

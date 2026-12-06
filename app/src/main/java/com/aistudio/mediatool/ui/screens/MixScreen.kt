@@ -34,6 +34,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import com.aistudio.mediatool.core.GetMultipleContentsWithMimeTypes
 import com.aistudio.mediatool.core.DocumentUtils
@@ -703,6 +704,8 @@ fun MixScreen(navController: NavController) {
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         ResultFileActions(file = File(outputPath))
+                        OutlinedButton(onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(File(outputPath)))) },
+                            modifier = Modifier.fillMaxWidth()) { Text("Phân tích bản mix") }
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(if (isMixModeVideo) "▶ Xem video hoặc Nghe file kết quả:" else "▶ Nghe file kết quả:", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
                         com.aistudio.mediatool.ui.components.VideoPlayer(uri = Uri.fromFile(File(outputPath)))

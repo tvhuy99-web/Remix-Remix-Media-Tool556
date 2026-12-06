@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.FileExportManager
 import com.aistudio.mediatool.core.GetMultipleContentsWithMimeTypes
@@ -490,6 +491,12 @@ fun JoinScreen(navController: NavController) {
                                 mimeType = outputMimeType,
                                 onCommitted = { outputIsPending = false },
                             )
+                            // Pending SAF outputs are intentionally deleted on leaving
+                            // their screen. Analyze only after explicit user commit.
+                            if (!outputIsPending) OutlinedButton(
+                                onClick = { navController.navigate(Route.AudioAnalyzer.forSources(directUri)) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Phân tích kết quả đã lưu") }
                             Spacer(modifier = Modifier.height(16.dp))
                             UnifiedAudioPlayer(
                                 sources = listOf(
@@ -505,6 +512,8 @@ fun JoinScreen(navController: NavController) {
                             Text("Nối xong! File tạm:\n$outputPath", style = MaterialTheme.typography.bodySmall)
                             Spacer(modifier = Modifier.height(8.dp))
                             ResultFileActions(file = File(outputPath))
+                            OutlinedButton(onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(File(outputPath)))) },
+                                modifier = Modifier.fillMaxWidth()) { Text("Phân tích kết quả") }
                             Spacer(modifier = Modifier.height(16.dp))
                             UnifiedAudioPlayer(
                                 sources = listOf(

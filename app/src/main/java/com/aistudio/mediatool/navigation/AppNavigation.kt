@@ -1,5 +1,8 @@
 package com.aistudio.mediatool.navigation
 
+import android.net.Uri
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import androidx.compose.runtime.Composable
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -33,14 +36,28 @@ fun AppNavigation() {
         composable(Route.Mix.path) { MixScreen(navController = navController) }
         composable(Route.Img2Vid.path) { Img2VidScreen(navController = navController) }
         composable(Route.Sub.path) { SubScreen(navController = navController) }
-        composable(Route.Stem.path) { StemScreen(onNavigateBack = { navController.popBackStack() }) }
+        composable(Route.Stem.path) {
+            StemScreen(onNavigateBack = { navController.popBackStack() },
+                onAnalyze = { navController.navigate(Route.AudioAnalyzer.forSources(it)) })
+        }
         composable(Route.VoiceCleanup.path) {
-            VoiceCleanupScreen(onNavigateBack = { navController.popBackStack() })
+            VoiceCleanupScreen(onNavigateBack = { navController.popBackStack() },
+                onAnalyze = { first, second -> navController.navigate(Route.AudioAnalyzer.forSources(first, second)) })
         }
         composable(Route.SpatialSoundstage.path) {
             SpatialSoundstageScreen(onNavigateBack = { navController.popBackStack() })
         }
-        composable(Route.AudioAnalyzer.path) { AudioAnalyzerScreen(onNavigateBack = { navController.popBackStack() }) }
+        composable(
+            Route.AudioAnalyzer.path + "?source={source}&comparison={comparison}",
+            arguments = listOf(
+                navArgument("source") { type = NavType.StringType; nullable = true; defaultValue = null },
+                navArgument("comparison") { type = NavType.StringType; nullable = true; defaultValue = null },
+            ),
+        ) { entry ->
+            AudioAnalyzerScreen(onNavigateBack = { navController.popBackStack() },
+                initialSource = entry.arguments?.getString("source")?.let(Uri::parse),
+                initialComparison = entry.arguments?.getString("comparison")?.let(Uri::parse))
+        }
         composable(Route.Other.path) { OtherScreen(navController = navController) }
         composable(Route.Settings.path) { SettingsScreen(navController = navController) }
     }

@@ -78,7 +78,7 @@ private data class PendingVoiceCleanupStart(
 )
 
 @Composable
-fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
+fun VoiceCleanupScreen(onNavigateBack: () -> Unit, onAnalyze: ((Uri, Uri?) -> Unit)? = null) {
     val context = LocalContext.current
     val viewModel: VoiceCleanupViewModel = viewModel()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
@@ -286,6 +286,15 @@ fun VoiceCleanupScreen(onNavigateBack: () -> Unit) {
                         checked = matchedComparison, onCheckedChange = { matchedComparison = it },
                         text = "Cân bằng âm lượng A/B (ước tính từ tín hiệu mono)",
                     )
+                }
+                if (onAnalyze != null) {
+                    OutlinedButton(onClick = {
+                        val cleaned = Uri.fromFile(output)
+                        if (selectedUri != null) onAnalyze(selectedUri,cleaned)
+                        else onAnalyze(cleaned,null)
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (selectedUri != null) "Phân tích và so sánh trước / sau" else "Phân tích kết quả")
+                    }
                 }
                 AudioResultContent(
                     choices = choices,

@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavController
+import com.aistudio.mediatool.navigation.Route
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.mediatool.core.SettingsManager
 import com.aistudio.mediatool.core.media.RecordingManager
@@ -328,6 +329,10 @@ fun RecordScreen(navController: NavController) {
                         Text("Tệp chưa thể phát. Hãy lưu bản gốc nếu muốn khôi phục bằng công cụ khác.")
                     }
                     ResultFileActions(file = recordedFile, saveLabel = if (isPlaybackReady) "Lưu" else "Lưu tệp gốc")
+                    if (isPlaybackReady) OutlinedButton(
+                        onClick = { navController.navigate(Route.AudioAnalyzer.forSources(Uri.fromFile(recordedFile))) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Phân tích bản ghi") }
                     OutlinedButton(
                         onClick = { RecordingManager.clearOutputFile(context) },
                         modifier = Modifier

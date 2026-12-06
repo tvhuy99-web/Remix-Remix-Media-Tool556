@@ -30,16 +30,34 @@ internal class AudioAnalysisViewModel(application: Application) : AndroidViewMod
     private val _state = MutableStateFlow(AnalysisUiState())
     val state = _state.asStateFlow()
     private var job: Job? = null
+    private var seeded = false
+
+    fun seed(first: Uri?, second: Uri?) {
+        if (seeded) return
+        seeded = true
+        if (first != null && _state.value.first == null) {
+            select(first,false)
+            second?.let { select(it,true) }
+        }
+    }
 
     fun select(uri: Uri, second: Boolean) {
         if (_state.value.busy) return
         val context = getApplication<Application>()
         DocumentUtils.persistReadPermission(context,uri)
-        val name = DocumentUtils.displayName(context,uri)
+        val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "Tệp đã chọn"
         _state.update {
-            val selected = AnalysisSelection(uri,name)
+            val selected = AnalysisSelection(uri,fallback)
             if (second) it.copy(second=selected,message=null)
             else it.copy(first=selected,second=null,message=null)
+        }
+        viewModelScope.launch {
+            val name = withContext(Dispatchers.IO) { DocumentUtils.displayName(context,uri) }
+            _state.update { state ->
+                if (second && state.second?.uri == uri) state.copy(second=state.second.copy(name=name))
+                else if (!second && state.first?.uri == uri) state.copy(first=state.first.copy(name=name))
+                else state
+            }
         }
     }
 

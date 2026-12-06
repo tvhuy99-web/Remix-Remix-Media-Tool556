@@ -51,7 +51,13 @@ private fun time(ms: Long): String {
 }
 
 @Composable
-internal fun AudioAnalyzerScreen(onNavigateBack: () -> Unit, vm: AudioAnalysisViewModel = viewModel()) {
+internal fun AudioAnalyzerScreen(
+    onNavigateBack: () -> Unit,
+    initialSource: Uri? = null,
+    initialComparison: Uri? = null,
+    vm: AudioAnalysisViewModel = viewModel(),
+) {
+    LaunchedEffect(initialSource,initialComparison) { vm.seed(initialSource,initialComparison) }
     val state by vm.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var profile by rememberSaveable { mutableIntStateOf(0) }

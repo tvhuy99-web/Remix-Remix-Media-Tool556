@@ -60,7 +60,7 @@ jobs:
           chmod +x gradlew
           for attempt in 1 2 3; do
             log="$RUNNER_TEMP/android-release-attempt-${attempt}.log"
-            if ./gradlew --no-daemon --stacktrace --build-cache testReleaseUnitTest assembleRelease 2>&1 | tee "$log"; then
+            if ./gradlew --no-daemon --stacktrace --build-cache --no-configuration-cache testReleaseUnitTest assembleRelease 2>&1 | tee "$log"; then
               exit 0
             else
               status=$?

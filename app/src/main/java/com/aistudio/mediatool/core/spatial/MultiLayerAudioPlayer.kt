@@ -567,6 +567,7 @@ class MultiLayerAudioPlayer(
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
                 val previousOutput = FloatArray(BLOCK_FRAMES * 2)
                 var drainRemaining = -1
+                var drainWaitStarted = 0L
                 var queuedFrames = 0L
                 var playedFrames = 0L
                 var headLast = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
@@ -618,6 +619,7 @@ class MultiLayerAudioPlayer(
                             audioTrack.pause()
                         }
                         _isPlaying.first { it }
+                        drainWaitStarted = 0L
                         continue
                     } else if (audioTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                         audioTrack.play()
@@ -631,6 +633,7 @@ class MultiLayerAudioPlayer(
                         activeSession.reset()
                         finishTransition()
                         drainRemaining = -1
+                        drainWaitStarted = 0L
                         resetTrackClock()
                         if (playing.get()) audioTrack.play()
                     }
@@ -650,9 +653,15 @@ class MultiLayerAudioPlayer(
                         // The AudioTrack buffer is not empty merely because the last write returned.
                         updatePlayedFrames()
                         if (playedFrames < queuedFrames) {
-                            delay(10)
-                            continue
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (drainWaitStarted == 0L) drainWaitStarted = now
+                            if (now - drainWaitStarted < 5_000L) {
+                                delay(10)
+                                continue
+                            }
+                            onInitError?.invoke("Thiết bị âm thanh không xác nhận đã phát hết bộ đệm.")
                         }
+                        drainWaitStarted = 0L
                         audioTrack.pause()
                         audioTrack.flush()
                         resetTrackClock()
@@ -703,6 +712,7 @@ class MultiLayerAudioPlayer(
                         }
                         if (transition == null && target.customSofaPath != activeSofaPath && failedSofaKey != sofaKey) {
                             preparation.request(sofaKey) {
+                                check(spatialCanOverlapSessions(context)) { "Bộ nhớ đang thấp; giữ HRTF hiện tại." }
                                 val eq = resolveEq(target)
                                 val next = RealtimeSpatialBridge.createMultiSession(SAMPLE_RATE, numObjects, BLOCK_FRAMES, target.customSofaPath)
                                 try {

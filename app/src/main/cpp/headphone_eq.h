@@ -136,26 +136,27 @@ public:
         const float* qs,
         int count
     ) {
-        const int fadeLen = std::max(1, static_cast<int>(std::max(8000.0f, sampleRate) * 0.015f));
-        if (configured_) {
-            if (fadeRemaining_ <= 0) {
-                // Start a fresh 15 ms crossfade from the settled bank.
-                prev_ = curr_;
-                fadeTotal_ = fadeLen;
-                fadeRemaining_ = fadeLen;
-            } else {
-                // Continuous slider drag: keep prev_ running smoothly and update curr_ in place.
-                fadeTotal_ = std::max(fadeTotal_, fadeLen);
-                fadeRemaining_ = std::max(fadeRemaining_, fadeLen / 2);
-            }
-            curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count, /*preserveState=*/true);
-        } else {
-            curr_.configure(sampleRate, preampDb, types, freqs, gains, qs, count, /*preserveState=*/false);
+        const int fadeLen = std::max(1, static_cast<int>(std::max(8000.0f, sampleRate) * 0.040f));
+        EqBank next{};
+        next.configure(sampleRate, preampDb, types, freqs, gains, qs, count);
+        if (!configured_) {
+            curr_ = next;
             configured_ = true;
+        } else if (fadeRemaining_ > 0) {
+            // Coalesce slider changes; never jump the current blend envelope backwards.
+            pending_ = next;
+            pendingFade_ = fadeLen;
+            hasPending_ = true;
+        } else {
+            startFade(next, fadeLen);
         }
     }
 
     void reset() {
+        if (hasPending_) {
+            curr_ = pending_;
+            hasPending_ = false;
+        }
         curr_.reset();
         prev_.reset();
         fadeRemaining_ = 0;
@@ -178,10 +179,23 @@ public:
         l = pL * (1.0f - alpha) + cL * alpha;
         r = pR * (1.0f - alpha) + cR * alpha;
         --fadeRemaining_;
+        if (fadeRemaining_ == 0 && hasPending_) {
+            hasPending_ = false;
+            startFade(pending_, pendingFade_);
+        }
     }
 
 private:
+    void startFade(const EqBank& next, int frames) {
+        prev_ = curr_;
+        curr_ = next;
+        fadeTotal_ = frames;
+        fadeRemaining_ = frames;
+    }
     bool configured_ = false;
+    bool hasPending_ = false;
+    int pendingFade_ = 0;
+    EqBank pending_{};
     int fadeTotal_ = 0;
     int fadeRemaining_ = 0;
     EqBank curr_{};

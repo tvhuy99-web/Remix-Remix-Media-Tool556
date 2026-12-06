@@ -34,6 +34,7 @@ class SpatialAudioProcessor(
         val handle: RealtimeSpatialSessionHandle,
         val config: SoundstageConfig,
         val eqKey: String,
+        val warning: String? = null,
     )
     private val preparation = SpatialPreparation<PreparedSession>("spatial-session-loader") { it.handle.close() }
     private val eqPreparation = SpatialPreparation<HeadphoneEqProfile>("spatial-eq-loader")
@@ -73,7 +74,17 @@ class SpatialAudioProcessor(
     private fun resolveEq(cfg: SoundstageConfig): HeadphoneEqProfile =
         HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb)
 
-    private fun prepareSession(cfg: SoundstageConfig, rate: Int): PreparedSession {
+    private fun prepareSession(cfg: SoundstageConfig, rate: Int, allowFallback: Boolean): PreparedSession {
+        return try {
+            prepareRequestedSession(cfg, rate)
+        } catch (error: Throwable) {
+            if (!allowFallback || error is OutOfMemoryError) throw error
+            val fallback = cfg.copy(mode = SoundstageMode.FULL_MIX, customSofaPath = null)
+            prepareRequestedSession(fallback, rate).copy(warning = (error.message ?: "Không nạp được dữ liệu 3D") + "; dùng HRTF mặc định.")
+        }
+    }
+
+    private fun prepareRequestedSession(cfg: SoundstageConfig, rate: Int): PreparedSession {
         val brir = BrirAssetStore.resolveBrirPath(appContext, cfg)
         val sofa = if (brir == null) cfg.customSofaPath else null
         if (cfg.mode == SoundstageMode.BRIR_ROOM) check(brir != null) { "Không tìm thấy dữ liệu phòng BRIR" }
@@ -307,10 +318,15 @@ class SpatialAudioProcessor(
                 appliedEqKey = prepared.eqKey
                 appliedYawDeg = desiredYawDeg
                 appliedPitchDeg = desiredPitchDeg
+                prepared.warning?.let { onInitError?.invoke(it) }
             }
         }
         if (transition == null && activeKey != key && failedKey != key) {
-            preparation.request(key) { prepareSession(target, rate) }
+            val coldStart = session == null
+            preparation.request(key) {
+                check(coldStart || spatialCanOverlapSessions(appContext)) { "Bộ nhớ đang thấp; giữ Không gian 3D hiện tại. Hãy thử lại sau khi giải phóng bộ nhớ." }
+                prepareSession(target, rate, coldStart)
+            }
         }
     }
 

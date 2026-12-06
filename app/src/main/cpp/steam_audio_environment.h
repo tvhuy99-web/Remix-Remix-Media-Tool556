@@ -16,6 +16,7 @@
 
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
+#include "propagation_delay.h"
 
 namespace mediatool_env {
 
@@ -77,6 +78,7 @@ struct QualitySettings {
     bool enableTransmission = true;
     bool enableAirAbsorption = true;
     bool enableReflections = true;
+    bool enableDoppler = false;
 };
 
 struct SourceTelemetry {
@@ -329,6 +331,7 @@ public:
             sourceSpecs_[static_cast<size_t>(i)] = spec;
 
             SourceSlot& slot = sources_[static_cast<size_t>(i)];
+            slot.propagation.configure(sampleRate_);
             slot.smoothedGain = spec.active ? spec.gain : 0.0f;
 
             IPLSourceSettings srcSettings{};
@@ -610,6 +613,7 @@ public:
             quality_.enableTransmission = q.enableTransmission;
             quality_.enableAirAbsorption = q.enableAirAbsorption;
             quality_.enableReflections = q.enableReflections;
+            quality_.enableDoppler = q.enableDoppler;
             const bool directChanged = quality_.occlusionSamples != previous.occlusionSamples ||
                 quality_.numTransmissionRays != previous.numTransmissionRays ||
                 quality_.enableOcclusion != previous.enableOcclusion ||
@@ -808,6 +812,7 @@ public:
             if (slot.directEffect) iplDirectEffectReset(slot.directEffect);
             if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
             if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
+            slot.propagation.reset();
             slot.directTail = false;
             slot.binauralTail = false;
             slot.reflectionTail = false;
@@ -941,11 +946,12 @@ public:
         std::lock_guard<std::mutex> lock(audioMutex_);
         if (index < 0 || index >= numSources_) return false;
         const auto& slot = sources_[static_cast<size_t>(index)];
-        return slot.directTail || slot.binauralTail || slot.reflectionTail ||
+        return slot.propagation.pending() || slot.directTail || slot.binauralTail || slot.reflectionTail ||
             std::fabs(slot.nearBassStateL) > kTailSilence || std::fabs(slot.nearBassStateR) > kTailSilence;
     }
 
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
+    int processingLatencyFrames() const { return limiter_.latencySamples() + kPropagationKernelLatency; }
 
     // Called only from a preparation/import worker. Keep prepared effects for the
     // lifetime of the room: never free or truncate an in-flight convolution tail.
@@ -1139,6 +1145,7 @@ private:
         IPLBinauralEffect binauralEffect = nullptr;
         IPLReflectionEffect reflectionEffect = nullptr;
         IPLSimulationOutputs latestOutputs{};
+        PropagationDelay propagation;
         float smoothedGain = 1.0f;
         float smoothedNearL = 1.0f;
         float smoothedNearR = 1.0f;
@@ -1231,6 +1238,17 @@ private:
                 hasInput = hasInput || sample != 0.0f;
             }
             slot.smoothedGain = targetGain == 0.0f && g < 1e-7f ? 0.0f : g;
+            // Common direct-arrival time. Reflection IRs from this SDK are
+            // relative to direct arrival (not absolute path delay).
+            const float pdx = spec.x-renderedListener_.x;
+            const float pdy = spec.y-renderedListener_.y;
+            const float pdz = spec.z-renderedListener_.z;
+            const double distanceM = std::sqrt(pdx*pdx+pdy*pdy+pdz*pdz);
+            if (hasInput || slot.propagation.pending()) {
+                hasInput = slot.propagation.process(monoDst, frameSize_, distanceM,
+                    qSnap.enableDoppler, propagationTable_);
+            }
+            sourceTailPending = sourceTailPending || slot.propagation.pending();
             const bool nearPending = std::fabs(slot.nearBassStateL) > kTailSilence ||
                                      std::fabs(slot.nearBassStateR) > kTailSilence;
             if (!hasInput && !slot.directTail && !slot.binauralTail &&
@@ -1796,6 +1814,7 @@ private:
     IPLAudioBuffer ambiMixBuf_{};
     IPLAudioBuffer reflStereoBuf_{};
 
+    PropagationSincTable propagationTable_;
     std::vector<SourceSlot> sources_;
     std::vector<SourceSpec> sourceSpecs_;
     std::vector<SourceSpec> renderSpecs_; // allocated once, render thread only

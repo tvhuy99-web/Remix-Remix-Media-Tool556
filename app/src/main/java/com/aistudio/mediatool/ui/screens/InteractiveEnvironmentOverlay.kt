@@ -134,6 +134,7 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     HEAD_TRACKING("Xoay theo điện thoại"),
     RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
     LIVE_QUALITY("Chất lượng âm thanh"),
+    DOPPLER("Đổi cao độ khi di chuyển"),
 }
 
 private enum class SaveMenuOption(val labelVi: String) {
@@ -715,6 +716,7 @@ fun InteractiveEnvironmentOverlay(
             }
         EnvironmentSettingItem.RECENTER_HEAD_TRACKING ->
             if (headTrackingEnabled) "Căn giữa lại góc xoay: Sẵn sàng" else "Căn giữa lại góc xoay: Cần bật xoay theo điện thoại"
+        EnvironmentSettingItem.DOPPLER -> "Đổi cao độ khi di chuyển: " + if (liveSimOptions.enableDoppler) "Bật" else "Tắt"
         EnvironmentSettingItem.LIVE_QUALITY -> "Chất lượng âm thanh: " + when (liveSimOptions.qualityTier) {
             EnvironmentQualityTier.MOBILE_BALANCED -> "Cân bằng"
             EnvironmentQualityTier.HIGH_FIDELITY -> "Chi tiết cao"
@@ -783,6 +785,14 @@ fun InteractiveEnvironmentOverlay(
                     sfx.playTurnTick()
                     speak("Đã căn giữa lại góc xoay.")
                 }
+            }
+            EnvironmentSettingItem.DOPPLER -> {
+                val next = liveSimOptions.copy(enableDoppler = !liveSimOptions.enableDoppler)
+                player.updateSimulationOptions(next)
+                liveSimOptions = next
+                vibrate(25L, 140)
+                sfx.playAdjustTick(next.enableDoppler)
+                speak(describeEnvSetting(item))
             }
             EnvironmentSettingItem.LIVE_QUALITY -> {
                 if (isLoadingDevice) {
@@ -1314,7 +1324,8 @@ fun InteractiveEnvironmentOverlay(
                 if (currentItem == EnvironmentSettingItem.MOVEMENT_MODE ||
                     currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.RECENTER_HEAD_TRACKING ||
-                    currentItem == EnvironmentSettingItem.LIVE_QUALITY
+                    currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
+                    currentItem == EnvironmentSettingItem.DOPPLER
                 ) {
                     handleEnvSettingAdjust(currentItem, isUp = true)
                 } else {

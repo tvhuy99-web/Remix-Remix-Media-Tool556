@@ -126,6 +126,7 @@ class SteamAudioEnvironmentBridge private constructor(
                 enableAirAbsorption = options.enableAirAbsorption,
                 enableReflections = options.enableReflections,
                 fullConvolution = q.fullConvolution,
+                enableDoppler = options.enableDoppler,
             )
     }
 
@@ -302,6 +303,13 @@ class SteamAudioEnvironmentBridge private constructor(
     private external fun nativeHasPendingTail(handle: Long): Boolean
     private external fun nativeHasSourceTail(handle: Long, index: Int): Boolean
     private external fun nativeLimiterLatencyFrames(handle: Long): Int
+    private external fun nativeProcessingLatencyFrames(handle: Long): Int
+
+    /** Remove only fixed DSP latency from export, never the physical distance delay. */
+    fun processingLatencyFrames(): Int = lifetime.read {
+        val h = handleRef.get()
+        if (h == 0L) 0 else nativeProcessingLatencyFrames(h)
+    }
 
     private external fun nativeReadSimulationStats(handle: Long, output: LongArray): Boolean
 
@@ -371,6 +379,7 @@ class SteamAudioEnvironmentBridge private constructor(
         enableAirAbsorption: Boolean,
         enableReflections: Boolean,
         fullConvolution: Boolean,
+        enableDoppler: Boolean,
     ): Boolean
 
     private external fun nativeIsFullConvolution(handle: Long): Boolean

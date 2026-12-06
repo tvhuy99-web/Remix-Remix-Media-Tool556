@@ -312,6 +312,8 @@ data class EnvironmentSimulationOptions(
     val enableTransmission: Boolean = true,
     val enableAirAbsorption: Boolean = true,
     val enableReflections: Boolean = true,
+    // Physical time-of-flight is always active; optional pitch change on motion.
+    val enableDoppler: Boolean = false,
 )
 
 /**

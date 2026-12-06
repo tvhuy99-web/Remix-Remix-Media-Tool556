@@ -129,7 +129,7 @@ object EnvironmentAudioExporter {
                 currentCoroutineContext().ensureActive()
 
                 // Query actual native latency, and drain the SDK's real effect state.
-                val latencyFrames = bridge.limiterLatencyFrames().toLong()
+                val latencyFrames = bridge.processingLatencyFrames().toLong()
                 val tailLimit = maxFrames + SAMPLE_RATE.toLong() * MAX_TAIL_SECONDS
                 var skipped = 0L
                 var writtenFrames = 0L

@@ -69,7 +69,7 @@ jobs:
           "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk
 
       - name: Lint and unit tests
-        run: ./gradlew lintDebug testDebugUnitTest --stacktrace --build-cache
+        run: ./gradlew lintDebug testDebugUnitTest --stacktrace --build-cache --no-configuration-cache
 
       - name: Upload app-debug APK
         continue-on-error: true

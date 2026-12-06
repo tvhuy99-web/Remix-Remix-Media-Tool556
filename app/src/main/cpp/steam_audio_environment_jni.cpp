@@ -113,6 +113,12 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     return session ? session->engine.limiterLatencyFrames() : 0;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeProcessingLatencyFrames(JNIEnv*, jobject, jlong handle) {
+    auto* session = fromHandle(handle);
+    return session ? session->engine.processingLatencyFrames() : 0;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadSimulationStats(
     JNIEnv* env, jobject, jlong handle, jlongArray output
@@ -280,7 +286,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jboolean enableTransmission,
     jboolean enableAirAbsorption,
     jboolean enableReflections,
-    jboolean fullConvolution
+    jboolean fullConvolution,
+    jboolean enableDoppler
 ) {
     auto* session = fromHandle(handle);
     if (!session) return JNI_FALSE;
@@ -299,6 +306,7 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     q.enableTransmission = (enableTransmission == JNI_TRUE);
     q.enableAirAbsorption = (enableAirAbsorption == JNI_TRUE);
     q.enableReflections = (enableReflections == JNI_TRUE);
+    q.enableDoppler = (enableDoppler == JNI_TRUE);
     return session->engine.setQualitySettings(q, fullConvolution == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 

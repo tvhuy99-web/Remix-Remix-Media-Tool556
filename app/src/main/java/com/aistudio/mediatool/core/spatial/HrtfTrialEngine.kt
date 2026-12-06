@@ -72,6 +72,20 @@ internal class HrtfTrialEngine(context: Context) {
             Clip(spec, matched[0].copyOf(length)) to Clip(spec, matched[1].copyOf(length))
         }
 
+    /**
+     * Render the same direction/seed for every candidate, then match the whole
+     * group to a common level and duration. Only one native HRTF is live at once.
+     * Keep at most nine bounded clips; nothing is written to disk.
+     */
+    suspend fun prepareGroup(candidateIds: List<String?>, spec: HrtfTrialSpec): List<Clip> =
+        withContext(Dispatchers.IO) {
+            require(candidateIds.size in 2..9 && candidateIds.distinct().size == candidateIds.size)
+            val raw = candidateIds.map { renderRaw(it, listOf(spec)).single() }
+            val matched = HrtfTrialSignals.matchLevels(raw)
+            val length = matched.maxOf { it.size }
+            matched.map { Clip(spec, if (it.size == length) it else it.copyOf(length)) }
+        }
+
     private suspend fun renderRaw(candidateId: String?, specs: List<HrtfTrialSpec>): List<FloatArray> {
         // Verify before taking the offline lease: revalidation can itself acquire it.
         val file = candidateId?.let { File(library.verifyForUse(it).path) }

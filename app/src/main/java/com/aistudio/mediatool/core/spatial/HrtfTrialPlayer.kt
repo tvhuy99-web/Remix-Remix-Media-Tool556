@@ -40,18 +40,34 @@ internal class HrtfTrialPlayer(context: Context) {
         }
     }
 
-    suspend fun play(stereo: FloatArray) = withContext(Dispatchers.IO) {
+    /** Process-local identity; do not persist device IDs as headphone profiles. */
+    data class RouteSnapshot(val id: Int, val type: Int, val mediaVolume: Int)
+
+    private fun route(manager: AudioManager): Pair<AudioDeviceInfo, RouteSnapshot> {
+        val headphones = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isHeadphone)
+        require(headphones.size == 1) {
+            "Hãy kết nối đúng một tai nghe stereo để kiểm tra."
+        }
+        val device = headphones.single()
+        return device to RouteSnapshot(device.id, device.type, manager.getStreamVolume(AudioManager.STREAM_MUSIC))
+    }
+
+    suspend fun captureRoute(): RouteSnapshot = withContext(Dispatchers.IO) {
+        val manager = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        route(manager).second
+    }
+
+    suspend fun play(stereo: FloatArray, expectedRoute: RouteSnapshot? = null) = withContext(Dispatchers.IO) {
         playbackMutex.withLock {
             require(stereo.size in 2..(HrtfTrialSignals.SAMPLE_RATE * 8) && stereo.size % 2 == 0)
             require(stereo.all { it.isFinite() && kotlin.math.abs(it) <= HrtfTrialSignals.peakLimit + 1e-6 }) {
                 "Âm thử vượt giới hạn biên độ."
             }
             val manager = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val headphones = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isHeadphone)
-            require(headphones.size == 1) {
-                "Hãy kết nối đúng một tai nghe stereo (có dây, USB headset hoặc Bluetooth) để kiểm tra."
+            val (target, initialRoute) = route(manager)
+            check(expectedRoute == null || expectedRoute == initialRoute) {
+                "Tai nghe hoặc âm lượng đã thay đổi. Hãy khởi động lại hiệu chuẩn."
             }
-            val target = headphones.single()
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -105,11 +121,19 @@ internal class HrtfTrialPlayer(context: Context) {
                     coroutine.ensureActive()
                     check(!focusLost.get()) { "Bài nghe bị gián đoạn hoặc tai nghe đã ngắt." }
                 }
-                fun checkRoute() {
+                var lastVolumeCheck = 0L
+                fun checkRoute(forceVolume: Boolean = false) {
                     checkFocus()
-                    val route = output.routedDevice
-                    check(route != null && route.id == target.id && isHeadphone(route)) {
+                    val actual = output.routedDevice
+                    check(actual != null && actual.id == target.id && isHeadphone(actual)) {
                         "Đường phát đã thay đổi. Bài nghe bị dừng."
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (expectedRoute != null && (forceVolume || now - lastVolumeCheck >= 100L)) {
+                        check(manager.getStreamVolume(AudioManager.STREAM_MUSIC) == expectedRoute.mediaVolume) {
+                            "Âm lượng thay đổi trong bài nghe. Hãy khởi động lại hiệu chuẩn."
+                        }
+                        lastVolumeCheck = now
                     }
                 }
                 // Start with silence only, verify the actual (not merely preferred)
@@ -169,7 +193,7 @@ internal class HrtfTrialPlayer(context: Context) {
                     check(SystemClock.elapsedRealtime() < deadline) { "Không xác nhận được âm thử đã phát hết." }
                     delay(5)
                 }
-                checkRoute()
+                checkRoute(forceVolume = true)
             } finally {
                 track?.let {
                     runCatching { it.pause() }

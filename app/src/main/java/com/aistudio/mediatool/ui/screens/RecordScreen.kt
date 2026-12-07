@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -52,10 +53,10 @@ import androidx.navigation.NavController
 import com.aistudio.mediatool.navigation.Route
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.mediatool.core.SettingsManager
+import com.aistudio.mediatool.core.media.AudioOutputFormat
 import com.aistudio.mediatool.core.media.RecordingManager
 import com.aistudio.mediatool.core.media.RecordingProfile
 import com.aistudio.mediatool.core.media.WavRecorder
-import com.aistudio.mediatool.ui.components.CompactDropdown
 import androidx.compose.material3.LinearProgressIndicator
 import com.aistudio.mediatool.ui.components.ResultFileActions
 import com.aistudio.mediatool.ui.components.ToolScaffold
@@ -79,10 +80,15 @@ fun RecordScreen(navController: NavController) {
     var selectedSource by rememberSaveable { mutableIntStateOf(SOURCE_MICROPHONE) }
     val recordPrefs = remember { context.applicationContext.getSharedPreferences("record_prefs", Context.MODE_PRIVATE) }
     var includeUnknownUsage by remember { mutableStateOf(recordPrefs.getBoolean("internal_include_unknown_usage", false)) }
-    var microphoneProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.AAC.ordinal) }
-    var internalProfile by rememberSaveable { mutableIntStateOf(RecordingProfile.WAV16.ordinal) }
-    val options = if (selectedSource == SOURCE_INTERNAL) RecordingProfile.entries.drop(1) else RecordingProfile.entries
-    val profile = RecordingProfile.entries.getOrElse(if (selectedSource == SOURCE_INTERNAL) internalProfile else microphoneProfile) { RecordingProfile.WAV16 }
+    val profile = when (SettingsManager.getAudioOutputFormat(context)) {
+        AudioOutputFormat.M4A, AudioOutputFormat.MP3 ->
+            if (selectedSource == SOURCE_INTERNAL) RecordingProfile.WAV16 else RecordingProfile.AAC
+        AudioOutputFormat.WAV16 -> RecordingProfile.WAV16
+        AudioOutputFormat.WAV24 -> RecordingProfile.WAV24
+        AudioOutputFormat.WAV_FLOAT32 -> RecordingProfile.WAV_FLOAT32
+        AudioOutputFormat.FLAC16, AudioOutputFormat.FLAC_AUTO -> RecordingProfile.FLAC16
+        AudioOutputFormat.FLAC24 -> RecordingProfile.FLAC24
+    }
     val signal by WavRecorder.signal.collectAsStateWithLifecycle()
     val activeProfile by RecordingManager.recordingProfile.collectAsStateWithLifecycle()
     val activeInternal by RecordingManager.recordingInternal.collectAsStateWithLifecycle()
@@ -186,20 +192,7 @@ fun RecordScreen(navController: NavController) {
                         modifier = Modifier.padding(bottom = 12.dp),
                     )
                 }
-                CompactDropdown(
-                    label = "Định dạng ghi âm",
-                    values = options.map { it.label },
-                    selectedIndex = options.indexOf(profile).coerceAtLeast(0),
-                    onSelected = { index ->
-                        if (selectedSource == SOURCE_INTERNAL) internalProfile = options[index].ordinal
-                        else microphoneProfile = options[index].ordinal
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (profile != RecordingProfile.AAC) Text(
-                    "Thu PCM trực tiếp; 24-bit/float32 không đồng nghĩa phần cứng có độ phân giải 24/32-bit. FLAC được nén và kiểm chứng sau khi dừng.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+
             }
 
             Text(
@@ -278,7 +271,18 @@ fun RecordScreen(navController: NavController) {
             if (isRecording) {
                 if (displayProfile != RecordingProfile.AAC && !isPaused) {
                     signal?.let { level ->
-                        Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                        val channelSummary = level.peakDbfs.mapIndexed { channel, peak ->
+                            val name = if (level.peakDbfs.size == 1) "Mono" else if (channel == 0) "L" else "R"
+                            "$name, Peak ${"%.1f".format(java.util.Locale.US, peak)} dBFS, RMS ${"%.1f".format(java.util.Locale.US, level.rmsDbfs[channel])} dBFS"
+                        }.joinToString(". ")
+                        val remainingSummary = level.remainingSeconds?.let { ". Còn lại ${it / 60} phút ${it % 60} giây" }.orEmpty()
+                        val signalSummary = "${level.captureSource}. $channelSummary. Mẫu chạm toàn thang: ${level.fullScaleSamples}$remainingSummary."
+                        Card(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                                .clearAndSetSemantics { contentDescription = signalSummary },
+                        ) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(level.captureSource, style = MaterialTheme.typography.bodySmall)
                                 level.peakDbfs.forEachIndexed { channel, peak ->
@@ -293,8 +297,6 @@ fun RecordScreen(navController: NavController) {
                             }
                         }
                     }
-                } else if (displayProfile == RecordingProfile.AAC) {
-                    Text("Đồng hồ Peak/RMS đầy đủ có trong chế độ PCM lossless.", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(
                     modifier = Modifier

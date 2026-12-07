@@ -7,6 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SoundstageConfigTest {
+    @Test fun discreteSurroundUsesFullBandByDefaultWithoutChangingStereoOrBrir() {
+        val cfg = SoundstageConfig(preserveBass = true)
+        assertTrue(cfg.effectivePreserveBass())
+        assertFalse(cfg.effectivePreserveBass(true))
+        assertTrue(cfg.copy(surroundPreserveBass = true).effectivePreserveBass(true))
+        assertTrue(cfg.copy(mode = SoundstageMode.BRIR_ROOM).effectivePreserveBass(true))
+        assertTrue(cfg.copy(mode = SoundstageMode.MULTI_LAYER).effectivePreserveBass(true))
+    }
+
     @Test fun brirFullBandChoiceIsIndependentOfOtherModes() {
         val legacy = SoundstageConfig(mode = SoundstageMode.BRIR_ROOM, preserveBass = true)
         assertTrue(legacy.effectivePreserveBass())

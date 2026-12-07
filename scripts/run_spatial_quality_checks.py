@@ -23,6 +23,7 @@ CLASSES = {
     "UltraConvolutionIntegrationTest": 4,
     "EnvironmentPropagationTest": 3,
     "SpatialQualityRegressionTest": 14,
+    "DiscreteSurroundHrtfTest": 4,
     "EnvironmentRenderBudgetTest": 1,
     "EnvironmentRealtimeOutputTest": 2,
     "EnvironmentDryParityTest": 3,

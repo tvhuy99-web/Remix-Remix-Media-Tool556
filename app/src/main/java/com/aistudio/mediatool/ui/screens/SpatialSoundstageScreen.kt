@@ -150,6 +150,7 @@ fun SpatialSoundstageScreen(
     val config by vm.config.collectAsStateWithLifecycle()
     val multiPlaying by multiPlayer.isPlaying.collectAsStateWithLifecycle()
     val singleHrtfStatus by vm.spatialProcessor.hrtfStatus.collectAsStateWithLifecycle()
+    val sourceChannelMask by vm.spatialProcessor.sourceChannelMask.collectAsStateWithLifecycle()
     val multiHrtfStatus by multiPlayer.hrtfStatus.collectAsStateWithLifecycle()
     val multiDurMs by multiPlayer.durationMs.collectAsStateWithLifecycle()
     val exoPlaying by vm.exoPlaying.collectAsStateWithLifecycle()
@@ -208,6 +209,7 @@ fun SpatialSoundstageScreen(
     val isSpeakerReady = isSpeakerRoomMode && speakerSlots.isNotEmpty() && !isLoadingSpeakers && !isSeparating
     val useMultiPlayer = isMultiReady || isSpeakerReady
     val isBrirActive = config.mode == SoundstageMode.BRIR_ROOM
+    val discreteSurround = config.mode == SoundstageMode.FULL_MIX && sourceUri != null && sourceChannelMask != 0
     val isEnvironmentMode = config.mode == SoundstageMode.ENVIRONMENT_3D
     var activeEnvironmentPreset by remember { mutableStateOf<SavedEnvironmentPreset?>(null) }
 
@@ -285,6 +287,8 @@ fun SpatialSoundstageScreen(
             if (layoutError != null) {
                 player.stop()
                 player.clearMediaItems()
+                vm.spatialProcessor.setSourceChannelMask(0)
+                vm.lastPreparedUriText = null
                 Toast.makeText(context, layoutError.message ?: "Không xác minh được sơ đồ kênh âm thanh.", Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
             }
@@ -959,9 +963,12 @@ fun SpatialSoundstageScreen(
 
                     if (!isEnvironmentMode) {
                         if (!isBrirActive) AccessibleSwitchRow(
-                            checked = config.preserveBass,
-                            onCheckedChange = { updateConfig(config.copy(preserveBass = it)) },
-                            label = "Giữ Bass gốc",
+                            checked = if (discreteSurround) config.surroundPreserveBass else config.preserveBass,
+                            onCheckedChange = {
+                                updateConfig(if (discreteSurround) config.copy(surroundPreserveBass = it)
+                                    else config.copy(preserveBass = it))
+                            },
+                            label = if (discreteSurround) "Giữ bass gốc (đa kênh)" else "Giữ Bass gốc",
                         )
 
                         if (!isSpeakerRoomMode) {
@@ -1419,7 +1426,17 @@ fun SpatialSoundstageScreen(
                         }
                     }
                 } else if (!isBrirActive && !isEnvironmentMode) {
-                    AccessibleValueSlider(
+                    if (discreteSurround) {
+                        val layoutLabel = when(sourceChannelMask) {
+                            0xFC -> "5.1 Back"
+                            0x183C -> "5.1 Side"
+                            0x18FC -> "7.1"
+                            else -> "Đa kênh"
+                        }
+                        val speakers = if (sourceChannelMask == 0x18FC) 7 else 5
+                        Text("Nguồn $layoutLabel: $speakers loa ảo HRTF độc lập và 1 kênh âm trầm LFE. Độ rộng giữ theo bố cục loa.",
+                            style = MaterialTheme.typography.bodySmall)
+                    } else AccessibleValueSlider(
                         label = "Độ rộng",
                         valueDescription = "${config.widthPercent.roundToInt()}%",
                         value = config.widthPercent,

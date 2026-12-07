@@ -123,7 +123,7 @@ object RealtimeSpatialBridge {
             distanceM = v.distanceM,
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
-            preserveBass = v.effectivePreserveBass(),
+            preserveBass = v.effectivePreserveBass(inputChannels > 2 && brirPath.isNullOrEmpty()),
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -230,7 +230,7 @@ object RealtimeSpatialBridge {
         }
     }
 
-    internal fun updateParams(handle: Long, config: SoundstageConfig) {
+    internal fun updateParams(handle: Long, config: SoundstageConfig, discreteSurround: Boolean = false) {
         val v = config.normalized()
         nativeUpdateParams(
             handle = handle,
@@ -241,7 +241,7 @@ object RealtimeSpatialBridge {
             distanceM = v.distanceM,
             roomPreset = v.roomPreset.ordinal,
             roomWet = v.roomWet,
-            preserveBass = v.effectivePreserveBass(),
+            preserveBass = v.effectivePreserveBass(discreteSurround),
             sourceRadiusM = v.sourceRadiusM,
             reverbDecayScale = v.reverbDecayScale,
             reverbBrightness = v.reverbBrightness,
@@ -379,7 +379,7 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long, pri
 
     fun updateParams(config: SoundstageConfig) = rwLock.read {
         val ptr = handle.get()
-        if (ptr != 0L) RealtimeSpatialBridge.updateParams(ptr, config)
+        if (ptr != 0L) RealtimeSpatialBridge.updateParams(ptr, config, (expectedChannels ?: 0) > 2)
     }
 
     fun updateListenerOrientation(yawDeg: Float, pitchDeg: Float) = rwLock.read {
@@ -398,6 +398,7 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long, pri
         if (ptr != 0L) {
             RealtimeSpatialBridge.processInterleaved(ptr, input, output, numFrames, inputChannels)
         } else if (numFrames > 0) {
+            check((expectedChannels ?: 0) <= 2) { "Phiên HRTF đa kênh đã đóng." }
             if (inputChannels <= 2) {
                 input.copyInto(output, 0, 0, numFrames * 2)
             } else {

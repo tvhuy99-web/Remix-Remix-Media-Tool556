@@ -83,6 +83,7 @@ internal class SpatialFloatAudioSink(
             !Util.isEncodingLinearPcm(inputFormat.pcmEncoding) ||
             inputFormat.channelCount <= 0 || inputFormat.encoderDelay < 0 || inputFormat.encoderPadding < 0 ||
             outputChannels?.any { it !in 0 until inputFormat.channelCount } == true ||
+            (mappedCount > 2 && outputChannels?.withIndex()?.any { it.index != it.value } == true) ||
             downstream.getFormatSupport(outputFormat(inputFormat)) != AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
             throw AudioSink.ConfigurationException("Unsupported Float32 spatial input", inputFormat)
         }

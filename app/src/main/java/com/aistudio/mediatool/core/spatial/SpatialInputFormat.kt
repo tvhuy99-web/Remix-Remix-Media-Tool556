@@ -24,7 +24,7 @@ internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int, v
                 else -> error("Sơ đồ kênh không hợp lệ")
             }
             val map = (0 until channels).joinToString("|") { "c$it=c$it" }
-            append("-af \"pan=$layout|$map\" ")
+            append("-af \"pan=$layout|$map\" -channel_layout \"$layout\" ")
         }
         append("-ac $engineChannels -ar $sampleRate")
     }
@@ -33,6 +33,12 @@ internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int, v
         // Android position masks: FL/FR/FC/LFE/BL/BR = 0xFC,
         // FL/FR/FC/LFE/SL/SR = 0x183C; 7.1 = both pairs.
         // The renderer expects the Android ascending-position order.
+        fun channelsForMask(mask: Int): Int? = when(mask) {
+            0xFC, 0x183C -> 6
+            0x18FC -> 8
+            else -> null
+        }
+
         fun requireKnownLayout(channels: Int, mask: Int?) {
             if (channels == 6) require(mask == 0xFC || mask == 0x183C) {
                 "Không xác định được sơ đồ 5.1 (Side/Back); hãy chuyển nguồn sang sơ đồ kênh chuẩn."

@@ -32,6 +32,17 @@ class SpatialInputFormatTest {
         }
     }
 
+    @Test fun surroundDecodeUsesExplicitIdentityMappingAndLayout() {
+        val cases = listOf(Triple(0xFC,6,"5.1"),Triple(0x183C,6,"5.1(side)"),Triple(0x18FC,8,"7.1"))
+        for ((mask,count,layout) in cases) {
+            val map = (0 until count).joinToString("|") { "c$it=c$it" }
+            assertEquals(count, SpatialInputFormat.channelsForMask(mask))
+            assertEquals("-af \"pan=$layout|$map\" -channel_layout \"$layout\" -ac $count -ar 96000",
+                SpatialInputFormat(96000,count,mask).ffmpegDecodeArgs())
+        }
+        assertNull(SpatialInputFormat.channelsForMask(0))
+    }
+
     @Test fun unsupportedFormatIsRejected() {
         for (channels in listOf(0, 3, 4, 5, 7, 9)) {
             assertFalse(SpatialInputFormat.supports(channels, 48_000))

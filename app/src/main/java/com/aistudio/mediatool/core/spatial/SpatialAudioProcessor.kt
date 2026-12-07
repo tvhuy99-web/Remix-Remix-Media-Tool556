@@ -57,10 +57,11 @@ class SpatialAudioProcessor(
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
     private var pendingInput = FloatArray(blockFrames * 2)
     private var bufferedChannels = 2
-    @Volatile private var requestedChannelMask = 0
+    private val _sourceChannelMask = MutableStateFlow(0)
+    internal val sourceChannelMask = _sourceChannelMask.asStateFlow()
     private var activeInputMask = 0
 
-    internal fun setSourceChannelMask(mask: Int) { requestedChannelMask = mask }
+    internal fun setSourceChannelMask(mask: Int) { _sourceChannelMask.value = mask }
     private val blockOutput = FloatArray(blockFrames * 2)
     private val previousOutput = FloatArray(blockFrames * 2)
     private var pendingFrames = 0
@@ -185,7 +186,11 @@ class SpatialAudioProcessor(
         // Apply format-specific buffer changes only when BaseAudioProcessor activates it.
         isPcmFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         bufferedChannels = if (inputAudioFormat.channelCount == 1) 2 else inputAudioFormat.channelCount.coerceAtLeast(2)
-        activeInputMask = if (bufferedChannels > 2) requestedChannelMask else 0
+        val declared = _sourceChannelMask.value
+        require(SpatialInputFormat.channelsForMask(declared)?.let { it == bufferedChannels } ?: (bufferedChannels <= 2)) {
+            "Bộ giải mã không giữ nguyên số kênh surround đã xác minh."
+        }
+        activeInputMask = if (bufferedChannels > 2) declared else 0
         SpatialInputFormat.requireKnownLayout(bufferedChannels, activeInputMask)
         if (pendingInput.size != blockFrames * bufferedChannels) {
             pendingInput = FloatArray(blockFrames * bufferedChannels)

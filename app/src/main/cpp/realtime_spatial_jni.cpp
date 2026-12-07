@@ -1073,7 +1073,9 @@ public:
             alBufferCallbackSOFT(buffers_[i], AL_FORMAT_MONO_FLOAT32, sampleRate_,
                 &mediatool_openal::MonoRingBuffer::alCallback, &rings_[i]);
             alSourcei(sources_[i], AL_BUFFER, static_cast<ALint>(buffers_[i]));
-            alSourcei(sources_[i], AL_SOURCE_RELATIVE, AL_TRUE);
+            // Surround speakers are room-fixed: listener rotation must rotate the
+            // perceived bed, not move the sources with the listener.
+            alSourcei(sources_[i], AL_SOURCE_RELATIVE, sourceCount_ > 2 ? AL_FALSE : AL_TRUE);
             alSourcei(sources_[i], AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
             alSourcei(sources_[i], AL_SOURCE_SPATIALIZE_SOFT, AL_TRUE);
             alSourcef(sources_[i], AL_GAIN, 0.78f);
@@ -1081,6 +1083,11 @@ public:
             alSourcef(sources_[i], AL_MAX_DISTANCE, 12.0f);
             alSourcef(sources_[i], AL_ROLLOFF_FACTOR, 0.85f);
             alSourcef(sources_[i], AL_AIR_ABSORPTION_FACTOR, 1.5f);
+        }
+
+        if (sourceCount_ > 2 && alGetError() != AL_NO_ERROR) {
+            errorOut = "Could not bind all independent surround sources";
+            return false;
         }
 
         // EFX EAX Reverb slot + optional secondary spatial FX slot + rear-head direct filters.
@@ -1206,7 +1213,6 @@ public:
 
         applyOpenAlParamsLocked();
         alSourcePlayv(sourceCount_, sources_);
-
         initialized_ = true;
         updateHasTailCacheLocked();
         return true;
@@ -1442,7 +1448,11 @@ public:
     int frameSize() const { return frameSize_; }
     int limiterLatencyFrames() const { return limiter_.latencySamples(); }
     int directLatencyFrames() const { return dryDelayL_.delaySamples(); }
-    int hrtfTailFrames() const { return sofaBank_.tailFrames(); }
+    int hrtfTailFrames() const {
+        // Preserve the decaying 120 Hz LFE / LR4 state at audio EOF even at
+        // high sample rates, where a single 512-frame block is too short.
+        return std::max(sofaBank_.tailFrames(), sourceCount_ > 2 ? sampleRate_ * 6 / 100 : 0);
+    }
     int latencyFrames() const { return limiterLatencyFrames() + directLatencyFrames(); }
     int drainFrames() {
         std::lock_guard<std::mutex> lock(audioMutex_);

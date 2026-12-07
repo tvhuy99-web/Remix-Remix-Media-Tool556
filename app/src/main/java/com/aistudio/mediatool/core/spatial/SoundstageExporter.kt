@@ -172,6 +172,7 @@ class SoundstageExporter(
                         config = config,
                         brirPath = brirPath,
                         inputChannels = decodeChannels,
+                        channelMask = sourceFormat.channelMask ?: 0,
                         sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo || fullBrir != null,
@@ -434,6 +435,7 @@ class SoundstageExporter(
                     return SpatialInputFormat(
                         sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
                         channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                        channelMask = if (fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > 2 && fmt.containsKey(MediaFormat.KEY_CHANNEL_MASK)) fmt.getInteger(MediaFormat.KEY_CHANNEL_MASK) else null,
                     )
                 }
             }

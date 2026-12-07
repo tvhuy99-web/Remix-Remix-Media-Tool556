@@ -57,6 +57,10 @@ class SpatialAudioProcessor(
     private val blockFrames = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
     private var pendingInput = FloatArray(blockFrames * 2)
     private var bufferedChannels = 2
+    @Volatile private var requestedChannelMask = 0
+    private var activeInputMask = 0
+
+    internal fun setSourceChannelMask(mask: Int) { requestedChannelMask = mask }
     private val blockOutput = FloatArray(blockFrames * 2)
     private val previousOutput = FloatArray(blockFrames * 2)
     private var pendingFrames = 0
@@ -74,7 +78,7 @@ class SpatialAudioProcessor(
         if (cfg.mode == SoundstageMode.BRIR_ROOM) {
             "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}"
         } else {
-            "$rate|SOFA|${cfg.customSofaPath}"
+            "$rate|SOFA|${cfg.customSofaPath}|$activeInputMask"
         }
 
     private fun eqKey(cfg: SoundstageConfig): String =
@@ -83,24 +87,24 @@ class SpatialAudioProcessor(
     private fun resolveEq(cfg: SoundstageConfig): HeadphoneEqProfile =
         HeadphoneEqParser.resolveWithTone(cfg.headphoneEqPreset, cfg.customEqPath, cfg.bassBoostDb, cfg.trebleBoostDb)
 
-    private fun prepareSession(cfg: SoundstageConfig, rate: Int, allowFallback: Boolean): PreparedSession {
+    private fun prepareSession(cfg: SoundstageConfig, rate: Int, allowFallback: Boolean, channelMask: Int): PreparedSession {
         return try {
-            prepareRequestedSession(cfg, rate)
+            prepareRequestedSession(cfg, rate, channelMask)
         } catch (error: Throwable) {
             if (!allowFallback || error is OutOfMemoryError ||
                 cfg.customSofaPath != null || cfg.mode == SoundstageMode.BRIR_ROOM) throw error
             val fallback = cfg.copy(mode = SoundstageMode.FULL_MIX, customSofaPath = null)
-            prepareRequestedSession(fallback, rate).copy(warning = (error.message ?: "Không nạp được dữ liệu 3D") + "; dùng HRTF mặc định.")
+            prepareRequestedSession(fallback, rate, channelMask).copy(warning = (error.message ?: "Không nạp được dữ liệu 3D") + "; dùng HRTF mặc định.")
         }
     }
 
-    private fun prepareRequestedSession(cfg: SoundstageConfig, rate: Int): PreparedSession {
+    private fun prepareRequestedSession(cfg: SoundstageConfig, rate: Int, channelMask: Int): PreparedSession {
         val brir = BrirAssetStore.resolveBrirPath(appContext, cfg)
         val sofa = if (brir == null) cfg.customSofaPath else null
         if (cfg.mode == SoundstageMode.BRIR_ROOM) check(brir != null) { "Không tìm thấy dữ liệu phòng BRIR" }
         val eq = resolveEq(cfg)
         if (brir != null) BrirRoomStore.readWavInfo(File(brir)).requireAdmission(appContext, rate, blockFrames)
-        val created = RealtimeSpatialBridge.createSession(rate, blockFrames, brir, sofa)
+        val created = RealtimeSpatialBridge.createSession(rate, blockFrames, brir, sofa, channelMask)
         try {
             check(brir == null || created.isBrirLoaded()) { "Không thể nạp tệp phòng BRIR" }
             check(sofa == null || created.isSofaLoaded()) { "Không thể nạp tệp HRTF (.sofa)" }
@@ -181,6 +185,8 @@ class SpatialAudioProcessor(
         // Apply format-specific buffer changes only when BaseAudioProcessor activates it.
         isPcmFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         bufferedChannels = if (inputAudioFormat.channelCount == 1) 2 else inputAudioFormat.channelCount.coerceAtLeast(2)
+        activeInputMask = if (bufferedChannels > 2) requestedChannelMask else 0
+        SpatialInputFormat.requireKnownLayout(bufferedChannels, activeInputMask)
         if (pendingInput.size != blockFrames * bufferedChannels) {
             pendingInput = FloatArray(blockFrames * bufferedChannels)
         }
@@ -389,9 +395,10 @@ class SpatialAudioProcessor(
             if (!_hrtfStatus.value.pending || _hrtfStatus.value.requestedPath != target.customSofaPath) {
                 _hrtfStatus.value = _hrtfStatus.value.copy(pending = true, failed = false, requestedPath = target.customSofaPath)
             }
+            val mask = activeInputMask
             preparation.request(key) {
                 check(coldStart || spatialCanOverlapSessions(appContext)) { "Bộ nhớ đang thấp; giữ Không gian 3D hiện tại. Hãy thử lại sau khi giải phóng bộ nhớ." }
-                prepareSession(target, rate, coldStart)
+                prepareSession(target, rate, coldStart, mask)
             }
         }
     }

@@ -4,7 +4,7 @@ package com.aistudio.mediatool.core.spatial
  * Mono is duplicated at unity (not FFmpeg's default mono-to-stereo rematrix).
  * Other layouts must be converted explicitly before entering this pipeline.
  */
-internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int) {
+internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int, val channelMask: Int? = null) {
     init {
         require(supports(channels, sampleRate)) {
             "Không gian 3D hỗ trợ mono, stereo, 5.1 và 7.1 ở 8–192 kHz; nguồn này có $channels kênh, $sampleRate Hz."
@@ -15,6 +15,17 @@ internal data class SpatialInputFormat(val sampleRate: Int, val channels: Int) {
 
     fun ffmpegDecodeArgs(): String = buildString {
         if (channels == 1) append("-af \"pan=stereo|c0=c0|c1=c0\" ")
+        if (channels > 2 && channelMask != null) {
+            requireKnownLayout(channels, channelMask)
+            val layout = when (channelMask) {
+                0xFC -> "5.1"
+                0x183C -> "5.1(side)"
+                0x18FC -> "7.1"
+                else -> error("Sơ đồ kênh không hợp lệ")
+            }
+            val map = (0 until channels).joinToString("|") { "c$it=c$it" }
+            append("-af \"pan=$layout|$map\" ")
+        }
         append("-ac $engineChannels -ar $sampleRate")
     }
 

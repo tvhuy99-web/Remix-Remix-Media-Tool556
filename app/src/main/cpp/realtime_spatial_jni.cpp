@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -999,13 +1000,15 @@ public:
         int frameSize,
         const std::string& brirPath,
         const std::string& sofaPath,
-        bool asyncSimulation
+        bool asyncSimulation, int channelMask
     )
         : sampleRate_(std::max(8000, sampleRate)),
           frameSize_(std::max(128, frameSize)),
           brirPath_(brirPath),
           sofaPath_(sofaPath),
-          exportMode_(!asyncSimulation) {}
+          exportMode_(!asyncSimulation), channelMask_(channelMask),
+          sourceCount_(brirPath.empty() && channelMask == 0x18FC ? 7 :
+              (brirPath.empty() && (channelMask == 0xFC || channelMask == 0x183C) ? 5 : 2)) {}
 
     ~RealtimeSpatialSession() { destroy(); }
 
@@ -1052,20 +1055,23 @@ public:
         alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
         alDopplerFactor(0.22f);
 
-        alGenBuffers(2, buffers_);
-        alGenSources(2, sources_);
+        if (channelMask_ != 0 && channelMask_ != 0xFC && channelMask_ != 0x183C && channelMask_ != 0x18FC) {
+            errorOut = "Unknown surround layout";
+            return false;
+        }
+        rings_ = std::make_unique<mediatool_openal::MonoRingBuffer[]>(sourceCount_);
+        alGenBuffers(sourceCount_, buffers_);
+        alGenSources(sourceCount_, sources_);
         if (alGetError() != AL_NO_ERROR) {
             errorOut = "Không cấp phát được OpenAL sources/buffers";
             destroy();
             return false;
         }
 
-        ringL_.resetWithLookahead();
-        ringR_.resetWithLookahead();
-        alBufferCallbackSOFT(buffers_[0], AL_FORMAT_MONO_FLOAT32, sampleRate_, &mediatool_openal::MonoRingBuffer::alCallback, &ringL_);
-        alBufferCallbackSOFT(buffers_[1], AL_FORMAT_MONO_FLOAT32, sampleRate_, &mediatool_openal::MonoRingBuffer::alCallback, &ringR_);
-
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < sourceCount_; ++i) {
+            rings_[i].resetWithLookahead();
+            alBufferCallbackSOFT(buffers_[i], AL_FORMAT_MONO_FLOAT32, sampleRate_,
+                &mediatool_openal::MonoRingBuffer::alCallback, &rings_[i]);
             alSourcei(sources_[i], AL_BUFFER, static_cast<ALint>(buffers_[i]));
             alSourcei(sources_[i], AL_SOURCE_RELATIVE, AL_TRUE);
             alSourcei(sources_[i], AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
@@ -1083,13 +1089,13 @@ public:
             alGenEffects(1, &reverbEffect_);
             alGenAuxiliaryEffectSlots(1, &auxEffectSlot_);
             alGenEffects(1, &auxEffect_);
-            alGenFilters(2, directFilters_);
+            alGenFilters(sourceCount_, directFilters_);
             if (alGetError() == AL_NO_ERROR && effectSlot_ && reverbEffect_) {
                 alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
                 if (auxEffectSlot_) {
                     alAuxiliaryEffectSloti(auxEffectSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
                 }
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < sourceCount_; ++i) {
                     if (directFilters_[i]) {
                         alFilteri(directFilters_[i], AL_FILTER_TYPE, AL_FILTER_LOWPASS);
                         alFilterf(directFilters_[i], AL_LOWPASS_GAIN, 1.0f);
@@ -1147,7 +1153,7 @@ public:
         if (!brirLoaded) {
             bool sofaLoaded = false;
             if (!sofaPath_.empty()) {
-                if (sofaBank_.init(sampleRate_, frameSize_, 2, sofaPath_)) {
+                if (sofaBank_.init(sampleRate_, frameSize_, sourceCount_, sofaPath_)) {
                     sofaInL_.assign(static_cast<size_t>(frameSize_), 0.0f);
                     sofaInR_.assign(static_cast<size_t>(frameSize_), 0.0f);
                     sofaOut_.assign(static_cast<size_t>(frameSize_) * 2u, 0.0f);
@@ -1156,7 +1162,7 @@ public:
                     // Both paths share the same calibrated front-reference arrival.
                     // Shift only the earlier stereo path; preserve ITD and room-relative delays.
                     const int openAlDelay = mediatool_openal::measureOpenAlDirectDelaySamples(
-                        device_, sources_[0], ringL_, std::clamp(sampleRate_ / 50, 512, 4096));
+                        device_, sources_[0], rings_[0], std::clamp(sampleRate_ / 50, 512, 4096));
                     const auto alignment = mediatool_spatial::alignHybridPaths(sofaDelay, openAlDelay);
                     alSourcef(sources_[0], AL_GAIN, 0.78f);
                     sofaAlignL_.configure(alignment.directExtra);
@@ -1171,7 +1177,7 @@ public:
                     __android_log_print(ANDROID_LOG_INFO, kTag, "Hybrid alignment direct=%d wet=%d common=%d",
                         sofaDelay, openAlDelay, alignment.common);
                     if (efxAvailable_) {
-                        for (int i = 0; i < 2; ++i) {
+                        for (int i = 0; i < sourceCount_; ++i) {
                             if (directFilters_[i]) {
                                 alFilterf(directFilters_[i], AL_LOWPASS_GAIN, 0.0f);
                                 alFilterf(directFilters_[i], AL_LOWPASS_GAINHF, 0.0f);
@@ -1186,7 +1192,7 @@ public:
                 }
             }
             if (!sofaLoaded) {
-                const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], ringL_, std::clamp(sampleRate_ / 50, 512, 4096));
+                const int calibratedDelay = mediatool_openal::measureOpenAlDirectDelaySamples(device_, sources_[0], rings_[0], std::clamp(sampleRate_ / 50, 512, 4096));
                 __android_log_print(ANDROID_LOG_INFO, kTag, "Calibrated OpenAL Soft direct delay: %d samples", calibratedDelay);
                 bassDelayL_.configure(calibratedDelay);
                 bassDelayR_.configure(calibratedDelay);
@@ -1194,13 +1200,12 @@ public:
                 dryDelayR_.configure(calibratedDelay);
                 lfeDelay_.configure(calibratedDelay);
                 alSourcef(sources_[0], AL_GAIN, 0.78f);
-                ringL_.resetWithLookahead();
-                ringR_.resetWithLookahead();
+                for (int i = 0; i < sourceCount_; ++i) rings_[i].resetWithLookahead();
             }
         }
 
         applyOpenAlParamsLocked();
-        alSourcePlayv(2, sources_);
+        alSourcePlayv(sourceCount_, sources_);
 
         initialized_ = true;
         updateHasTailCacheLocked();
@@ -1275,9 +1280,8 @@ public:
         sofaBank_.reset();
         if (initialized_) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
-            alSourceStopv(2, sources_);
-            ringL_.resetWithLookahead();
-            ringR_.resetWithLookahead();
+            alSourceStopv(sourceCount_, sources_);
+            for (int i = 0; i < sourceCount_; ++i) rings_[i].resetWithLookahead();
             if (efxAvailable_ && effectSlot_) {
                 alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
                 lastAppliedRoomPreset_ = -1;
@@ -1287,7 +1291,7 @@ public:
                 }
                 applyOpenAlParamsLocked();
             }
-            alSourcePlayv(2, sources_);
+            alSourcePlayv(sourceCount_, sources_);
         }
         motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = params_.enabled ? (brirConvolver_.isLoaded() ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 1.0f) : 0.0f;
@@ -1380,6 +1384,12 @@ public:
             const int count = std::min(frameSize_, numFrames - offset);
             const float* inChunk = inInterleaved + static_cast<size_t>(offset) * static_cast<size_t>(inChannels);
             float* outChunk = outInterleaved + static_cast<size_t>(offset) * 2u;
+            if (sourceCount_ > 2) {
+                if (inChannels != sourceCount_ + 1) std::fill(outChunk, outChunk + count * 2, 0.0f);
+                else processSurroundBlockLocked(inChunk, outChunk, count, inChannels);
+                offset += count;
+                continue;
+            }
             for (int i = 0; i < count; ++i) {
                 const float* fr = inChunk + static_cast<size_t>(i) * static_cast<size_t>(inChannels);
                 float l = safe(fr[0]);
@@ -1462,7 +1472,34 @@ public:
     }
 
 private:
+    // Canonical PCM order FL FR FC LFE BL/SL BR/SR SL SR.
+    float surroundAzimuth(int source, float offset) const {
+        const float angles[7] = {-30.0f,30.0f,0.0f,-150.0f,150.0f,-90.0f,90.0f};
+        float angle = angles[source];
+        if (sourceCount_ == 5 && source >= 3) {
+            const float rear = channelMask_ == 0x183C ? 110.0f : 135.0f;
+            angle = source == 3 ? -rear : rear;
+        }
+        // Width is a stereo control; preserve the discrete speaker bed.
+        return params_.azimuthDeg + offset + angle;
+    }
     void applySourcePositionsLocked(float azimuthOffsetDeg, float angularVelRadPerSec = 0.0f) {
+        if (sourceCount_ > 2) {
+            const float dist = clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f);
+            for (int i = 0; i < sourceCount_; ++i) {
+                const float az = surroundAzimuth(i, azimuthOffsetDeg);
+                const auto pos = directionFromAngles(az, params_.elevationDeg);
+                alSource3f(sources_[i], AL_POSITION, pos.x*dist, pos.y*dist, pos.z*dist);
+                mediatool_openal::applySourceVelocityForOrbit(sources_[i], az, params_.elevationDeg, dist, angularVelRadPerSec);
+                mediatool_openal::applySourceRadius(sources_[i], params_.sourceRadiusM);
+                if (efxAvailable_ && directFilters_[i] && sofaBank_.isLoaded()) {
+                    alFilterf(directFilters_[i], AL_LOWPASS_GAIN, 0.0f);
+                    alFilterf(directFilters_[i], AL_LOWPASS_GAINHF, 0.0f);
+                    alSourcei(sources_[i], AL_DIRECT_FILTER, static_cast<ALint>(directFilters_[i]));
+                }
+            }
+            return;
+        }
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         const float halfAngleDeg = std::min(85.0f, 48.0f * widthNorm);
         const float distM = clampFinite(params_.distanceM, 0.5f, 5.0f, 1.5f);
@@ -1480,7 +1517,7 @@ private:
         mediatool_openal::applySourceRadius(sources_[1], params_.sourceRadiusM);
         if (efxAvailable_) {
             if (sofaBank_.isLoaded()) {
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < sourceCount_; ++i) {
                     if (directFilters_[i]) {
                         alFilterf(directFilters_[i], AL_LOWPASS_GAIN, 0.0f);
                         alFilterf(directFilters_[i], AL_LOWPASS_GAINHF, 0.0f);
@@ -1501,8 +1538,7 @@ private:
         applySourcePositionsLocked(azOffset, angVel);
 
         const float airAbs = mediatool_openal::airAbsorptionForRoom(params_.roomPreset);
-        alSourcef(sources_[0], AL_AIR_ABSORPTION_FACTOR, airAbs);
-        alSourcef(sources_[1], AL_AIR_ABSORPTION_FACTOR, airAbs);
+        for (int i=0; i<sourceCount_; ++i) alSourcef(sources_[i], AL_AIR_ABSORPTION_FACTOR, airAbs);
 
         if (efxAvailable_ && effectSlot_ && reverbEffect_) {
             const bool wantRoom = params_.roomPreset > 0 && params_.roomWet > 0.001f;
@@ -1528,11 +1564,9 @@ private:
                 }
                 const float wetGain = clampFinite(params_.roomWet, 0.0f, 1.0f, 0.25f);
                 alAuxiliaryEffectSlotf(effectSlot_, AL_EFFECTSLOT_GAIN, wetGain);
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(effectSlot_), 0, AL_FILTER_NULL);
             } else {
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
             }
         }
 
@@ -1546,11 +1580,9 @@ private:
                 }
                 const float mixGain = clampFinite(params_.auxEffectMix, 0.0f, 0.8f, 0.25f);
                 alAuxiliaryEffectSlotf(auxEffectSlot_, AL_EFFECTSLOT_GAIN, mixGain);
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(auxEffectSlot_), 1, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(auxEffectSlot_), 1, AL_FILTER_NULL);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(auxEffectSlot_), 1, AL_FILTER_NULL);
             } else {
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
             }
         }
     }
@@ -1569,6 +1601,74 @@ private:
                 mediatool_openal::applyListenerOrientation(listenerYawDeg_, listenerPitchDeg_);
                 applySourcePositionsLocked(0.0f, 0.0f);
             }
+        }
+    }
+
+    void processSurroundBlockLocked(const float* in, float* out, int count, int channels) {
+        consumePendingOrientationLocked();
+        const float step = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
+        const float targetWet = params_.enabled ? 1.0f : 0.0f;
+        const float targetBass = params_.preserveBass ? 1.0f : 0.0f;
+        float offset = 0.0f;
+        if (params_.motionMode == 1 || params_.motionMode == 2) {
+            const double speed = clampFinite(params_.motionSpeedHz,0.02f,0.35f,0.08f);
+            motionPhaseRad_ = std::fmod(motionPhaseRad_ + 2.0*kPi*speed*count/sampleRate_, 2.0*kPi*1000.0);
+            offset = mediatool_openal::computeMotionAzimuthOffsetDeg(params_.motionMode,motionPhaseRad_);
+            applySourcePositionsLocked(offset,mediatool_openal::computeMotionAngularVelRadPerSec(
+                params_.motionMode,motionPhaseRad_,params_.motionSpeedHz));
+        }
+        const float dryGainL[7]={1,0,.70710678f,.70710678f,0,.70710678f,0};
+        const float dryGainR[7]={0,1,.70710678f,0,.70710678f,0,.70710678f};
+        auto safe=[](float v){return std::isfinite(v)?v:0.0f;};
+        for(int i=0;i<count;++i){
+            const float* fr=in+static_cast<size_t>(i)*channels;
+            if(bassPreserveEnv_<targetBass) bassPreserveEnv_=std::min(targetBass,bassPreserveEnv_+step);
+            else if(bassPreserveEnv_>targetBass) bassPreserveEnv_=std::max(targetBass,bassPreserveEnv_-step);
+            float dryL=0,dryR=0,lowL=0,lowR=0;
+            for(int s=0;s<sourceCount_;++s){
+                const float raw=safe(fr[s<3?s:s+1]);
+                float low=0,high=raw;
+                multiCross_[s].split(raw,low,high);
+                const float signal=raw*(1-bassPreserveEnv_)+high*bassPreserveEnv_;
+                multiSpk_[s][i]=signal;
+                rings_[s].pushSample(signal);
+                dryL+=raw*dryGainL[s]; dryR+=raw*dryGainR[s];
+                lowL+=low*dryGainL[s]; lowR+=low*dryGainR[s];
+            }
+            // LFE is a separate 120 Hz low-pass path, centered and time-aligned.
+            multiLfe_[i]=lfeDelay_.process(lfeLowpass_.process(safe(fr[3])*.5f));
+            multiDryL_[i]=dryDelayL_.process(dryL*.70f)+multiLfe_[i];
+            multiDryR_[i]=dryDelayR_.process(dryR*.70f)+multiLfe_[i];
+            bassL_[i]=bassDelayL_.process(lowL*.70f)*bassPreserveEnv_;
+            bassR_[i]=bassDelayR_.process(lowR*.70f)*bassPreserveEnv_;
+        }
+        for(int s=0;s<sourceCount_;++s){
+            ALint state=AL_INITIAL; alGetSourcei(sources_[s],AL_SOURCE_STATE,&state);
+            if(state!=AL_PLAYING) alSourcePlay(sources_[s]);
+        }
+        alcRenderSamplesSOFT(device_,renderOut_.data(),count);
+        const bool useSofa=sofaBank_.isLoaded();
+        const bool needWet=!useSofa||(efxAvailable_&&((params_.roomPreset>0&&params_.roomWet>.001f)||
+            (params_.auxEffect>0&&params_.auxEffectMix>.001f)));
+        if(useSofa){
+            const float* inputs[7]{};
+            float az[7]{},el[7]{},dist[7]{};
+            for(int s=0;s<sourceCount_;++s){
+                inputs[s]=multiSpk_[s].data(); az[s]=surroundAzimuth(s,offset);
+                el[s]=params_.elevationDeg; dist[s]=clampFinite(params_.distanceM,.5f,5.0f,1.5f);
+            }
+            sofaBank_.processSources(inputs,az,el,dist,.78f,listenerYawDeg_,listenerPitchDeg_,sofaOut_.data(),count);
+        }
+        for(int i=0;i<count;++i){
+            if(wetMixEnvelope_<targetWet) wetMixEnvelope_=std::min(targetWet,wetMixEnvelope_+step);
+            else if(wetMixEnvelope_>targetWet) wetMixEnvelope_=std::max(targetWet,wetMixEnvelope_-step);
+            const float wl=openAlAlignL_.process(renderOut_[2*i]),wr=openAlAlignR_.process(renderOut_[2*i+1]);
+            const float dl=useSofa?sofaAlignL_.process(sofaOut_[2*i])+(needWet?wl:0):wl;
+            const float dr=useSofa?sofaAlignR_.process(sofaOut_[2*i+1])+(needWet?wr:0):wr;
+            float l=multiDryL_[i]*(1-wetMixEnvelope_)+(dl+bassL_[i]+multiLfe_[i])*wetMixEnvelope_;
+            float r=multiDryR_[i]*(1-wetMixEnvelope_)+(dr+bassR_[i]+multiLfe_[i])*wetMixEnvelope_;
+            headphoneEq_.processStereo(l,r); limiter_.processStereo(l,r);
+            out[2*i]=l;out[2*i+1]=r;
         }
     }
 
@@ -1652,8 +1752,8 @@ private:
             const float side = 0.5f * (procL - procR) * smoothSideGain_;
             const float sL = mid + side;
             const float sR = mid - side;
-            ringL_.pushSample(sL);
-            ringR_.pushSample(sR);
+            rings_[0].pushSample(sL);
+            rings_[1].pushSample(sR);
             if (useSofa) {
                 sofaInL_[static_cast<size_t>(i)] = sL;
                 sofaInR_[static_cast<size_t>(i)] = sR;
@@ -1727,21 +1827,16 @@ private:
         if (context_) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
             if (sources_[0] || sources_[1]) {
-                alSourceStopv(2, sources_);
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-                alSource3i(sources_[0], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
-                alSource3i(sources_[1], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
-                alSourcei(sources_[0], AL_DIRECT_FILTER, AL_FILTER_NULL);
-                alSourcei(sources_[1], AL_DIRECT_FILTER, AL_FILTER_NULL);
-                alDeleteSources(2, sources_);
-                sources_[0] = 0;
-                sources_[1] = 0;
+                alSourceStopv(sourceCount_, sources_);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+                for (int i = 0; i < sourceCount_; ++i) alSource3i(sources_[i], AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
+                for(int i=0;i<sourceCount_;++i) alSourcei(sources_[i], AL_DIRECT_FILTER, AL_FILTER_NULL);
+                alDeleteSources(sourceCount_, sources_);
+                std::fill(sources_, sources_+7, 0);
             }
             if (buffers_[0] || buffers_[1]) {
-                alDeleteBuffers(2, buffers_);
-                buffers_[0] = 0;
-                buffers_[1] = 0;
+                alDeleteBuffers(sourceCount_, buffers_);
+                std::fill(buffers_, buffers_+7, 0);
             }
             if (effectSlot_) {
                 alAuxiliaryEffectSloti(effectSlot_, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
@@ -1762,9 +1857,8 @@ private:
                 auxEffect_ = 0;
             }
             if (directFilters_[0] || directFilters_[1]) {
-                alDeleteFilters(2, directFilters_);
-                directFilters_[0] = 0;
-                directFilters_[1] = 0;
+                alDeleteFilters(sourceCount_, directFilters_);
+                std::fill(directFilters_, directFilters_+7, 0);
             }
         }
         if (alcGetCurrentContext() == context_) {
@@ -1785,6 +1879,8 @@ private:
     std::string brirPath_;
     std::string sofaPath_;
     bool exportMode_ = false;
+    int channelMask_ = 0;
+    int sourceCount_ = 2;
 
     std::mutex audioMutex_;
     bool initialized_ = false;
@@ -1838,15 +1934,14 @@ private:
 
     ALCdevice* device_ = nullptr;
     ALCcontext* context_ = nullptr;
-    ALuint buffers_[2]{0, 0};
-    ALuint sources_[2]{0, 0};
+    ALuint buffers_[7]{};
+    ALuint sources_[7]{};
     ALuint effectSlot_ = 0;
     ALuint reverbEffect_ = 0;
     ALuint auxEffectSlot_ = 0;
     ALuint auxEffect_ = 0;
-    ALuint directFilters_[2]{0, 0};
-    mediatool_openal::MonoRingBuffer ringL_{};
-    mediatool_openal::MonoRingBuffer ringR_{};
+    ALuint directFilters_[7]{};
+    std::unique_ptr<mediatool_openal::MonoRingBuffer[]> rings_;
 };
 
 } // namespace
@@ -1858,11 +1953,12 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeCreateSessi
     jint sampleRate,
     jint frameSize,
     jstring brirPathJ,
-    jstring sofaPathJ
+    jstring sofaPathJ,
+    jint channelMask
 ) {
     const std::string brirPath = fromJString(env, brirPathJ);
     const std::string sofaPath = fromJString(env, sofaPathJ);
-    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, brirPath, sofaPath, /*asyncSimulation=*/true);
+    auto* session = new RealtimeSpatialSession(sampleRate, frameSize, brirPath, sofaPath, /*asyncSimulation=*/true, channelMask);
     std::string error;
     if (!session->init(error)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "init failed: %s", error.c_str());
@@ -2008,6 +2104,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     jstring brirPathJ,
     jstring sofaPathJ,
     jint inputChannels,
+    jint channelMask,
     jint sampleRate,
     jint frameSize,
     jboolean enabled,
@@ -2042,7 +2139,7 @@ Java_com_aistudio_mediatool_core_spatial_RealtimeSpatialBridge_nativeRenderFile(
     const std::string brirPath = fromJString(env, brirPathJ);
     const std::string sofaPath = fromJString(env, sofaPathJ);
 
-    RealtimeSpatialSession session(sampleRate, frameSize, brirPath, sofaPath, /*asyncSimulation=*/false);
+    RealtimeSpatialSession session(sampleRate, frameSize, brirPath, sofaPath, /*asyncSimulation=*/false, channelMask);
     std::string error;
     if (!session.init(error)) return JNI_FALSE;
     if (!brirPath.empty() && !session.isBrirLoaded()) return JNI_FALSE;

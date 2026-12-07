@@ -259,9 +259,10 @@ fun SpatialSoundstageScreen(
     LaunchedEffect(sourceUriText) {
         val uri = sourceUri ?: return@LaunchedEffect
         if (vm.lastPreparedUriText != sourceUriText) {
-            val layoutError = withContext(Dispatchers.IO) {
+            val layout = withContext(Dispatchers.IO) {
                 runCatching {
                     val extractor = android.media.MediaExtractor()
+                    val masks = mutableSetOf<Int>()
                     try {
                         extractor.setDataSource(context, uri, null)
                         for (index in 0 until extractor.trackCount) {
@@ -271,17 +272,23 @@ fun SpatialSoundstageScreen(
                                 val mask = if (format.containsKey(android.media.MediaFormat.KEY_CHANNEL_MASK))
                                     format.getInteger(android.media.MediaFormat.KEY_CHANNEL_MASK) else null
                                 com.aistudio.mediatool.core.spatial.SpatialInputFormat.requireKnownLayout(channels, mask)
+                                masks.add(if (channels > 2) checkNotNull(mask) else 0)
                             }
                         }
+                        require(masks.isNotEmpty()) { "Không tìm thấy luồng âm thanh." }
+                        require(masks.size == 1) { "Các luồng âm thanh có sơ đồ kênh khác nhau. Hãy chọn tệp chỉ có một sơ đồ kênh." }
+                        masks.single()
                     } finally { extractor.release() }
-                }.exceptionOrNull()
+                }
             }
+            val layoutError = layout.exceptionOrNull()
             if (layoutError != null) {
                 player.stop()
                 player.clearMediaItems()
                 Toast.makeText(context, layoutError.message ?: "Không xác minh được sơ đồ kênh âm thanh.", Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
             }
+            vm.spatialProcessor.setSourceChannelMask(layout.getOrThrow())
             vm.lastPreparedUriText = sourceUriText
             player.setMediaItem(MediaItem.fromUri(uri))
             player.prepare()

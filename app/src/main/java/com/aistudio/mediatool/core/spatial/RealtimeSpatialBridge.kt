@@ -20,6 +20,7 @@ object RealtimeSpatialBridge {
         frameSize: Int = DEFAULT_FRAME_SIZE,
         brirPath: String? = null,
         sofaPath: String? = null,
+        channelMask: Int = 0,
     ): RealtimeSpatialSessionHandle {
         loadResult.getOrThrow()
         val selected = if (brirPath.isNullOrEmpty()) sofaPath else null
@@ -29,12 +30,13 @@ object RealtimeSpatialBridge {
             frameSize = frameSize.coerceIn(128, 2_048),
             brirPath = brirPath.orEmpty(),
             sofaPath = selected.orEmpty(),
+            channelMask = channelMask,
         ) } }
         check(handle != 0L) {
             if (!brirPath.isNullOrEmpty()) "Không thể nạp toàn bộ BRIR (tệp không hợp lệ hoặc thiếu tài nguyên). Không cắt đuôi vang."
             else "Không khởi tạo được phiên Không gian 3D OpenAL Soft"
         }
-        val session = RealtimeSpatialSessionHandle(handle)
+        val session = RealtimeSpatialSessionHandle(handle, if (!brirPath.isNullOrEmpty()) null else when(channelMask) { 0xFC, 0x183C -> 6; 0x18FC -> 8; else -> 2 })
         if (!brirPath.isNullOrEmpty() && !session.isBrirLoaded()) {
             session.close()
             error("Không nạp được BRIR đã chọn.")
@@ -90,6 +92,7 @@ object RealtimeSpatialBridge {
         flushTail: Boolean = true,
         isStreamingPipe: Boolean = false,
         resetCancellation: Boolean = true,
+        channelMask: Int = 0,
     ) {
         loadResult.getOrThrow()
         if (resetCancellation) nativeSetRenderCancelled(false)
@@ -99,6 +102,7 @@ object RealtimeSpatialBridge {
         outputPcm.parentFile?.mkdirs()
         outputPcm.delete()
         val v = config.normalized()
+        if (inputChannels > 2 && brirPath.isNullOrEmpty()) SpatialInputFormat.requireKnownLayout(inputChannels, channelMask)
         val eq = HeadphoneEqParser.resolveWithTone(v.headphoneEqPreset, v.customEqPath, v.bassBoostDb, v.trebleBoostDb)
         if (v.mode == SoundstageMode.BRIR_ROOM || !brirPath.isNullOrEmpty()) {
             require(!brirPath.isNullOrEmpty() && File(brirPath).isFile) { "Không tìm thấy BRIR đã chọn; không xuất bằng engine khác." }
@@ -109,6 +113,7 @@ object RealtimeSpatialBridge {
             brirPath = brirPath.orEmpty(),
             sofaPath = if (brirPath.isNullOrEmpty()) v.customSofaPath.orEmpty() else "",
             inputChannels = inputChannels,
+            channelMask = if (inputChannels > 2) channelMask else 0,
             sampleRate = sampleRate,
             frameSize = frameSize,
             enabled = v.enabled,
@@ -344,7 +349,7 @@ object RealtimeSpatialBridge {
     const val DEFAULT_FRAME_SIZE = 512
 
     private external fun nativeSetRenderCancelled(cancelled: Boolean)
-    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String, sofaPath: String): Long
+    private external fun nativeCreateSession(sampleRate: Int, frameSize: Int, brirPath: String, sofaPath: String, channelMask: Int): Long
     private external fun nativeUpdateParams(handle: Long, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float)
     private external fun nativeIsBrirLoaded(handle: Long): Boolean
     private external fun nativeIsSofaLoaded(handle: Long): Boolean
@@ -353,7 +358,7 @@ object RealtimeSpatialBridge {
     private external fun nativeProcessInterleaved(handle: Long, input: FloatArray, inputChannels: Int, output: FloatArray, numFrames: Int)
     private external fun nativeResetSession(handle: Long)
     private external fun nativeDestroySession(handle: Long)
-    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, sofaPath: String, inputChannels: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
+    private external fun nativeRenderFile(inputPath: String, outputPath: String, brirPath: String, sofaPath: String, inputChannels: Int, channelMask: Int, sampleRate: Int, frameSize: Int, enabled: Boolean, widthPercent: Float, elevationDeg: Float, azimuthDeg: Float, distanceM: Float, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, brirSurroundUpmix: Boolean, brirWet: Float, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 
     private external fun nativeCreateMultiSession(sampleRate: Int, frameSize: Int, numObjects: Int, sofaPath: String): Long
     private external fun nativeUpdateMultiGlobalParams(handle: Long, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float)
@@ -367,7 +372,7 @@ object RealtimeSpatialBridge {
     private external fun nativeRenderMultiFiles(inputPaths: Array<String>, outputPath: String, sofaPath: String, sampleRate: Int, frameSize: Int, enabled: Boolean, roomPreset: Int, roomWet: Float, preserveBass: Boolean, sourceRadiusM: Float, reverbDecayScale: Float, reverbBrightness: Float, motionMode: Int, motionSpeedHz: Float, externalization: Float, auxEffect: Int, auxEffectMix: Float, widths: FloatArray, elevations: FloatArray, azimuths: FloatArray, distances: FloatArray, gains: FloatArray, mutes: BooleanArray, solos: BooleanArray, reverbSends: FloatArray, loops: BooleanArray, eqPreampDb: Float, eqTypes: IntArray, eqFreqs: FloatArray, eqGains: FloatArray, eqQs: FloatArray, flushTail: Boolean): Boolean
 }
 
-class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : Closeable {
+class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long, private val expectedChannels: Int? = null) : Closeable {
     private val handle = AtomicLong(initialHandle)
     private val resourceLease = MediaResourceManager.registerNativeSession()
     private val rwLock = ReentrantReadWriteLock()
@@ -388,6 +393,7 @@ class RealtimeSpatialSessionHandle internal constructor(initialHandle: Long) : C
     }
 
     fun processInterleaved(input: FloatArray, output: FloatArray, numFrames: Int, inputChannels: Int = 2) = rwLock.read {
+        require(expectedChannels == null || inputChannels == expectedChannels) { "Sơ đồ kênh thay đổi; cần khởi tạo lại HRTF." }
         val ptr = handle.get()
         if (ptr != 0L) {
             RealtimeSpatialBridge.processInterleaved(ptr, input, output, numFrames, inputChannels)

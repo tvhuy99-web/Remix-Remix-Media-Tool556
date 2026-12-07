@@ -6,7 +6,7 @@ import org.json.JSONObject
 enum class EnvironmentRoomAction(
     val actionId: String,
     val labelVi: String,
-    val defaultGesture: EnvironmentGestureId,
+    val defaultGesture: EnvironmentGestureId?,
 ) {
     MOVE_NORTH("move_north", "Đi Bắc / Tiến", EnvironmentGestureId.SWIPE_UP),
     MOVE_SOUTH("move_south", "Đi Nam / Lùi", EnvironmentGestureId.SWIPE_DOWN),
@@ -24,7 +24,12 @@ enum class EnvironmentRoomAction(
     TURN_LEFT("turn_left", "Xoay trái", EnvironmentGestureId.SWIPE_2_LEFT),
     TURN_RIGHT("turn_right", "Xoay phải", EnvironmentGestureId.SWIPE_2_RIGHT),
     OPEN_SPEAKER_MENU("open_speaker_menu", "Mở menu", EnvironmentGestureId.TAP_2_2),
-    OPEN_SAVE_MENU("open_save_menu", "Lưu âm thanh 3D", EnvironmentGestureId.HOLD_1);
+    OPEN_SAVE_MENU("open_save_menu", "Lưu âm thanh 3D", EnvironmentGestureId.HOLD_1),
+    SCAN_NEARBY_SPEAKERS("scan_nearby_speakers", "Tìm loa xung quanh", null),
+    RESET_LISTENER_POSITION("reset_listener_position", "Về giữa phòng", null),
+    RECENTER_HEAD_TRACKING("recenter_head_tracking", "Căn giữa góc xoay", null),
+    SEEK_ALL_BACKWARD("seek_all_backward", "Tua lùi 10 giây", null),
+    SEEK_ALL_FORWARD("seek_all_forward", "Tua tới 10 giây", null);
 
     companion object {
         fun fromActionId(id: String?): EnvironmentRoomAction? =
@@ -41,8 +46,7 @@ data class EnvironmentGestureAssignmentResult(
 data class EnvironmentGestureMap(
     val bindings: Map<EnvironmentRoomAction, EnvironmentGestureId>,
 ) {
-    fun gestureFor(action: EnvironmentRoomAction): EnvironmentGestureId =
-        bindings[action] ?: action.defaultGesture
+    fun gestureFor(action: EnvironmentRoomAction): EnvironmentGestureId? = bindings[action]
 
     fun actionFor(gesture: EnvironmentGestureId): EnvironmentRoomAction? {
         if (gesture.isReserved) return null
@@ -55,20 +59,27 @@ data class EnvironmentGestureMap(
     fun hasAnyCustomBinding(): Boolean =
         EnvironmentRoomAction.entries.any { isCustomized(it) }
 
-    fun assign(action: EnvironmentRoomAction, gesture: EnvironmentGestureId): EnvironmentGestureAssignmentResult {
-        if (gesture.isReserved) {
+    fun assign(action: EnvironmentRoomAction, gesture: EnvironmentGestureId?): EnvironmentGestureAssignmentResult {
+        if (gesture != null && gesture.isReserved) {
             return EnvironmentGestureAssignmentResult(this, null, null)
         }
         val currentGesture = gestureFor(action)
         if (currentGesture == gesture) {
             return EnvironmentGestureAssignmentResult(this, null, null)
         }
-        val next = LinkedHashMap<EnvironmentRoomAction, EnvironmentGestureId>(EnvironmentRoomAction.entries.size)
-        EnvironmentRoomAction.entries.forEach { a -> next[a] = gestureFor(a) }
+        val next = LinkedHashMap<EnvironmentRoomAction, EnvironmentGestureId>(bindings)
+        if (gesture == null) {
+            next.remove(action)
+            return EnvironmentGestureAssignmentResult(EnvironmentGestureMap(next), null, null)
+        }
         val displaced = EnvironmentRoomAction.entries.firstOrNull { it != action && next[it] == gesture }
         next[action] = gesture
         if (displaced != null) {
-            next[displaced] = currentGesture
+            if (currentGesture != null) {
+                next[displaced] = currentGesture
+            } else {
+                next.remove(displaced)
+            }
         }
         return EnvironmentGestureAssignmentResult(
             map = EnvironmentGestureMap(next),
@@ -83,7 +94,7 @@ data class EnvironmentGestureMap(
     companion object {
         fun defaultMap(): EnvironmentGestureMap {
             val map = LinkedHashMap<EnvironmentRoomAction, EnvironmentGestureId>(EnvironmentRoomAction.entries.size)
-            EnvironmentRoomAction.entries.forEach { a -> map[a] = a.defaultGesture }
+            EnvironmentRoomAction.entries.forEach { a -> a.defaultGesture?.let { map[a] = it } }
             return EnvironmentGestureMap(map)
         }
     }
@@ -97,8 +108,8 @@ object EnvironmentGestureBindingsStore {
         val obj = JSONObject()
         EnvironmentRoomAction.entries.forEach { action ->
             val g = map.gestureFor(action)
-            if (g != action.defaultGesture && !g.isReserved) {
-                obj.put(action.actionId, g.id)
+            if (g != action.defaultGesture && (g == null || !g.isReserved)) {
+                obj.put(action.actionId, g?.id ?: "")
             }
         }
         return obj.toString()
@@ -109,28 +120,28 @@ object EnvironmentGestureBindingsStore {
         if (raw.isNullOrBlank()) return current
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return current
         EnvironmentRoomAction.entries.forEach { action ->
+            if (!obj.has(action.actionId)) return@forEach
             val gestureIdStr = obj.optString(action.actionId, "")
-            val gesture = EnvironmentGestureId.fromId(gestureIdStr)
-            if (gesture != null && !gesture.isReserved) {
-                current = current.assign(action, gesture).map
+            if (gestureIdStr.isEmpty()) {
+                current = current.assign(action, null).map
+            } else {
+                val gesture = EnvironmentGestureId.fromId(gestureIdStr)
+                if (gesture != null && !gesture.isReserved) {
+                    current = current.assign(action, gesture).map
+                }
             }
         }
         return current
     }
 
     fun load(context: Context): EnvironmentGestureMap {
-        val raw = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_MAP_V1, null)
-        return fromJson(raw)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return fromJson(prefs.getString(KEY_MAP_V1, null))
     }
 
     fun save(context: Context, map: EnvironmentGestureMap) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_MAP_V1, toJson(map))
-            .apply()
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_MAP_V1, toJson(map)).apply()
     }
 
     fun resetAll(context: Context): EnvironmentGestureMap {

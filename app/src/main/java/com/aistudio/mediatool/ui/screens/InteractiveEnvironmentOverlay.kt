@@ -102,7 +102,9 @@ import com.aistudio.mediatool.core.spatial.environment.findSafeListenerSpawnPose
 import com.aistudio.mediatool.core.spatial.environment.findSafeStandPoseNearSource
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -993,7 +995,7 @@ fun InteractiveEnvironmentOverlay(
             index in actions.indices -> {
                 val action = actions[index]
                 val bound = roomGestureMap.gestureFor(action)
-                "${action.labelVi}. ${bound.labelVi}."
+                if (bound != null) "${action.labelVi}. ${bound.labelVi}." else "${action.labelVi}. Chưa gán."
             }
             hasReset && index == actions.size -> "Đặt lại cử chỉ mặc định."
             else -> {
@@ -1802,6 +1804,86 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(25L, 120)
                 sfx.playTurnTick()
                 speak("Hướng ${formatFacingVi(nextYaw)}")
+            }
+
+            EnvironmentRoomAction.SCAN_NEARBY_SPEAKERS -> {
+                val list = placedDevices
+                if (list.isEmpty()) {
+                    vibrate(50L, 180)
+                    speak("Chưa có loa nào.")
+                } else {
+                    val pose = effectiveListenerPose()
+                    val summary = list.map { dev ->
+                        val dx = dev.x - pose.x
+                        val dy = dev.y - pose.y
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        val absAz = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
+                        val relAz = ((absAz - pose.yawDeg) + 540f) % 360f - 180f
+                        val relDir = when {
+                            abs(relAz) < 35f -> "trước mặt"
+                            abs(relAz) > 145f -> "sau lưng"
+                            relAz > 0f -> "bên phải"
+                            else -> "bên trái"
+                        }
+                        dist to "Loa ${dev.slotIndex + 1} $relDir ${formatCoord(dist)} mét"
+                    }.sortedBy { it.first }.joinToString(". ") { it.second }
+                    vibrate(25L, 130)
+                    speak("$summary.")
+                }
+            }
+
+            EnvironmentRoomAction.RESET_LISTENER_POSITION -> {
+                val resetPose = findSafeListenerSpawnPose(roomDims, safePreset.walls, startZ)
+                listenerPose = resetPose
+                val effNext = effectiveListenerPose(resetPose)
+                player.updateListenerPose(effNext)
+                syncHeldSpeakerWithPose(effNext)
+                vibrate(30L, 150)
+                sfx.playTurnTick()
+                speak("Về giữa phòng.")
+            }
+
+            EnvironmentRoomAction.RECENTER_HEAD_TRACKING -> {
+                if (!headTracker.isAvailable) {
+                    vibrate(60L, 200)
+                    sfx.playLimitError()
+                    speak("Không có cảm biến xoay.")
+                } else {
+                    if (!headTrackingEnabled) {
+                        headTrackingEnabled = true
+                        headTracker.start()
+                    }
+                    headTracker.recenter()
+                    headOrientationRef.yawDeg = 0f
+                    headOrientationRef.pitchDeg = 0f
+                    headOrientationRef.lastUiYawDeg = 0f
+                    uiHeadYawDeg = 0f
+                    player.updateListenerPose(effectiveListenerPose())
+                    vibrate(25L, 140)
+                    sfx.playTurnTick()
+                    speak("Đã căn giữa.")
+                }
+            }
+
+            EnvironmentRoomAction.SEEK_ALL_BACKWARD, EnvironmentRoomAction.SEEK_ALL_FORWARD -> {
+                val list = placedDevices
+                if (list.isEmpty()) {
+                    vibrate(50L, 180)
+                    speak("Chưa có loa nào.")
+                } else {
+                    val isFwd = action == EnvironmentRoomAction.SEEK_ALL_FORWARD
+                    val delta = if (isFwd) 10f else -10f
+                    val seenGroups = HashSet<String>()
+                    for (dev in list) {
+                        val gid = dev.stereoGroupId
+                        if (gid == null || seenGroups.add(gid)) {
+                            player.seekDeviceBySeconds(dev.id, delta)
+                        }
+                    }
+                    vibrate(25L, 130)
+                    sfx.playAdjustTick(isFwd)
+                    speak(if (isFwd) "Tua tới 10 giây." else "Tua lùi 10 giây.")
+                }
             }
         }
     }

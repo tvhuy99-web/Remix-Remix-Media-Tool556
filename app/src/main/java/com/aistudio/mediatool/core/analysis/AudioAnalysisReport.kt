@@ -64,20 +64,19 @@ internal data class AudioAnalysisReport(
     }
 
     fun warnings(ceiling: Double): List<String> = buildList {
-        if (silent) add("Tệp hoàn toàn im lặng.")
-        if (truePeakOversampling == 1 && !silent) add("Ở 192 kHz, đỉnh thực chỉ là đỉnh mẫu số; không nội suy giữa mẫu.")
+        if (silent) add("Tệp im lặng.")
         if (truePeakDbtp != null && truePeakDbtp > ceiling + 0.005)
-            add("Đỉnh âm thanh cao hơn mức tham chiếu; cân nhắc giảm âm lượng khi xuất.")
-        if (overScaleSamples > 0) add("Có mẫu vượt toàn thang; có thể vỡ tiếng khi phát hoặc chuyển sang PCM số nguyên.")
-        else if (fullScaleSamples > 0) add("Có mẫu chạm giới hạn. Hãy nghe lại đoạn được đánh dấu; chưa đủ bằng chứng khẳng định vỡ tiếng.")
-        balanceDb?.let { if (kotlin.math.abs(it) > 3.0) add("Một bên trái/phải lớn hơn đáng kể. Có thể là chủ ý của bản phối.") }
+            add("Đỉnh thực vượt giới hạn.")
+        if (overScaleSamples > 0) add("Có mẫu vượt toàn thang.")
+        else if (fullScaleSamples > 0) add("Có mẫu chạm giới hạn.")
+        balanceDb?.let { if (kotlin.math.abs(it) > 3.0) add("Lệch âm lượng trái/phải.") }
         if (source.channels == 2 && channelRmsDbfs.count { it == null } == 1)
             add("Một kênh không có tín hiệu.")
         if (correlation != null && correlation < -0.1)
-            add("Hai kênh có tương quan âm; hãy kiểm tra khi nghe bằng loa mono.")
-        if (dcOffsets.any { kotlin.math.abs(it) > 0.01 }) add("Có độ lệch tín hiệu đáng chú ý (DC offset).")
-        if (integratedLufs == null && !silent) add("Không đủ tín hiệu đủ lớn hoặc đủ dài để xác định độ lớn toàn bài.")
-        if (source.audioStreams > 1) add("Chỉ phân tích luồng âm thanh đầu tiên; tệp có nhiều luồng.")
+            add("Tương quan pha âm.")
+        if (dcOffsets.any { kotlin.math.abs(it) > 0.01 }) add("Có độ lệch DC.")
+        if (integratedLufs == null && !silent) add("Không đủ tín hiệu để đo LUFS.")
+        if (source.audioStreams > 1) add("Chỉ đo luồng âm thanh đầu tiên.")
     }
 
     companion object {

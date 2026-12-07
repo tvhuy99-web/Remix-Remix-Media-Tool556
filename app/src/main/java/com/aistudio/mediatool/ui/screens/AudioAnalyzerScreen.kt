@@ -101,11 +101,8 @@ internal fun AudioAnalyzerScreen(
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement=Arrangement.spacedBy(12.dp)) {
             if (state.first == null) {
-                Text("Kiểm tra bản nhạc hoặc bản ghi âm",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.SemiBold)
-                Text("Biết âm thanh có quá lớn, lệch trái/phải hay có điểm cần lưu ý. Không thay đổi tệp gốc.")
                 Button(onClick={chooseA.launch(arrayOf("audio/*","video/*","application/ogg"))},
                     enabled=!state.busy,modifier=Modifier.fillMaxWidth()) { Text("Chọn âm thanh hoặc video") }
-                Text("Phân tích ngoại tuyến · Mono/stereo · 8–192 kHz",style=MaterialTheme.typography.bodySmall)
             } else {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
@@ -148,9 +145,6 @@ internal fun AudioAnalyzerScreen(
                     0 -> Overview(a,profile,{profile=it},detailed,{detailed=!detailed})
                     1 -> AnalysisCharts(a,chart,{chart=it},!state.busy && a.source.audioStreams==1,::jumpTo)
                     else -> {
-                        Text("So sánh trước và sau",style=MaterialTheme.typography.titleMedium)
-                        Text("Chọn bản thứ hai để so sánh các số đo và nghe ở cùng vị trí. Ứng dụng không sửa hai tệp.",
-                            style=MaterialTheme.typography.bodySmall)
                         OutlinedButton(onClick={chooseB.launch(arrayOf("audio/*","video/*","application/ogg"))},
                             enabled=!state.busy,modifier=Modifier.fillMaxWidth()) {
                             Text(state.second?.let {"Đổi bản so sánh"} ?: "Chọn bản so sánh")
@@ -175,8 +169,6 @@ internal fun AudioAnalyzerScreen(
                 }
                 OutlinedButton(onClick={export.launch("phan_tich_am_thanh.json")},enabled=!state.busy,
                     modifier=Modifier.fillMaxWidth()){Text("Lưu báo cáo kỹ thuật (JSON)")}
-                Text("Kết quả chỉ mô tả tín hiệu, không chấm điểm hay/dở hay khẳng định nguồn lossless.",
-                    style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -188,37 +180,32 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
     val target=targets[profile]
     val warnings=report.warnings(-1.0)
     val balance=report.balanceDb
-    Text("Kết quả kiểm tra",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-    Text(if(warnings.isEmpty()) "Không phát hiện bất thường theo các tiêu chí đang đo."
-        else "${warnings.size} điểm cần lưu ý",color=if(warnings.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+    Text(if(warnings.isEmpty()) "Bình thường"
+        else "${warnings.size} cảnh báo",color=if(warnings.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
     ChoiceMenu("Mức âm lượng tham chiếu",profiles,profile,onProfile)
     Metric("Âm lượng toàn bài",report.integratedLufs?.let {
         val delta=it-target
         if(abs(delta)<=1.0) "Gần mức tham chiếu" else if(delta>0) "Lớn hơn mức tham chiếu" else "Nhỏ hơn mức tham chiếu"
-    } ?: "Chưa xác định","Mức tham chiếu chỉ để so sánh, không phải điểm chất lượng.")
+    } ?: "Chưa xác định")
     Metric("Nguy cơ vỡ tiếng",when {
         report.silent -> "Im lặng"
         report.truePeakDbtp==null -> "Chưa xác định"
         report.truePeakDbtp>0 -> "Có đỉnh vượt giới hạn"
         report.truePeakDbtp> -1.0 -> "Hơi sát giới hạn"
-        else -> "Có khoảng dự phòng"
-    },"Đỉnh vượt giới hạn có thể gây méo khi phát; không khẳng định bản thu đã vỡ tiếng.")
+        else -> "An toàn"
+    })
     Metric("Cân bằng trái / phải",when {
-        report.source.channels==1 -> "Một kênh (mono)"
+        report.source.channels==1 -> "Mono"
         report.silent -> "Không có tín hiệu"
         balance==null -> "Một bên không có tín hiệu"
-        abs(balance)<=3.0 -> "Gần cân bằng"
-        balance>0 -> "Bên trái lớn hơn"
-        else -> "Bên phải lớn hơn"
+        abs(balance)<=3.0 -> "Cân bằng"
+        balance>0 -> "Trái lớn hơn"
+        else -> "Phải lớn hơn"
     })
-    Metric("Tín hiệu chạm giới hạn",if(report.fullScaleSamples==0L) "Không phát hiện" else "Có ${report.fullScaleSamples} mẫu",
-        "Cần nghe lại vùng được đánh dấu trong biểu đồ nếu có.")
-    Metric("Âm lượng thay đổi",report.loudnessRangeLu?.let { "${number(it)} LU" } ?: "Chưa xác định",
-        "Độ chênh giữa các đoạn lớn và nhỏ; xem biểu đồ để nghe lại.")
+    Metric("Tín hiệu chạm giới hạn",if(report.fullScaleSamples==0L) "Không" else "${report.fullScaleSamples} mẫu")
+    Metric("Âm lượng thay đổi",report.loudnessRangeLu?.let { "${number(it)} LU" } ?: "Chưa xác định")
     if(report.findings.quietRegions.isNotEmpty())
-        Metric("Đoạn rất nhỏ hoặc im lặng",
-            "${report.findings.quietRegions.size + report.findings.omittedQuietRegions} vùng",
-            "Có thể là khoảng nghỉ chủ ý; xem tab Biểu đồ.")
+        Metric("Đoạn im lặng", "${report.findings.quietRegions.size + report.findings.omittedQuietRegions} vùng")
     if(warnings.isNotEmpty()) {
         HorizontalDivider()
         warnings.forEach { Text("• $it",style=MaterialTheme.typography.bodyMedium) }
@@ -227,30 +214,27 @@ private fun Overview(report: AudioAnalysisReport, profile: Int, onProfile:(Int)-
         Text(if(detailed)"Ẩn thông số kỹ thuật" else "Xem thông số kỹ thuật")
     }
     if(detailed) {
-        Metric("Độ lớn tích hợp",number(report.integratedLufs,"LUFS"),"Mục tiêu: $target LUFS; chênh lệch ${number(report.integratedLufs?.minus(target),"LU")}")
-        Metric("Đỉnh thực (ước lượng)",number(report.truePeakDbtp,"dBTP"),
-            if(report.truePeakOversampling==1) "Ở 192 kHz, thư viện dùng đỉnh mẫu số, không nội suy."
-            else "Nội suy ×${report.truePeakOversampling}; trần tham chiếu −1 dBTP.")
+        Metric("Độ lớn tích hợp",number(report.integratedLufs,"LUFS"),"Chênh ${number(report.integratedLufs?.minus(target),"LU")}")
+        Metric("Đỉnh thực",number(report.truePeakDbtp,"dBTP"))
         Metric("Vị trí đỉnh mẫu",report.peakFrame?.let { preciseTime(it,report.source.sampleRate) } ?: "—")
-        Metric("Độ phân giải FFT",number(report.source.sampleRate/4096.0,"Hz",2),"Biểu đồ trung bình; bỏ thành phần DC.")
+        Metric("Độ phân giải FFT",number(report.source.sampleRate/4096.0,"Hz",2))
         Metric("Cân bằng trái / phải",number(report.balanceDb,"dB"))
         Metric("Đỉnh mẫu số",number(report.samplePeakDbfs,"dBFS"))
-        Metric("Mức tín hiệu hiệu dụng",number(report.rmsDbfs,"dBFS"))
-        Metric("Chênh đỉnh và mức hiệu dụng",number(report.crestDb,"dB"))
+        Metric("Mức RMS",number(report.rmsDbfs,"dBFS"))
+        Metric("Crest factor",number(report.crestDb,"dB"))
         Metric("Tương quan pha",number(report.correlation,decimals=3))
         Metric("Mẫu vượt toàn thang",report.overScaleSamples.toString())
-        Metric("Độ lệch tín hiệu DC",report.dcOffsets.joinToString(" / "){number(it,decimals=6)})
-        Metric("Độ sâu bit khai báo",report.source.bits?.let{"$it-bit"} ?: "Không khai báo")
-        Metric("Định dạng",report.source.codec.ifBlank{"Không rõ"},
-            if(report.source.losslessCodec)"Codec lossless; chưa xác định nguồn gốc trước đó" else "Không xác nhận lossless")
-        Metric("Số frame đã đo",report.frames.toString())
-        Metric("Số luồng âm thanh",report.source.audioStreams.toString(),"Đã phân tích luồng đầu tiên")
+        Metric("Độ lệch DC",report.dcOffsets.joinToString(" / "){number(it,decimals=6)})
+        Metric("Độ sâu bit",report.source.bits?.let{"$it-bit"} ?: "Không rõ")
+        Metric("Định dạng",report.source.codec.ifBlank{"Không rõ"})
+        Metric("Số frame",report.frames.toString())
+        Metric("Số luồng âm thanh",report.source.audioStreams.toString())
     }
 }
 
 @Composable
 private fun Metric(label:String,value:String,description:String=""){
-    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(2.dp)){
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},verticalArrangement=Arrangement.spacedBy(2.dp)){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
             Text(label,modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
             Text(value,modifier=Modifier.weight(1f),fontWeight=FontWeight.SemiBold)
@@ -293,49 +277,39 @@ private fun AnalysisCharts(report: AudioAnalysisReport,chart:Int,onChart:(Int)->
                         Text(number(shares[i]*100,"%",0))
                     }
                 }
-            } ?: Text("Không đủ năng lượng phổ để tính tỷ lệ.")
-            Text("Dải trầm dưới 250 Hz, trung 250–2.000 Hz, cao từ 2.000 Hz. Không có tỷ lệ lý tưởng cho mọi bản nhạc.",
-                style=MaterialTheme.typography.bodySmall)
+            } ?: Text("Không đủ tín hiệu phổ.")
         }
         1->{
             SpectrogramChart(report)
-            Text("Màu sáng hơn thể hiện năng lượng lớn hơn. Biểu đồ tổng hợp các cửa sổ FFT; không phân biệt riêng được tần số thấp hơn độ phân giải FFT.",
-                style=MaterialTheme.typography.bodySmall)
         }
         2->{
             VolumeChart(report)
-            Text("Mức tín hiệu theo thời gian. Các vùng có mẫu chạm giới hạn được đánh dấu; đây không phải kết luận bản ghi đã vỡ tiếng.",
-                style=MaterialTheme.typography.bodySmall)
-            if(report.source.hasVideo) Text("Mốc thời gian được tính trên phần âm thanh đã giải mã; vị trí nghe trong video có thể lệch.",
-                style=MaterialTheme.typography.bodySmall)
             FindingRegions("Tín hiệu chạm giới hạn",report.findings.fullScaleRegions,
                 report.findings.omittedFullScaleRegions,report.source.sampleRate,canSeek,onSeek,true)
-            FindingRegions("Đoạn rất nhỏ hoặc im lặng",report.findings.quietRegions,
+            FindingRegions("Đoạn im lặng",report.findings.quietRegions,
                 report.findings.omittedQuietRegions,report.source.sampleRate,canSeek,onSeek,false)
-            Text("Vùng rất nhỏ: các khối có đỉnh không quá −60 dBFS, kéo dài ít nhất 1 giây. Không phải phép đo nhiễu nền.",
-                style=MaterialTheme.typography.bodySmall)
         }
         else->{
-            if(report.source.channels==1) Text("Đây là nguồn mono, không có hai kênh để so sánh.")
+            if(report.source.channels==1) Text("Nguồn mono.")
             else{
                 report.channelRmsDbfs.forEachIndexed { i,db ->
-                    Text(if(i==0)"Bên trái" else "Bên phải")
-                    LinearProgressIndicator(progress={(((db ?: -80.0)+80)/80).toFloat().coerceIn(0f,1f)},
-                        modifier=Modifier.fillMaxWidth())
-                    Text(number(db,"dBFS"),style=MaterialTheme.typography.bodySmall)
+                    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+                        Text("${if(i==0)"Bên trái" else "Bên phải"}: ${number(db,"dBFS")}")
+                        LinearProgressIndicator(progress={(((db ?: -80.0)+80)/80).toFloat().coerceIn(0f,1f)},
+                            modifier=Modifier.fillMaxWidth())
+                    }
                 }
-                Metric("Độ tương thích hai kênh",number(report.correlation,decimals=2),
-                    "−1: ngược pha · +1: cùng pha. Số âm kéo dài có thể gây mất tín hiệu khi nghe mono.")
+                Metric("Tương quan pha",number(report.correlation,decimals=2))
                 val negative = report.timeline.filter{(it.minCorrelation ?: 0.0)<-0.3}
                 negative.take(8).forEach{point ->
                     Row(verticalAlignment=Alignment.CenterVertically) {
-                        Text("Có khối tín hiệu tương quan âm trong vùng ${time(point.startFrame*1000/report.source.sampleRate)} – "+
+                        Text("Ngược pha ${time(point.startFrame*1000/report.source.sampleRate)} – "+
                             time((point.startFrame+point.frames)*1000/report.source.sampleRate),
                             modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodySmall)
                         if(canSeek) TextButton(onClick={onSeek(point.startFrame*1000/report.source.sampleRate)}){Text("Tới đoạn")}
                     }
                 }
-                if(negative.size>8) Text("Còn ${negative.size-8} vùng trong báo cáo.",style=MaterialTheme.typography.bodySmall)
+                if(negative.size>8) Text("Còn ${negative.size-8} vùng khác.",style=MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -363,8 +337,7 @@ private fun FindingRegions(title:String,regions:List<AnalysisRegion>,omitted:Lon
     if(regions.size>4) TextButton(onClick={expanded=!expanded}){
         Text(if(expanded)"Thu gọn" else "Xem tất cả ${regions.size} vùng đã lưu")
     }
-    if(omitted>0) Text("Còn $omitted vùng không lưu chi tiết để giới hạn bộ nhớ. Tổng số mẫu vẫn được đo đầy đủ.",
-        style=MaterialTheme.typography.bodySmall)
+    if(omitted>0) Text("Còn $omitted vùng khác.", style=MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -439,8 +412,7 @@ private fun Waveform(report:AudioAnalysisReport,position:Long){
 @Composable
 private fun AnalyzerAudition(uri:Uri,report:AudioAnalysisReport,gain:Float,busy:Boolean,seekRequest:Pair<Long,Long>?){
     if(report.source.audioStreams>1){
-        Text("Nghe thử chưa hỗ trợ chọn luồng đối với tệp nhiều luồng. Kết quả đo thuộc luồng đầu tiên.",
-            style=MaterialTheme.typography.bodySmall)
+        Text("Chưa hỗ trợ nghe thử tệp nhiều luồng.", style=MaterialTheme.typography.bodySmall)
         return
     }
     val context=LocalContext.current
@@ -498,7 +470,7 @@ private fun AnalyzerAudition(uri:Uri,report:AudioAnalysisReport,gain:Float,busy:
             else{if(player.playbackState==Player.STATE_ENDED)player.seekTo(0);player.play()}
         },enabled=!busy&&!playbackError){Text(if(playing)"Tạm dừng" else "Nghe thử")}
     }
-    if(playbackError)Text("Định dạng này đo được nhưng trình phát thiết bị không mở được.",style=MaterialTheme.typography.bodySmall)
+    if(playbackError)Text("Không phát được định dạng này.",style=MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -527,8 +499,4 @@ private fun CompareReports(a:AudioAnalysisReport,b:AudioAnalysisReport){
         difference>0 -> "Bản B lớn hơn bản A khoảng ${number(difference,"LU")}."
         else -> "Bản B nhỏ hơn bản A khoảng ${number(-difference,"LU")}."
     },style=MaterialTheme.typography.bodyMedium)
-    if(abs(a.durationMs-b.durationMs)>100L || a.source.hasVideo || b.source.hasVideo)
-        Text("Nghe cùng vị trí thời gian không có nghĩa hai bản đã căn chỉnh từng mẫu. Video có thể có độ lệch thời gian.",
-            style=MaterialTheme.typography.bodySmall)
-    Text("Các thay đổi không tự động đồng nghĩa chất lượng tốt hơn. Hãy nghe cả hai bản.",style=MaterialTheme.typography.bodySmall)
 }

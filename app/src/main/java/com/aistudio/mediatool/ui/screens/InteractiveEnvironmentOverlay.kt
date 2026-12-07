@@ -1885,6 +1885,53 @@ fun InteractiveEnvironmentOverlay(
                     speak(if (isFwd) "Tua tới 10 giây." else "Tua lùi 10 giây.")
                 }
             }
+
+            EnvironmentRoomAction.TURN_AROUND -> {
+                val nextYaw = ((listenerPose.yawDeg + 180f) + 540f) % 360f - 180f
+                val nextPose = listenerPose.copy(yawDeg = nextYaw)
+                listenerPose = nextPose
+                val effNext = effectiveListenerPose(nextPose)
+                player.updateListenerPose(effNext)
+                syncHeldSpeakerWithPose(effNext)
+                vibrate(25L, 120)
+                sfx.playTurnTick()
+                speak("Hướng ${formatFacingVi(effNext.yawDeg)}")
+            }
+
+            EnvironmentRoomAction.RESTART_ALL_SPEAKERS -> {
+                val list = placedDevices
+                if (list.isEmpty()) {
+                    vibrate(50L, 180)
+                    speak("Chưa có loa nào.")
+                } else {
+                    val seenGroups = HashSet<String>()
+                    for (dev in list) {
+                        val gid = dev.stereoGroupId
+                        if (gid == null || seenGroups.add(gid)) {
+                            player.seekDeviceBySeconds(dev.id, -(dev.durationSeconds + 1f))
+                        }
+                    }
+                    vibrate(25L, 140)
+                    sfx.playAdjustTick(false)
+                    speak("Về đầu bài.")
+                }
+            }
+
+            EnvironmentRoomAction.TOGGLE_HEAD_TRACKING -> {
+                handleEnvSettingAdjust(EnvironmentSettingItem.HEAD_TRACKING, isUp = true)
+            }
+
+            EnvironmentRoomAction.TOGGLE_MOVEMENT_MODE -> {
+                handleEnvSettingAdjust(EnvironmentSettingItem.MOVEMENT_MODE, isUp = true)
+            }
+
+            EnvironmentRoomAction.OPEN_ENVIRONMENT_SETTINGS -> {
+                focusedEnvSettingIdx = 0
+                menuState = EnvironmentMenuState.ENVIRONMENT_SETTINGS
+                vibrate(35L, 160)
+                sfx.playMenuOpen()
+                speak("Thiết lập môi trường. ${describeEnvSetting(EnvironmentSettingItem.entries[0])}")
+            }
         }
     }
 

@@ -29,7 +29,12 @@ enum class EnvironmentRoomAction(
     RESET_LISTENER_POSITION("reset_listener_position", "Về giữa phòng", null),
     RECENTER_HEAD_TRACKING("recenter_head_tracking", "Căn giữa góc xoay", null),
     SEEK_ALL_BACKWARD("seek_all_backward", "Tua lùi 10 giây", null),
-    SEEK_ALL_FORWARD("seek_all_forward", "Tua tới 10 giây", null);
+    SEEK_ALL_FORWARD("seek_all_forward", "Tua tới 10 giây", null),
+    TURN_AROUND("turn_around", "Quay ngược 180 độ", null),
+    RESTART_ALL_SPEAKERS("restart_all_speakers", "Phát lại từ đầu tất cả", null),
+    TOGGLE_HEAD_TRACKING("toggle_head_tracking", "Bật / Tắt xoay theo điện thoại", null),
+    TOGGLE_MOVEMENT_MODE("toggle_movement_mode", "Đổi kiểu di chuyển", null),
+    OPEN_ENVIRONMENT_SETTINGS("open_environment_settings", "Thiết lập môi trường", null);
 
     companion object {
         fun fromActionId(id: String?): EnvironmentRoomAction? =

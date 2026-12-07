@@ -81,8 +81,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aistudio.mediatool.core.spatial.HeadTrackingController
+import com.aistudio.mediatool.core.spatial.HeadphoneEqParser
+import com.aistudio.mediatool.core.spatial.HeadphoneEqPreset
 import com.aistudio.mediatool.core.spatial.HeadphoneEqProfile
+import com.aistudio.mediatool.core.spatial.HrtfLibrary
 import com.aistudio.mediatool.core.spatial.HrtfSelection
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentRoomPreferences
+import com.aistudio.mediatool.core.spatial.environment.EnvironmentRoomUserSettings
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentAudioPlayer
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGesture
 import com.aistudio.mediatool.core.spatial.environment.EnvironmentGestureBindingsStore
@@ -134,6 +139,8 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     MOVEMENT_MODE("Kiểu di chuyển"),
     HEAD_TRACKING("Xoay theo điện thoại"),
     RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
+    HRTF("HRTF (Không gian tai nghe)"),
+    HEADPHONE_EQ("Bù tai nghe (EQ)"),
     LIVE_QUALITY("Chất lượng âm thanh"),
     IR_DURATION("Thời lượng phản xạ phòng"),
     DOPPLER("Đổi cao độ khi di chuyển"),
@@ -181,7 +188,11 @@ fun InteractiveEnvironmentOverlay(
     preset: SavedEnvironmentPreset,
     sofaHrtfPath: String? = null,
     headphoneEq: HeadphoneEqProfile? = null,
+    headphoneEqPreset: HeadphoneEqPreset = HeadphoneEqPreset.OFF,
+    customEqPath: String? = null,
     exportFormat: com.aistudio.mediatool.core.spatial.SoundstageExportFormat = com.aistudio.mediatool.core.spatial.SoundstageExportFormat.DEFAULT,
+    onSofaHrtfChanged: (String?) -> Unit = {},
+    onHeadphoneEqPresetChanged: (HeadphoneEqPreset) -> Unit = {},
     onExit: () -> Unit,
     hrtfLabel: String? = null,
 ) {
@@ -195,7 +206,8 @@ fun InteractiveEnvironmentOverlay(
 
     // Room creation can allocate large native convolution/simulation buffers.
     // Never do it in Compose's main-thread remember calculation.
-    val engineLoad = remember(safePreset.id, sofaHrtfPath, headphoneEq) {
+    val savedRoomSettings = remember { EnvironmentRoomPreferences.load(context) }
+    val engineLoad = remember(safePreset.id) {
         mutableStateOf<Result<EnvironmentAudioPlayer>?>(null)
     }
     LaunchedEffect(engineLoad) {
@@ -207,6 +219,7 @@ fun InteractiveEnvironmentOverlay(
                     initialPreset = safePreset,
                     sofaHrtfPath = sofaHrtfPath,
                     headphoneEq = headphoneEq,
+                    initialOptions = savedRoomSettings.simulationOptions,
                 )
                 check(owned?.isNativeReady == true) { "Không thể nạp HRTF hoặc Steam Audio ở chất lượng đã chọn." }
             }
@@ -247,9 +260,19 @@ fun InteractiveEnvironmentOverlay(
         }
         return
     }
-    // The overlay is reached only after Steam Audio successfully creates its HRTF.
-    val loadedHrtfLabel = if (!HrtfSelection.isFile(sofaHrtfPath)) "Steam Audio mặc định"
+    val initialHrtfLabel = if (!HrtfSelection.isFile(sofaHrtfPath)) "Steam Audio mặc định"
         else hrtfLabel ?: "SOFA cá nhân"
+    var activeSofaPath by remember(safePreset.id) { mutableStateOf(sofaHrtfPath) }
+    var activeHrtfLabel by remember(safePreset.id) { mutableStateOf(initialHrtfLabel) }
+    var hrtfOptions by remember { mutableStateOf<List<Pair<String?, String>>>(listOf(null to "Steam Audio mặc định")) }
+    LaunchedEffect(Unit) {
+        val entries = withContext(Dispatchers.IO) { runCatching { HrtfLibrary(context).list() }.getOrDefault(emptyList()) }
+        hrtfOptions = listOf<Pair<String?, String>>(null to "Steam Audio mặc định") + entries.map { it.path to it.name }
+    }
+    var activeEqPreset by remember(safePreset.id) { mutableStateOf(headphoneEqPreset) }
+    var activeEqProfile by remember(safePreset.id) {
+        mutableStateOf(headphoneEq ?: HeadphoneEqParser.resolve(headphoneEqPreset, customEqPath))
+    }
     val sfx = remember { EnvironmentSoundEffects(context) }
     val hostView = LocalView.current
     val floorMat = safePreset.floorMaterial ?: safePreset.defaultMaterial
@@ -269,7 +292,7 @@ fun InteractiveEnvironmentOverlay(
     var listenerPose by remember(safePreset.id) {
         mutableStateOf(findSafeListenerSpawnPose(roomDims, safePreset.walls, startZ))
     }
-    var stepMeters by remember { mutableFloatStateOf(0.5f) }
+    var stepMeters by remember { mutableFloatStateOf(savedRoomSettings.stepMeters) }
     var heldDeviceId by remember { mutableStateOf<String?>(null) }
     var lastNearbyDeviceId by remember { mutableStateOf<String?>(null) }
     var isLoadingDevice by remember { mutableStateOf(false) }
@@ -311,10 +334,23 @@ fun InteractiveEnvironmentOverlay(
     var focusedControlIdx by remember { mutableIntStateOf(0) }
     var focusedEnvSettingIdx by remember { mutableIntStateOf(0) }
     var deleteConfirmArmedForId by remember { mutableStateOf<String?>(null) }
-    var liveSimOptions by remember { mutableStateOf(EnvironmentSimulationOptions()) }
+    var liveSimOptions by remember { mutableStateOf(player.currentSimulationOptions) }
     var isSwitchingQuality by remember { mutableStateOf(false) }
-    var moveRelativeToFacing by remember { mutableStateOf(false) }
-    var headTrackingEnabled by remember { mutableStateOf(false) }
+    var moveRelativeToFacing by remember { mutableStateOf(savedRoomSettings.moveRelativeToFacing) }
+    var headTrackingEnabled by remember { mutableStateOf(savedRoomSettings.headTrackingEnabled) }
+    LaunchedEffect(liveSimOptions, moveRelativeToFacing, headTrackingEnabled, stepMeters) {
+        withContext(Dispatchers.IO) {
+            EnvironmentRoomPreferences.save(
+                context,
+                EnvironmentRoomUserSettings(
+                    simulationOptions = liveSimOptions,
+                    moveRelativeToFacing = moveRelativeToFacing,
+                    headTrackingEnabled = headTrackingEnabled,
+                    stepMeters = stepMeters,
+                ),
+            )
+        }
+    }
     val headOrientationRef = remember { HeadOrientationRef() }
     var uiHeadYawDeg by remember { mutableFloatStateOf(0f) }
 
@@ -610,8 +646,8 @@ fun InteractiveEnvironmentOverlay(
                     devices = placedDevices,
                     customFileName = customName,
                     simulationOptions = liveSimOptions,
-                    sofaHrtfPath = sofaHrtfPath,
-                    headphoneEq = headphoneEq,
+                    sofaHrtfPath = activeSofaPath,
+                    headphoneEq = activeEqProfile,
                     exportFormat = exportFormat,
                     onProgress = { exportProgress = it },
                 )
@@ -723,6 +759,8 @@ fun InteractiveEnvironmentOverlay(
             }
         EnvironmentSettingItem.RECENTER_HEAD_TRACKING ->
             if (headTrackingEnabled) "Căn giữa lại góc xoay: Sẵn sàng" else "Căn giữa lại góc xoay: Cần bật xoay theo điện thoại"
+        EnvironmentSettingItem.HRTF -> "HRTF: $activeHrtfLabel"
+        EnvironmentSettingItem.HEADPHONE_EQ -> "Bù tai nghe (EQ): ${activeEqPreset.label}"
         EnvironmentSettingItem.DOPPLER -> "Đổi cao độ khi di chuyển: " + if (liveSimOptions.enableDoppler) "Bật" else "Tắt"
         EnvironmentSettingItem.LIVE_QUALITY -> "Chất lượng âm thanh: " + when (liveSimOptions.qualityTier) {
             EnvironmentQualityTier.MOBILE_BALANCED -> "Cân bằng"
@@ -798,6 +836,59 @@ fun InteractiveEnvironmentOverlay(
                     sfx.playTurnTick()
                     speak("Đã căn giữa lại góc xoay.")
                 }
+            }
+            EnvironmentSettingItem.HRTF -> {
+                if (isLoadingDevice) {
+                    speak("Đang nạp loa. Hãy thử lại.")
+                    return
+                }
+                val options = hrtfOptions
+                if (options.size <= 1) {
+                    vibrate(60L, 200)
+                    sfx.playLimitError()
+                    speak("Chưa có tệp HRTF khác trong thư viện.")
+                    return
+                }
+                val currentKey = activeSofaPath.takeIf { HrtfSelection.isFile(it) }
+                val curIdx = options.indexOfFirst { it.first == currentKey }.let { if (it < 0) 0 else it }
+                val nextIdx = (curIdx + if (isUp) 1 else options.size - 1) % options.size
+                val (nextPath, nextLabel) = options[nextIdx]
+                isSwitchingQuality = true
+                speak("Đang nạp HRTF $nextLabel.")
+                scope.launch {
+                    try {
+                        player.changeSofaHrtf(nextPath)
+                        activeSofaPath = nextPath
+                        activeHrtfLabel = nextLabel
+                        onSofaHrtfChanged(nextPath)
+                        vibrate(25L, 140)
+                        sfx.playAdjustTick(isUp)
+                        speak("HRTF: $nextLabel. Nhấn phát để tiếp tục.")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        sfx.playLimitError()
+                        speak(error.message ?: "Không thể nạp HRTF.")
+                        Toast.makeText(context, error.message ?: "Không thể nạp HRTF.", Toast.LENGTH_LONG).show()
+                    } finally {
+                        isSwitchingQuality = false
+                    }
+                }
+            }
+            EnvironmentSettingItem.HEADPHONE_EQ -> {
+                val available = HeadphoneEqPreset.entries.filter {
+                    it != HeadphoneEqPreset.CUSTOM_AUTOEQ || customEqPath != null
+                }
+                val curIdx = available.indexOf(activeEqPreset).coerceAtLeast(0)
+                val nextPreset = available[(curIdx + if (isUp) 1 else available.size - 1) % available.size]
+                val profile = HeadphoneEqParser.resolve(nextPreset, customEqPath)
+                player.updateHeadphoneEq(profile)
+                activeEqPreset = nextPreset
+                activeEqProfile = profile
+                onHeadphoneEqPresetChanged(nextPreset)
+                vibrate(25L, 140)
+                sfx.playAdjustTick(isUp)
+                speak("Bù tai nghe: ${nextPreset.label}.")
             }
             EnvironmentSettingItem.DOPPLER -> {
                 val next = liveSimOptions.copy(enableDoppler = !liveSimOptions.enableDoppler)
@@ -1343,6 +1434,8 @@ fun InteractiveEnvironmentOverlay(
                 if (currentItem == EnvironmentSettingItem.MOVEMENT_MODE ||
                     currentItem == EnvironmentSettingItem.HEAD_TRACKING ||
                     currentItem == EnvironmentSettingItem.RECENTER_HEAD_TRACKING ||
+                    currentItem == EnvironmentSettingItem.HRTF ||
+                    currentItem == EnvironmentSettingItem.HEADPHONE_EQ ||
                     currentItem == EnvironmentSettingItem.LIVE_QUALITY ||
                     currentItem == EnvironmentSettingItem.IR_DURATION ||
                     currentItem == EnvironmentSettingItem.DOPPLER
@@ -1463,7 +1556,7 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(25L, 120)
                 val rt60 = player.readAverageRt60Seconds()
                 val rt60Text = if (rt60 != null) " Độ vang trung bình ${formatCoord(rt60)} giây." else ""
-                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa. HRTF đã nạp: $loadedHrtfLabel.$rt60Text")
+                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa. HRTF đã nạp: $activeHrtfLabel.$rt60Text")
             }
 
             EnvironmentRoomAction.TOGGLE_STEP_SIZE -> {
@@ -1859,7 +1952,7 @@ fun InteractiveEnvironmentOverlay(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF58A6FF),
                             )
-                            Text("HRTF đã nạp: $loadedHrtfLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
+                            Text("HRTF đã nạp: $activeHrtfLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
                         }
 
                         if (menuState == EnvironmentMenuState.ROOM) {

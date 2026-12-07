@@ -15,14 +15,14 @@ import kotlinx.coroutines.ensureActive
  * defect. Never align, normalize, invert or otherwise modify separated stems. */
 internal object StemQualityInspector {
     private const val BLOCK = 4096
-    private const val RATE = 48000
+    private const val DEFAULT_RATE = 48000
     data class Track(val frames: Long, val peak: Double, val rms: Double, val stereoCorrelation: Double?)
     data class PairPhase(val first: Int, val second: Int, val correlation: Double?)
     data class Lag(val frames: Int, val correlation: Double)
     data class Reconstruction(val frames: Long, val relativeRmsError: Double?, val correlation: Double?,
                               val gainDeltaDb: Double?, val lags: List<Lag>)
     data class Report(val tracks: List<Track>, val pairs: List<PairPhase>, val mixPeak: Double,
-                      val reconstruction: Reconstruction?, val referenceUnavailable: String?) {
+                      val reconstruction: Reconstruction?, val referenceUnavailable: String?, val sampleRate: Int = DEFAULT_RATE) {
         val durationSpreadFrames get() = tracks.maxOf { it.frames } - tracks.minOf { it.frames }
         val silentTracks get() = tracks.count { it.rms < 1e-8 }
         // A global sum-vs-reference lag only; never attribute it to one stem.
@@ -61,7 +61,7 @@ internal object StemQualityInspector {
         override fun close() = raf.close()
     }
 
-    suspend fun inspect(stems: List<File>, reference: File? = null, referenceUnavailable: String? = null): Report {
+    suspend fun inspect(stems: List<File>, reference: File? = null, referenceUnavailable: String? = null, sampleRate: Int = DEFAULT_RATE): Report {
         require(stems.size in 1..6)
         val readers = mutableListOf<Reader>()
         try {
@@ -130,19 +130,20 @@ internal object StemQualityInspector {
                 Reconstruction(it.frames, if (referenceEnergy > 1e-20) sqrt(error/referenceEnergy) else null,
                     corr(dot, mixEnergy, referenceEnergy),
                     if (mixEnergy > 1e-20 && referenceEnergy > 1e-20) 10.0*log10(mixEnergy/referenceEnergy) else null,
-                    measureLags(stems, it.file, minOf(lengths.max(), it.frames)))
+                    measureLags(stems, it.file, minOf(lengths.max(), it.frames), sampleRate))
             }
-            return Report(tracks, phase, mixPeak, reconstruction, referenceUnavailable)
+            return Report(tracks, phase, mixPeak, reconstruction, referenceUnavailable, sampleRate)
         } finally { readers.forEach { runCatching { it.close() } } }
     }
 
     // Diagnostic lag estimate from three independent broadband windows. Positive
     // means the reconstructed mix is late. Ambiguous/repetitive/silent windows
     // deliberately return no result. Full-resolution refinement is integer only.
-    private suspend fun measureLags(stems: List<File>, reference: File, overlap: Long): List<Lag> {
-        val margin = RATE / 4
-        val step = 24
-        val size = 4800
+    private suspend fun measureLags(stems: List<File>, reference: File, overlap: Long, sampleRate: Int): List<Lag> {
+        val rate = sampleRate.coerceIn(8_000, 192_000)
+        val margin = rate / 4
+        val step = (rate / 2_000).coerceAtLeast(1)
+        val size = (rate / 10).coerceAtLeast(step * 4)
         val span = size + margin*2
         if (overlap < span.toLong()*3) return emptyList()
         fun read(file: File, start: Long, count: Int): FloatArray {

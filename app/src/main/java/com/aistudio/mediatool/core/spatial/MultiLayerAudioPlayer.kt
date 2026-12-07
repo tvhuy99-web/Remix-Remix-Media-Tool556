@@ -11,6 +11,8 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -66,6 +68,7 @@ class MultiLayerAudioPlayer(
         val frames: Long = 0L,
         val speakerId: String? = null,
         val sourceUriText: String? = null,
+        val sampleRate: Int = DEFAULT_SAMPLE_RATE,
     )
 
     private class BufferedStereoPcmReader(private val raf: RandomAccessFile) {
@@ -233,6 +236,7 @@ class MultiLayerAudioPlayer(
     private var loading = false // guarded by playbackLock
     @Volatile private var loadedTracks: List<LoadedStemTrack> = emptyList()
     @Volatile private var totalFrames: Long = 0L
+    @Volatile private var activeSampleRate: Int = DEFAULT_SAMPLE_RATE
     private var playbackJob: Job? = null
     private var cacheDir: File? = null
 
@@ -240,6 +244,53 @@ class MultiLayerAudioPlayer(
     internal val stemQuality = _stemQuality.asStateFlow()
 
     fun currentTracks(): List<LoadedStemTrack> = loadedTracks
+
+    fun currentSampleRate(): Int = activeSampleRate
+
+    private fun probeSampleRate(file: File): Int? {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/") &&
+                    fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                ) {
+                    val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    if (sr in 8_000..192_000) return sr
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun probeSampleRate(uri: Uri): Int? {
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            return probeSampleRate(File(uri.path!!))
+        }
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/") &&
+                    fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                ) {
+                    val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    if (sr in 8_000..192_000) return sr
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
 
     fun updateConfig(config: SoundstageConfig) {
         desiredConfig.set(config.normalized())
@@ -292,20 +343,22 @@ class MultiLayerAudioPlayer(
             pinned = true
             val decoded = mutableListOf<LoadedStemTrack>()
             var maxFrames = 0L
-            MediaCachePins.retainFiles(stems.map { it.second }).use {
+            val targetRate = MediaCachePins.retainFiles(stems.map { it.second }).use {
+                val probedRate = stems.mapNotNull { probeSampleRate(it.second) }.maxOrNull() ?: DEFAULT_SAMPLE_RATE
                 for ((index, pair) in stems.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     val (layer, source) = pair
                     SpatialStorageBudget.requireDecode(source, workDir, 2)
                     val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
-                    val cmd = "-y -i \"${source.absolutePath}\" -map 0:a:0 -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
+                    val cmd = "-y -i \"${source.absolutePath}\" -map 0:a:0 -vn -ac 2 -ar $probedRate -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
                     val session = OwnedFfmpeg.execute(cmd)
                     if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile ||
                         pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) return@loadExclusive false
                     val frames = pcm.length() / BYTES_PER_FRAME
                     maxFrames = maxOf(maxFrames, frames)
-                    decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames)
+                    decoded += LoadedStemTrack(layer = layer, sourceFile = source, pcmFile = pcm, frames = frames, sampleRate = probedRate)
                 }
+                probedRate
             }
             if (maxFrames <= 0L) return@loadExclusive false
             MediaProcessingForegroundController.update(context, decodeTaskId, "Đang kiểm tra độ dài, pha và chất lượng các lớp")
@@ -317,13 +370,13 @@ class MultiLayerAudioPlayer(
                     val input = if (referenceUri.scheme == "file") referenceUri.path else
                         FFmpegKitConfig.getSafParameterForRead(context, referenceUri)
                     check(!input.isNullOrBlank())
-                    val command = "-y -i \"$input\" -map 0:a:0 -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${reference.absolutePath}\""
+                    val command = "-y -i \"$input\" -map 0:a:0 -vn -ac 2 -ar $targetRate -c:a pcm_f32le -f f32le \"${reference.absolutePath}\""
                     val result = OwnedFfmpeg.execute(command)
                     check(ReturnCode.isSuccess(result.returnCode) && reference.length() >= 8L && reference.length() % 8L == 0L)
                     true
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { referenceReason = "Không đọc được tệp gốc hoặc không đủ dung lượng đối chiếu."; false }
-                StemQualityInspector.inspect(decoded.map { it.pcmFile }, reference.takeIf { usable }, referenceReason)
+                StemQualityInspector.inspect(decoded.map { it.pcmFile }, reference.takeIf { usable }, referenceReason, targetRate)
             } finally { reference.delete() }
             currentCoroutineContext().ensureActive()
             // No suspension between admission and publication. Old PCM is still owned
@@ -332,12 +385,13 @@ class MultiLayerAudioPlayer(
                 check(!released.get()) { "Trình phát đã đóng" }
                 cacheDir = workDir
                 loadedTracks = decoded.toList()
+                activeSampleRate = targetRate
                 customSpeakerPoses.set(null)
                 _stemQuality.value = quality
                 totalFrames = maxFrames
                 seekTargetFrame.set(-1L)
                 _positionMs.value = 0L
-                _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+                _durationMs.value = maxFrames * 1_000L / targetRate
                 committedLoad = true
             }
             previousCache?.let { dir ->
@@ -386,11 +440,16 @@ class MultiLayerAudioPlayer(
                 ?: File(context.cacheDir, "soundstage_speakers_${java.util.UUID.randomUUID()}").apply { mkdirs() }
                     .also { cacheDir = it; MediaCachePins.pin(it) }
 
+            val targetSlots = speakers.take(MAX_SPEAKERS)
+            val targetRate = targetSlots.mapNotNull { slot ->
+                probeSampleRate(Uri.parse(slot.sourceUriText))
+                    ?: existingById[slot.id]?.takeIf { it.sourceUriText == slot.sourceUriText }?.sampleRate
+            }.maxOrNull() ?: DEFAULT_SAMPLE_RATE
             val decoded = mutableListOf<LoadedStemTrack>()
             var maxFrames = 0L
-            for ((index, slot) in speakers.take(MAX_SPEAKERS).withIndex()) {
+            for ((index, slot) in targetSlots.withIndex()) {
                 val cached = existingById[slot.id]
-                if (cached != null && cached.sourceUriText == slot.sourceUriText && cached.pcmFile.isFile && cached.frames > 0L) {
+                if (cached != null && cached.sourceUriText == slot.sourceUriText && cached.pcmFile.isFile && cached.frames > 0L && cached.sampleRate == targetRate) {
                     decoded += cached
                     if (cached.frames > maxFrames) maxFrames = cached.frames
                     continue
@@ -416,7 +475,7 @@ class MultiLayerAudioPlayer(
                     }.getOrThrow()
                     if (!copied) return@loadExclusive false
                     SpatialStorageBudget.requireDecode(localRaw, workDir, 2)
-                    val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $SAMPLE_RATE -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
+                    val cmd = "-y -i \"${localRaw.absolutePath}\" -map 0:a:0? -vn -ac 2 -ar $targetRate -c:a pcm_f32le -f f32le \"${pcm.absolutePath}\""
                     val session = OwnedFfmpeg.execute(cmd)
                     if (!ReturnCode.isSuccess(session.returnCode) || !pcm.isFile || pcm.length() < BYTES_PER_FRAME || pcm.length() % BYTES_PER_FRAME != 0L) {
                         pcm.delete()
@@ -431,6 +490,7 @@ class MultiLayerAudioPlayer(
                         frames = frames,
                         speakerId = slot.id,
                         sourceUriText = slot.sourceUriText,
+                        sampleRate = targetRate,
                     )
                 } finally {
                     localRaw.delete()
@@ -446,12 +506,13 @@ class MultiLayerAudioPlayer(
             synchronized(playbackLock) {
                 check(!released.get()) { "Trình phát đã đóng" }
                 loadedTracks = decoded.toList()
+                activeSampleRate = targetRate
                 totalFrames = maxFrames
                 seekTargetFrame.set(-1L)
                 customSpeakerPoses.set(speakers.take(decoded.size).map { it.pose.normalized() })
                 _stemQuality.value = null
                 _positionMs.value = 0L
-                _durationMs.value = maxFrames * 1_000L / SAMPLE_RATE
+                _durationMs.value = maxFrames * 1_000L / targetRate
                 committedLoad = true
             }
             // Retire stale PCM only after publishing the complete replacement.
@@ -495,7 +556,7 @@ class MultiLayerAudioPlayer(
     fun seekTo(ms: Long) {
         if (totalFrames <= 0L) return
         val clampedMs = ms.coerceIn(0L, _durationMs.value)
-        val frame = (clampedMs * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames - 1L)
+        val frame = (clampedMs * activeSampleRate / 1_000L).coerceIn(0L, totalFrames - 1L)
         seekTargetFrame.set(frame)
         _positionMs.value = clampedMs
     }
@@ -595,8 +656,9 @@ class MultiLayerAudioPlayer(
         playbackJob = scope.launch {
             _hrtfStatus.value = PreviewHrtfStatus(pending = true, requestedPath = desiredConfig.get().customSofaPath)
             val numObjects = tracks.size
+            val rate = tracks.first().sampleRate.coerceIn(8_000, 192_000)
             val minBuf = AudioTrack.getMinBufferSize(
-                SAMPLE_RATE,
+                rate,
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_FLOAT,
             ).coerceAtLeast(BLOCK_FRAMES * BYTES_PER_FRAME * 4)
@@ -616,7 +678,7 @@ class MultiLayerAudioPlayer(
                 )
                 .setAudioFormat(
                     AudioFormat.Builder()
-                        .setSampleRate(SAMPLE_RATE)
+                        .setSampleRate(rate)
                         .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .build(),
@@ -677,12 +739,12 @@ class MultiLayerAudioPlayer(
             val readers = mutableListOf<BufferedStereoPcmReader>()
             try {
                 check(audioTrack.state == AudioTrack.STATE_INITIALIZED &&
-                    audioTrack.sampleRate == SAMPLE_RATE && audioTrack.channelCount == 2 &&
+                    audioTrack.sampleRate == rate && audioTrack.channelCount == 2 &&
                     audioTrack.audioFormat == AudioFormat.ENCODING_PCM_FLOAT) {
-                    "Thiết bị không mở được đường phát Float32 stereo 48 kHz."
+                    "Thiết bị không mở được đường phát Float32 stereo $rate Hz."
                 }
                 var activeSession = RealtimeSpatialBridge.createMultiSession(
-                    sampleRate = SAMPLE_RATE,
+                    sampleRate = rate,
                     numObjects = numObjects,
                     frameSize = BLOCK_FRAMES,
                     sofaPath = activeSofaPath,
@@ -729,7 +791,7 @@ class MultiLayerAudioPlayer(
                     check(reader.readFrames(head, 0, n) == n)
                     reader.seekFrame(track.frames - n)
                     check(reader.readFrames(tail, 0, n) == n)
-                    SpatialLoopSeam(track.frames, SAMPLE_RATE, head, tail)
+                    SpatialLoopSeam(track.frames, rate, head, tail)
                 }
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
@@ -755,7 +817,7 @@ class MultiLayerAudioPlayer(
                 fun writeOutput(frames: Int) {
                     val samples = frames * 2
                     val targetDuck = focusDuckGain
-                    val step = 1f / (SAMPLE_RATE * 0.02f)
+                    val step = 1f / (rate * 0.02f)
                     for (i in 0 until frames) {
                         duckEnvelope += (targetDuck - duckEnvelope).coerceIn(-step, step)
                         mixedOutput[2 * i] *= duckEnvelope
@@ -781,9 +843,9 @@ class MultiLayerAudioPlayer(
                         fade.mix(previousOutput, mixedOutput, BLOCK_FRAMES)
                         if (fade.finished) finishTransition()
                     }
-                    performance.recordRender(System.nanoTime() - started, BLOCK_FRAMES, SAMPLE_RATE, activeSpeed)
+                    performance.recordRender(System.nanoTime() - started, BLOCK_FRAMES, rate, activeSpeed)
                 }
-                var currentFrame = (_positionMs.value * SAMPLE_RATE / 1_000L).coerceIn(0L, totalFrames)
+                var currentFrame = (_positionMs.value * rate / 1_000L).coerceIn(0L, totalFrames)
 
                 if (playing.get() && !released.get()) audioTrack.play()
                 while (isActive && !released.get()) {
@@ -878,7 +940,7 @@ class MultiLayerAudioPlayer(
                                 next.updateListenerOrientation(appliedYaw, appliedPitch)
                                 next.reset()
                                 previousSession = activeSession
-                                transition = SpatialTransition(activeSession.latencyFrames(), next.latencyFrames(), SAMPLE_RATE, BLOCK_FRAMES)
+                                transition = SpatialTransition(activeSession.latencyFrames(), next.latencyFrames(), rate, BLOCK_FRAMES)
                                 activeSession = next
                                 nativeSession = next
                                 activeSofaPath = target.customSofaPath
@@ -900,7 +962,7 @@ class MultiLayerAudioPlayer(
                             preparation.request(sofaKey) {
                                 check(spatialCanOverlapSessions(context)) { "Bộ nhớ đang thấp; giữ HRTF hiện tại." }
                                 val eq = resolveEq(target)
-                                val next = RealtimeSpatialBridge.createMultiSession(SAMPLE_RATE, numObjects, BLOCK_FRAMES, target.customSofaPath)
+                                val next = RealtimeSpatialBridge.createMultiSession(rate, numObjects, BLOCK_FRAMES, target.customSofaPath)
                                 try {
                                     check(target.customSofaPath == null || next.isSofaLoaded()) { "Không thể nạp tệp HRTF (.sofa)" }
                                     pushAllParams(next, target, targetCustom)
@@ -972,7 +1034,7 @@ class MultiLayerAudioPlayer(
                         drainRemaining -= padding
                     }
                     writeOutput(framesToWrite)
-                    _positionMs.value = currentFrame * 1_000L / SAMPLE_RATE
+                    _positionMs.value = currentFrame * 1_000L / rate
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -997,7 +1059,7 @@ class MultiLayerAudioPlayer(
     }
 
     private companion object {
-        const val SAMPLE_RATE = 48_000
+        const val DEFAULT_SAMPLE_RATE = 48_000
         const val MAX_SPEAKERS = 6
         const val BLOCK_FRAMES = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE
         const val BYTES_PER_FRAME = 2 * Float.SIZE_BYTES

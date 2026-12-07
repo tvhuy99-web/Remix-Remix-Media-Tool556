@@ -271,8 +271,9 @@ class SoundstageExporter(
             }
 
             emit(ExportState.Progress(0.25f))
+            val renderRate = tracks.first().sampleRate.coerceIn(8_000, 192_000)
             val renderInputs = tracks.map { it.pcmFile }
-            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed) + (if (hasVideo) localVideo.length() * 2L else 0L), "xuất đa lớp")
+            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed, sampleRate = renderRate) + (if (hasVideo) localVideo.length() * 2L else 0L), "xuất đa lớp")
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Không gian 3D đa lớp")
             try {
@@ -282,7 +283,7 @@ class SoundstageExporter(
                         layers = tracks.map { it.layer },
                         outputPcm = renderedPcm,
                         config = config,
-                        sampleRate = 48_000,
+                        sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = !hasVideo,
                         resetCancellation = false,
@@ -303,14 +304,14 @@ class SoundstageExporter(
             } else {
                 "-c:v copy"
             }
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat)
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config, renderRate), if (hasVideo) com.aistudio.mediatool.core.media.AudioOutputFormat.M4A else audioFormat, renderRate)
             val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
             val encodeCmd = if (hasVideo) {
-                "-y -i \"${localVideo.absolutePath}\" -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "-y -i \"${localVideo.absolutePath}\" -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-map 0:v:0 -map 1:a:0 $videoCodecArg -af \"$finalFilter\" -c:a aac -b:a ${bitrate / 1000}k " +
                     "-shortest -movflags +faststart \"${outputFile.absolutePath}\""
             } else {
-                "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+                "-y -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                     "-af \"$finalFilter\" $codecArgs \"${outputFile.absolutePath}\""
             }
             val encodeResult = runFfmpeg(encodeCmd)
@@ -362,8 +363,9 @@ class SoundstageExporter(
         MediaProcessingForegroundController.acquire(context, taskId, "Đang xuất Phòng nhiều loa 3D")
         try {
             emit(ExportState.Progress(0.15f))
+            val renderRate = safeTracks.first().sampleRate.coerceIn(8_000, 192_000)
             val renderInputs = safeTracks.map { it.pcmFile }
-            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed), "xuất nhiều loa")
+            SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.exportBytes(renderInputs.maxOf { it.length() / 8L }, config.normalized().playbackSpeed, sampleRate = renderRate), "xuất nhiều loa")
 
             MediaProcessingForegroundController.update(context, taskId, "Đang render Phòng nhiều loa 3D")
             try {
@@ -373,7 +375,7 @@ class SoundstageExporter(
                         poses = safePoses,
                         outputPcm = renderedPcm,
                         config = config,
-                        sampleRate = 48_000,
+                        sampleRate = renderRate,
                         frameSize = RealtimeSpatialBridge.DEFAULT_FRAME_SIZE,
                         flushTail = true,
                         resetCancellation = false,
@@ -387,9 +389,9 @@ class SoundstageExporter(
 
             emit(ExportState.Progress(0.75f))
             MediaProcessingForegroundController.update(context, taskId, "Đang đóng gói tệp Phòng nhiều loa 3D")
-            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config), audioFormat)
+            val finalFilter = SpatialExportFilters.finalChain(buildSpeedPitchAudioFilter(config, renderRate), audioFormat, renderRate)
             val codecArgs = SpatialExportFilters.codecArgs(config.exportFormat,audioFormat,bitrate)
-            val encodeCmd = "-y -f f32le -ar 48000 -ac 2 -i \"${renderedPcm.absolutePath}\" " +
+            val encodeCmd = "-y -f f32le -ar $renderRate -ac 2 -i \"${renderedPcm.absolutePath}\" " +
                 "-af \"$finalFilter\" $codecArgs \"${outputFile.absolutePath}\""
             val encodeResult = runFfmpeg(encodeCmd)
             require(ReturnCode.isSuccess(encodeResult) && outputFile.isFile && outputFile.length() > 0L) {

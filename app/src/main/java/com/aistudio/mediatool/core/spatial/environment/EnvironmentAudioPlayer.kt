@@ -67,6 +67,7 @@ class EnvironmentAudioPlayer(
     initialPreset: SavedEnvironmentPreset,
     private val sofaHrtfPath: String? = null,
     private val headphoneEq: HeadphoneEqProfile? = null,
+    initialOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions(),
 ) {
     data class PlacedAudioDevice(
         val id: String,
@@ -224,24 +225,38 @@ class EnvironmentAudioPlayer(
         }
     }
 
+    private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
+    private val roomAcoustics = roomPreset.toEnvironmentConfig()
+    @Volatile private var simulationOptions: EnvironmentSimulationOptions = run {
+        val requested = EnvironmentMixPolicy.options(initialOptions)
+        if (!requested.qualityTier.fullConvolution && !requested.longRoomIr) {
+            requested
+        } else {
+            val plan = EnvironmentReflectionPlan.resolve(roomAcoustics, requested)
+            val admitted = runCatching {
+                EnvironmentQualityAdmission.requireSwitchMemory(appContext, requested.qualityTier, TOTAL_BRIDGE_SOURCES, plan.capacitySec)
+            }.isSuccess
+            if (admitted) requested else requested.copy(qualityTier = EnvironmentQualityTier.MOBILE_BALANCED, longRoomIr = false)
+        }
+    }
+    val currentSimulationOptions: EnvironmentSimulationOptions
+        get() = simulationOptions
+    private val initialPlan = EnvironmentReflectionPlan.resolve(roomAcoustics, simulationOptions)
     private val bridge: SteamAudioEnvironmentBridge? = SteamAudioEnvironmentBridge.create(
         sampleRate = SAMPLE_RATE,
         frameSize = FRAME_SIZE,
         maxSources = TOTAL_BRIDGE_SOURCES,
         maxOrder = EnvironmentQualityTier.MAX_AMBISONICS_ORDER,
-        maxDurationSec = 2.5f,
+        maxDurationSec = initialPlan.capacitySec,
         sofaPath = sofaHrtfPath,
         lazyMusicSlots = MAX_DEVICES,
+        qualityTier = simulationOptions.qualityTier,
     )
 
     private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
         mkdirs()
         MediaCachePins.pin(this)
     }
-
-    private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
-    @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions()
-    private val roomAcoustics = roomPreset.toEnvironmentConfig()
     fun reflectionDurationSeconds(options: EnvironmentSimulationOptions): Float = EnvironmentReflectionPlan.resolve(roomAcoustics, options).durationSec
     private val devices = mutableListOf<PlacedAudioDevice>()
     private val deviceReaders = arrayOfNulls<BufferedPcmReader>(MAX_DEVICES)
@@ -289,7 +304,7 @@ class EnvironmentAudioPlayer(
         bridge?.let { b ->
             val cfg = roomPreset.toEnvironmentConfig().copy(options = simulationOptions, sources = emptyList())
             headphoneEq?.let { b.setHeadphoneEq(it) }
-            b.applyConfig(cfg, runSync = true)
+            b.applyConfig(cfg, runSync = true, plan = initialPlan)
             for (i in 0 until TOTAL_BRIDGE_SOURCES) {
                 b.updateSource(
                     EnvironmentSource(
@@ -724,6 +739,33 @@ class EnvironmentAudioPlayer(
                     if (!released.get()) bridge?.updateListenerPose(pose)
                 }
             }
+        }
+    }
+
+    suspend fun changeSofaHrtf(nextSofaPath: String?) = withContext(Dispatchers.IO) {
+        importMutex.withLock {
+            check(!released.get() && qualityChanging.compareAndSet(false, true)) { "Đang xử lý môi trường 3D." }
+            try {
+                pauseAll()
+                awaitIdle()
+                val engine = checkNotNull(bridge)
+                check(engine.setSofaHrtf(nextSofaPath)) {
+                    "Không thể nạp HRTF đã chọn. Giữ nguyên HRTF trước đó."
+                }
+                engine.runSimulationSync()
+            } finally {
+                qualityChanging.set(false)
+                pendingListenerPose?.let { pose ->
+                    pendingListenerPose = null
+                    if (!released.get()) bridge?.updateListenerPose(pose)
+                }
+            }
+        }
+    }
+
+    fun updateHeadphoneEq(eq: HeadphoneEqProfile) {
+        if (!released.get()) {
+            bridge?.setHeadphoneEq(eq)
         }
     }
 

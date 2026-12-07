@@ -668,6 +668,7 @@ fun SpatialSoundstageScreen(
     }
 
     var showHrtfLibrary by remember { mutableStateOf(false) }
+    var showStemQualityDialog by remember { mutableStateOf(false) }
     val hrtfStatus = if (isMultiMode || isSpeakerRoomMode) multiHrtfStatus else singleHrtfStatus
     var selectedHrtfLabel by remember { mutableStateOf("Mặc định") }
     var loadedHrtfLabel by remember { mutableStateOf("Mặc định") }
@@ -885,22 +886,22 @@ fun SpatialSoundstageScreen(
                     }
 
                     if (!isBrirActive) {
+                        val hrtfButtonLabel = if (isEnvironmentMode) {
+                            "HRTF: $selectedHrtfLabel"
+                        } else when {
+                            hrtfStatus.failed && hrtfStatus.requestedPath == config.customSofaPath ->
+                                if (hrtfStatus.loaded) "HRTF: $selectedHrtfLabel (Lỗi nạp · Đang giữ $loadedHrtfLabel)" else "HRTF: $selectedHrtfLabel (Lỗi nạp)"
+                            hrtfStatus.pending -> "HRTF: $selectedHrtfLabel (Đang nạp)"
+                            hrtfStatus.loaded && hrtfStatus.activePath != config.customSofaPath ->
+                                "HRTF: $selectedHrtfLabel (Đang dùng $loadedHrtfLabel)"
+                            else -> "HRTF: $selectedHrtfLabel"
+                        }
                         OutlinedButton(
                             onClick = { showHrtfLibrary = true },
                             enabled = !isSeparating && !isExporting && !isLoadingSpeakers,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("HRTF đã chọn · $selectedHrtfLabel")
-                        }
-                        if (!isEnvironmentMode) {
-                            Text(when {
-                                hrtfStatus.failed && hrtfStatus.requestedPath == config.customSofaPath ->
-                                    if (hrtfStatus.loaded) "Nạp thất bại · Engine giữ $loadedHrtfLabel" else "Nạp HRTF thất bại · Chưa có engine"
-                                hrtfStatus.pending -> if (hrtfStatus.loaded) "Đang chuyển HRTF · Trước đó: $loadedHrtfLabel" else "Đang nạp HRTF"
-                                !hrtfStatus.loaded -> "HRTF chưa được nạp vào engine"
-                                hrtfStatus.activePath != config.customSofaPath -> "Engine đã nạp $loadedHrtfLabel · Chưa áp dụng lựa chọn mới"
-                                else -> "Engine đã nạp $loadedHrtfLabel"
-                            })
+                            Text(hrtfButtonLabel)
                         }
                     }
 
@@ -1103,19 +1104,12 @@ fun SpatialSoundstageScreen(
                     ) {
                         Text("Phòng đo thật (BRIR): $activeBrirLabel")
                     }
-                    Text("Giữ toàn bộ phản xạ và đuôi vang đo được khi nghe và xuất.", style = MaterialTheme.typography.bodySmall)
                     CompactDropdown(
                         label = "Cách tái tạo âm phòng",
                         values = listOf("BRIR nguyên bản (toàn dải)", "BRIR giữ bass gốc"),
                         selectedIndex = if (config.effectivePreserveBass()) 1 else 0,
                         onSelected = { idx -> updateConfig(config.copy(brirPreserveBass = idx == 1)) },
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        if (config.effectivePreserveBass())
-                            "Giữ một phần âm trầm ngoài đáp ứng phòng."
-                        else "Toàn bộ dải tần của các kênh loa đi qua BRIR; không tách bass. Kênh LFE riêng của nguồn đa kênh vẫn được xử lý riêng. Mức độ phòng, EQ và bảo vệ đỉnh âm vẫn theo cài đặt.",
-                        style = MaterialTheme.typography.bodySmall,
                     )
                     val selectedBrirChannels = remember(activeBrirRoom?.id, activeBrirRoom?.filePath) {
                         BrirRoomStore.getChannelCount(context, activeBrirRoom)
@@ -1321,29 +1315,24 @@ fun SpatialSoundstageScreen(
                             }
                         }
                     } else {
-                        Text("Bộ lớp đang dùng: ${loadedStemSource?.name ?: "Bộ lớp đã nạp"}")
-                        stemQuality?.let { quality ->
-                            val spread = quality.durationSpreadFrames / 48.0
-                            fun number(value: Double) = String.format(Locale.US, "%.2f", value)
-                            Text("Kiểm tra bộ lớp", style = MaterialTheme.typography.titleSmall)
-                            Text("Chênh độ dài: ${number(spread)} ms. Đỉnh khi cộng các lớp: ${number(quality.mixPeak)} (1,0 là toàn thang).", style = MaterialTheme.typography.bodySmall)
-                            if (quality.silentTracks > 0) Text("Có ${quality.silentTracks} lớp gần như im lặng.", style = MaterialTheme.typography.bodySmall)
-                            quality.tracks.forEachIndexed { index, track ->
-                                val label = loadedLayers.getOrNull(index)?.label ?: "Lớp ${index + 1}"
-                                Text("$label: ${number(track.frames / 48000.0)} giây, mức RMS ${number(track.rms)}, tương quan trái/phải ${track.stereoCorrelation?.let(::number) ?: "không đo được"}",
-                                    style = MaterialTheme.typography.bodySmall)
+                        val stemName = loadedStemSource?.name ?: "Bộ lớp đã nạp"
+                        val currentQuality = stemQuality
+                        if (currentQuality != null) {
+                            val negPairs = currentQuality.pairs.count { (it.correlation ?: 0.0) < -0.5 }
+                            val qualityTag = when {
+                                negPairs > 0 -> "Cảnh báo: $negPairs cặp ngược pha"
+                                currentQuality.silentTracks > 0 -> "Cảnh báo: ${currentQuality.silentTracks} lớp im lặng"
+                                currentQuality.mixPeak > 1.05 -> "Đỉnh cộng ${String.format(Locale.US, "%.2f", currentQuality.mixPeak)}"
+                                else -> "Đạt chuẩn"
                             }
-                            quality.pairs.filter { (it.correlation ?: 0.0) < -0.5 }.forEach { pair ->
-                                val first = loadedLayers.getOrNull(pair.first)?.label ?: "Lớp ${pair.first + 1}"
-                                val second = loadedLayers.getOrNull(pair.second)?.label ?: "Lớp ${pair.second + 1}"
-                                Text("$first / $second: tương quan âm mạnh (${number(pair.correlation!!)}); cần nghe kiểm chứng.", style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(
+                                onClick = { showStemQualityDialog = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Bộ lớp: $stemName · $qualityTag")
                             }
-                            val reconstruction = quality.reconstruction
-                            if (reconstruction != null) {
-                                Text("So với tệp gốc: sai số RMS tương đối ${reconstruction.relativeRmsError?.let { number(it * 100) + "%" } ?: "không đo được"}; tương quan ${reconstruction.correlation?.let(::number) ?: "không đo được"}; chênh mức ${reconstruction.gainDeltaDb?.let { number(it) + " dB" } ?: "không đo được"}.", style = MaterialTheme.typography.bodySmall)
-                                Text("Độ trễ tổng các lớp: ${quality.stableLagFrames?.let { number(it / 48.0) + " ms (dương = trễ)" } ?: "chưa đủ bằng chứng xác định"}. Tệp gốc: ${number(reconstruction.frames / 48000.0)} giây.", style = MaterialTheme.typography.bodySmall)
-                            } else Text(quality.referenceUnavailable ?: "Chưa đối chiếu được tệp gốc.", style = MaterialTheme.typography.bodySmall)
-                            Text("Chỉ đo và cảnh báo; không tự đổi pha, âm lượng hay thời điểm của các lớp.", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Text("Bộ lớp: $stemName")
                         }
                         if (sourceUri != null) OutlinedButton(onClick = ::startAutoSeparate, modifier = Modifier.fillMaxWidth()) {
                             Text("Tách bộ lớp mới từ tệp đang chọn")
@@ -1434,7 +1423,7 @@ fun SpatialSoundstageScreen(
                             else -> "Đa kênh"
                         }
                         val speakers = if (sourceChannelMask == 0x18FC) 7 else 5
-                        Text("Nguồn $layoutLabel: $speakers loa ảo HRTF độc lập và 1 kênh âm trầm LFE. Độ rộng giữ theo bố cục loa.",
+                        Text("Nguồn $layoutLabel ($speakers loa + LFE)",
                             style = MaterialTheme.typography.bodySmall)
                     } else AccessibleValueSlider(
                         label = "Độ rộng",
@@ -1606,9 +1595,57 @@ fun SpatialSoundstageScreen(
             sofaHrtfPath = config.customSofaPath,
             hrtfLabel = selectedHrtfLabel,
             headphoneEq = resolvedEq,
+            headphoneEqPreset = config.headphoneEqPreset,
+            customEqPath = config.customEqPath,
             exportFormat = config.exportFormat,
+            onSofaHrtfChanged = { nextSofa ->
+                updateConfig(config.copy(customSofaPath = nextSofa), preservePreset = true)
+            },
+            onHeadphoneEqPresetChanged = { nextEq ->
+                updateConfig(config.copy(headphoneEqPreset = nextEq), preservePreset = true)
+            },
             onExit = { activeEnvironmentPreset = null },
         )
+    }
+
+    if (showStemQualityDialog) {
+        stemQuality?.let { quality ->
+            val sr = quality.sampleRate.toDouble().coerceAtLeast(8_000.0)
+            val spreadMs = quality.durationSpreadFrames * 1_000.0 / sr
+            fun number(value: Double) = String.format(Locale.US, "%.2f", value)
+            val detailSummary = buildString {
+                appendLine("Tần số mẫu: ${quality.sampleRate} Hz · Chênh độ dài: ${number(spreadMs)} ms · Đỉnh cộng: ${number(quality.mixPeak)}")
+                if (quality.silentTracks > 0) appendLine("Có ${quality.silentTracks} lớp gần như im lặng.")
+                quality.tracks.forEachIndexed { index, track ->
+                    val label = loadedLayers.getOrNull(index)?.label ?: "Lớp ${index + 1}"
+                    appendLine("$label: ${number(track.frames / sr)} giây · RMS ${number(track.rms)} · Tương quan L/R ${track.stereoCorrelation?.let(::number) ?: "N/A"}")
+                }
+                quality.pairs.filter { (it.correlation ?: 0.0) < -0.5 }.forEach { pair ->
+                    val first = loadedLayers.getOrNull(pair.first)?.label ?: "Lớp ${pair.first + 1}"
+                    val second = loadedLayers.getOrNull(pair.second)?.label ?: "Lớp ${pair.second + 1}"
+                    appendLine("$first / $second: tương quan âm mạnh (${number(pair.correlation!!)}).")
+                }
+                val reconstruction = quality.reconstruction
+                if (reconstruction != null) {
+                    appendLine("So với tệp gốc: sai số RMS ${reconstruction.relativeRmsError?.let { number(it * 100) + "%" } ?: "N/A"} · tương quan ${reconstruction.correlation?.let(::number) ?: "N/A"} · chênh mức ${reconstruction.gainDeltaDb?.let { number(it) + " dB" } ?: "N/A"}.")
+                    append("Độ trễ tổng: ${quality.stableLagFrames?.let { number(it * 1_000.0 / sr) + " ms" } ?: "chưa xác định"} · Tệp gốc: ${number(reconstruction.frames / sr)} giây.")
+                } else {
+                    append(quality.referenceUnavailable ?: "Chưa đối chiếu được tệp gốc.")
+                }
+            }.trimEnd()
+            AlertDialog(
+                onDismissRequest = { showStemQualityDialog = false },
+                title = { Text("Chi tiết bộ lớp") },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        Text(detailSummary, style = MaterialTheme.typography.bodySmall)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showStemQualityDialog = false }) { Text("Đóng") }
+                },
+            )
+        } ?: run { showStemQualityDialog = false }
     }
 
     if (showPresetPickerDialog) {

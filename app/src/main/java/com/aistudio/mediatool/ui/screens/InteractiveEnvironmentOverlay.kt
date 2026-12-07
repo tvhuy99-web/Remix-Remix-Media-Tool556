@@ -13,8 +13,6 @@ import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
@@ -34,7 +32,6 @@ import com.aistudio.mediatool.core.DocumentUtils
 import com.aistudio.mediatool.core.GetContentWithMimeTypes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -126,6 +123,8 @@ private enum class EnvironmentMenuState {
     FILE_BROWSER,
     ADD_MODE_MENU,
     SAVE_MENU,
+    GESTURE_GUIDE,
+    GESTURE_REBIND,
 }
 
 private enum class AddSpeakerModeOption(val labelVi: String) {
@@ -311,7 +310,8 @@ fun InteractiveEnvironmentOverlay(
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportJob by remember { mutableStateOf<Job?>(null) }
     var exportStopping by remember { mutableStateOf(false) }
-    var showGestureGuideDialog by remember { mutableStateOf(false) }
+    var focusedGestureIdx by remember { mutableIntStateOf(0) }
+    var focusedRebindIdx by remember { mutableIntStateOf(0) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
 
     // Internal eyes-free file browser state
@@ -457,7 +457,8 @@ fun InteractiveEnvironmentOverlay(
                 context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             } ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude.coerceIn(1, 255)))
+                val amp = if (vibrator.hasAmplitudeControl()) amplitude.coerceIn(1, 255) else VibrationEffect.DEFAULT_AMPLITUDE
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amp))
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(durationMs)
@@ -972,9 +973,53 @@ fun InteractiveEnvironmentOverlay(
             "Xóa loa này"
     }
 
+    val fixedGestureGuides = remember {
+        listOf(
+            "Bảng cử chỉ. ${EnvironmentGestureId.TAP_2_3.labelVi}.",
+            "Chuyển mục menu. Vuốt trái hoặc phải.",
+            "Chỉnh giá trị. Vuốt lên hoặc xuống.",
+            "Chọn mục. Chạm đúp 1 ngón.",
+            "Quay lại. Vuốt lên rồi trái.",
+            "Về phòng. Vuốt xuống rồi trái.",
+        )
+    }
+
+    fun gestureGuideTotalCount(): Int =
+        EnvironmentRoomAction.entries.size +
+            (if (roomGestureMap.hasAnyCustomBinding()) 1 else 0) +
+            fixedGestureGuides.size
+
+    fun describeGestureGuideItem(index: Int): String {
+        val actions = EnvironmentRoomAction.entries
+        val hasReset = roomGestureMap.hasAnyCustomBinding()
+        return when {
+            index in actions.indices -> {
+                val action = actions[index]
+                val bound = roomGestureMap.gestureFor(action)
+                "${action.labelVi}. ${bound.labelVi}."
+            }
+            hasReset && index == actions.size -> "Đặt lại cử chỉ mặc định."
+            else -> {
+                val fixedIdx = index - actions.size - (if (hasReset) 1 else 0)
+                fixedGestureGuides.getOrElse(fixedIdx) { "" }
+            }
+        }
+    }
+
+    fun describeRebindCandidate(action: EnvironmentRoomAction, candidate: EnvironmentGestureId): String {
+        val current = roomGestureMap.gestureFor(action)
+        val owner = roomGestureMap.actionFor(candidate)?.takeIf { it != action }
+        return when {
+            candidate == current -> "${candidate.labelVi}. Đang dùng."
+            owner != null -> "${candidate.labelVi}. ${owner.labelVi}."
+            else -> "${candidate.labelVi}."
+        }
+    }
+
     fun closeMenuToRoom() {
         menuState = EnvironmentMenuState.ROOM
         deleteConfirmArmedForId = null
+        rebindingAction = null
         vibrate(30L, 140)
         sfx.playMenuClose()
         speak("Về phòng.")
@@ -1073,7 +1118,7 @@ fun InteractiveEnvironmentOverlay(
             }
             speak(wallLabel)
         } else {
-            vibrate(20L, 110)
+            vibrate(32L, 175)
             if (dz != 0f) {
                 player.play3dElevate(next, dz > 0f)
             } else {
@@ -1359,6 +1404,52 @@ fun InteractiveEnvironmentOverlay(
                 EnvironmentGesture.EXIT_ENVIRONMENT -> closeMenuToRoom()
                 else -> Unit
             }
+        } else if (menuState == EnvironmentMenuState.GESTURE_GUIDE) {
+            val total = gestureGuideTotalCount()
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    focusedGestureIdx = (focusedGestureIdx + 1) % total
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeGestureGuideItem(focusedGestureIdx))
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    focusedGestureIdx = (focusedGestureIdx - 1 + total) % total
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeGestureGuideItem(focusedGestureIdx))
+                }
+                EnvironmentGesture.EXIT_ENVIRONMENT -> closeMenuToRoom()
+                else -> Unit
+            }
+        } else if (menuState == EnvironmentMenuState.GESTURE_REBIND) {
+            val targetAction = rebindingAction ?: run {
+                menuState = EnvironmentMenuState.GESTURE_GUIDE
+                return
+            }
+            val candidates = EnvironmentGestureId.assignableEntries
+            when (gesture) {
+                EnvironmentGesture.MOVE_EAST -> {
+                    focusedRebindIdx = (focusedRebindIdx + 1) % candidates.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeRebindCandidate(targetAction, candidates[focusedRebindIdx]))
+                }
+                EnvironmentGesture.MOVE_WEST -> {
+                    focusedRebindIdx = (focusedRebindIdx - 1 + candidates.size) % candidates.size
+                    vibrate(20L, 110)
+                    sfx.playMenuTick()
+                    speak(describeRebindCandidate(targetAction, candidates[focusedRebindIdx]))
+                }
+                EnvironmentGesture.EXIT_ENVIRONMENT -> {
+                    rebindingAction = null
+                    menuState = EnvironmentMenuState.GESTURE_GUIDE
+                    vibrate(25L, 130)
+                    sfx.playMenuTick()
+                    speak(describeGestureGuideItem(focusedGestureIdx))
+                }
+                else -> Unit
+            }
         } else if (menuState == EnvironmentMenuState.SPEAKER_DETAIL) {
             val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
             if (dev == null) {
@@ -1498,6 +1589,52 @@ fun InteractiveEnvironmentOverlay(
                 }
                 val item = SpeakerControlItem.entries[focusedControlIdx.coerceIn(0, SpeakerControlItem.entries.lastIndex)]
                 handleSpeakerDetailActivate(dev, item)
+            }
+            EnvironmentMenuState.GESTURE_GUIDE -> {
+                val actions = EnvironmentRoomAction.entries
+                val hasReset = roomGestureMap.hasAnyCustomBinding()
+                when {
+                    focusedGestureIdx in actions.indices -> {
+                        val action = actions[focusedGestureIdx]
+                        val candidates = EnvironmentGestureId.assignableEntries
+                        val current = roomGestureMap.gestureFor(action)
+                        rebindingAction = action
+                        focusedRebindIdx = candidates.indexOf(current).coerceAtLeast(0)
+                        menuState = EnvironmentMenuState.GESTURE_REBIND
+                        vibrate(35L, 160)
+                        sfx.playMenuOpen()
+                        speak("${action.labelVi}. ${describeRebindCandidate(action, candidates[focusedRebindIdx])}")
+                    }
+                    hasReset && focusedGestureIdx == actions.size -> {
+                        roomGestureMap = EnvironmentGestureBindingsStore.resetAll(context)
+                        focusedGestureIdx = 0
+                        vibrate(30L, 150)
+                        sfx.playAdjustTick(false)
+                        speak("Đã đặt lại cử chỉ.")
+                    }
+                    else -> speak(describeGestureGuideItem(focusedGestureIdx))
+                }
+            }
+            EnvironmentMenuState.GESTURE_REBIND -> {
+                val targetAction = rebindingAction ?: run {
+                    menuState = EnvironmentMenuState.GESTURE_GUIDE
+                    return
+                }
+                val candidates = EnvironmentGestureId.assignableEntries
+                val candidate = candidates[focusedRebindIdx.coerceIn(0, candidates.lastIndex)]
+                val res = roomGestureMap.assign(targetAction, candidate)
+                roomGestureMap = res.map
+                EnvironmentGestureBindingsStore.save(context, res.map)
+                rebindingAction = null
+                menuState = EnvironmentMenuState.GESTURE_GUIDE
+                vibrate(30L, 150)
+                sfx.playAdjustTick(true)
+                val swapped = res.swappedAction
+                if (swapped != null) {
+                    speak("Đã đổi ${targetAction.labelVi} và ${swapped.labelVi}.")
+                } else {
+                    speak("Đã gán ${candidate.labelVi}.")
+                }
             }
         }
     }
@@ -1674,10 +1811,12 @@ fun InteractiveEnvironmentOverlay(
 
     fun dispatchPhysicalGesture(gestureId: EnvironmentGestureId) {
         if (gestureId == EnvironmentGestureId.TAP_2_3) {
+            focusedGestureIdx = 0
+            rebindingAction = null
+            menuState = EnvironmentMenuState.GESTURE_GUIDE
             vibrate(35L, 160)
             sfx.playMenuOpen()
-            speak("Bảng cử chỉ.")
-            showGestureGuideDialog = true
+            speak("Bảng cử chỉ. ${describeGestureGuideItem(0)}")
             return
         }
 
@@ -1779,7 +1918,7 @@ fun InteractiveEnvironmentOverlay(
     ) {
         BackHandler {
             if (isSwitchingQuality) return@BackHandler
-            if (touchExplorationEnabled && !showSaveDialog && !showGestureGuideDialog && !showStoragePermissionDialog && !isExporting) {
+            if (touchExplorationEnabled && !showSaveDialog && !showStoragePermissionDialog && !isExporting) {
                 onExit()
             } else if (menuState != EnvironmentMenuState.ROOM) {
                 closeMenuToRoom()
@@ -1930,6 +2069,8 @@ fun InteractiveEnvironmentOverlay(
                                 EnvironmentMenuState.FILE_BROWSER -> "Chọn tệp · $browserTitle"
                                 EnvironmentMenuState.ADD_MODE_MENU -> "Chọn kiểu đặt loa"
                                 EnvironmentMenuState.SAVE_MENU -> "Lưu âm thanh 3D"
+                                EnvironmentMenuState.GESTURE_GUIDE -> "Bảng cử chỉ"
+                                EnvironmentMenuState.GESTURE_REBIND -> rebindingAction?.labelVi ?: "Đổi cử chỉ"
                             }
                             Text(
                                 text = modeTag,
@@ -2097,6 +2238,37 @@ fun InteractiveEnvironmentOverlay(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = Color(0xFFC9D1D9),
                                     )
+                                } else if (menuState == EnvironmentMenuState.GESTURE_GUIDE) {
+                                    val total = gestureGuideTotalCount()
+                                    val safeIdx = focusedGestureIdx.coerceIn(0, (total - 1).coerceAtLeast(0))
+                                    Text(
+                                        text = "Mục ${safeIdx + 1}/$total",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF58A6FF),
+                                    )
+                                    Text(
+                                        text = describeGestureGuideItem(safeIdx),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color(0xFFC9D1D9),
+                                    )
+                                } else if (menuState == EnvironmentMenuState.GESTURE_REBIND) {
+                                    val targetAction = rebindingAction
+                                    val candidates = EnvironmentGestureId.assignableEntries
+                                    val safeIdx = focusedRebindIdx.coerceIn(0, candidates.lastIndex)
+                                    if (targetAction != null) {
+                                        Text(
+                                            text = "Cử chỉ ${safeIdx + 1}/${candidates.size}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF58A6FF),
+                                        )
+                                        Text(
+                                            text = describeRebindCandidate(targetAction, candidates[safeIdx]),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color(0xFFC9D1D9),
+                                        )
+                                    }
                                 } else {
                                     val dev = placedDevices.firstOrNull { it.id == selectedSpeakerId }
                                     val items = SpeakerControlItem.entries
@@ -2239,217 +2411,6 @@ fun InteractiveEnvironmentOverlay(
                 )
             }
 
-            if (showGestureGuideDialog) {
-                val fixedSubMenuItems = remember {
-                    listOf(
-                        "Vuốt sang trái / phải một ngón tay: Chuyển mục trong menu con",
-                        "Vuốt lên / xuống một ngón tay: Tăng hoặc giảm giá trị mục đang chọn",
-                        "Chạm hai lần một ngón tay: Chọn hoặc kích hoạt mục đang chọn",
-                        "Vuốt lên rồi sang trái một ngón tay: Quay lại cấp menu trước",
-                        "Vuốt xuống rồi sang trái hoặc chạm hai lần hai ngón tay: Về thẳng bản đồ phòng",
-                    )
-                }
-                AlertDialog(
-                    onDismissRequest = { showGestureGuideDialog = false },
-                    title = { Text("Bảng cử chỉ Môi trường 3D") },
-                    text = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
-                                    showGestureGuideDialog = false
-                                    sfx.playMenuClose()
-                                    speak("Về phòng.")
-                                }
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "Chạm lệnh để đổi cử chỉ.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            EnvironmentRoomAction.entries.forEach { action ->
-                                val bound = roomGestureMap.gestureFor(action)
-                                val customTag = if (roomGestureMap.isCustomized(action)) " (tùy chỉnh)" else ""
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = if (roomGestureMap.isCustomized(action)) {
-                                        MaterialTheme.colorScheme.secondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerLow
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .semantics(mergeDescendants = true) {
-                                            contentDescription = "${action.labelVi}. Cử chỉ hiện tại: ${bound.labelVi}$customTag. Chạm để thay đổi."
-                                        }
-                                        .clickable {
-                                            rebindingAction = action
-                                            sfx.playMenuOpen()
-                                        },
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = action.labelVi,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = "${bound.labelVi}$customTag",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .semantics(mergeDescendants = true) {},
-                            ) {
-                                Text(
-                                    text = "${EnvironmentGestureId.TAP_2_3.labelVi}: Mở bảng cử chỉ này (cố định)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
-                            }
-                            Text(
-                                text = "Cử chỉ trong các menu con (mặc định)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                            fixedSubMenuItems.forEach { guide ->
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .semantics(mergeDescendants = true) {},
-                                ) {
-                                    Text(
-                                        text = guide,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showGestureGuideDialog = false }) { Text("Đóng") }
-                    },
-                    dismissButton = {
-                        if (roomGestureMap.hasAnyCustomBinding()) {
-                            TextButton(
-                                onClick = {
-                                    roomGestureMap = EnvironmentGestureBindingsStore.resetAll(context)
-                                    sfx.playAdjustTick(false)
-                                    speak("Đã đặt lại cử chỉ.")
-                                },
-                            ) { Text("Khôi phục mặc định") }
-                        }
-                    },
-                )
-            }
-
-            rebindingAction?.let { targetAction ->
-                val currentGesture = roomGestureMap.gestureFor(targetAction)
-                AlertDialog(
-                    onDismissRequest = { rebindingAction = null },
-                    title = { Text("Gán cử chỉ cho: ${targetAction.labelVi}") },
-                    text = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .swipeDownLeftToExit(minFirstLegPx, minSecondLegPx) {
-                                    rebindingAction = null
-                                    sfx.playMenuClose()
-                                }
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (roomGestureMap.isCustomized(targetAction)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val res = roomGestureMap.resetAction(targetAction)
-                                        roomGestureMap = res.map
-                                        EnvironmentGestureBindingsStore.save(context, res.map)
-                                        rebindingAction = null
-                                        sfx.playAdjustTick(false)
-                                        speak("Đã khôi phục cử chỉ mặc định cho ${targetAction.labelVi}.")
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Khôi phục mặc định (${targetAction.defaultGesture.labelVi})")
-                                }
-                            }
-                            EnvironmentGestureId.assignableEntries.forEach { candidate ->
-                                val isCurrent = candidate == currentGesture
-                                val ownerAction = roomGestureMap.actionFor(candidate)?.takeIf { it != targetAction }
-                                val subtitle = when {
-                                    isCurrent -> "Đang dùng cho lệnh này"
-                                    ownerAction != null -> "Đang dùng cho: ${ownerAction.labelVi} (sẽ hoán đổi)"
-                                    else -> "Chưa gán"
-                                }
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = if (isCurrent) {
-                                        MaterialTheme.colorScheme.secondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerLow
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .semantics(mergeDescendants = true) {
-                                            contentDescription = "${candidate.labelVi}. $subtitle"
-                                        }
-                                        .clickable {
-                                            val res = roomGestureMap.assign(targetAction, candidate)
-                                            roomGestureMap = res.map
-                                            EnvironmentGestureBindingsStore.save(context, res.map)
-                                            rebindingAction = null
-                                            sfx.playAdjustTick(true)
-                                            val swapped = res.swappedAction
-                                            val swappedGesture = res.swappedToGesture
-                                            if (swapped != null && swappedGesture != null) {
-                                                speak("Đã đổi ${targetAction.labelVi} và ${swapped.labelVi}.")
-                                            } else {
-                                                speak("Đã gán ${candidate.labelVi} cho ${targetAction.labelVi}.")
-                                            }
-                                        },
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = candidate.labelVi,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                        )
-                                        Text(
-                                            text = subtitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {},
-                    dismissButton = {
-                        TextButton(onClick = { rebindingAction = null }) { Text("Hủy") }
-                    },
-                )
-            }
         }
     }
 }

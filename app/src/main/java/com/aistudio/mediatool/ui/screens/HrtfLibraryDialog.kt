@@ -197,7 +197,6 @@ internal fun HrtfLibraryDialog(
             modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Chọn HRTF đã kiểm tra hoặc nhập dữ liệu SOFA của bạn.")
             if (status.isNotBlank()) Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             OutlinedButton(
                 onClick = { showPreview = !showPreview; if (!showPreview) comparison = null },
@@ -205,8 +204,6 @@ internal fun HrtfLibraryDialog(
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (showPreview) "Thu gọn nghe thử định vị" else "Nghe thử định vị HRTF") }
             if (showPreview) {
-                Text("Đeo tai nghe stereo, hạ âm lượng hệ thống trước khi phát. Nên dùng tai nghe có dây, tắt EQ và hiệu ứng không gian của thiết bị. Giữ đầu cố định.")
-                Text("Âm thử khô 48 kHz Float32, không vang phòng hoặc EQ của ứng dụng. Đây là nghe thử có chỉ dẫn, chưa phải bài kiểm tra ẩn danh.")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = !busy, modifier = Modifier.weight(1f),
@@ -252,7 +249,6 @@ internal fun HrtfLibraryDialog(
                         ) { Text("Phát B") }
                     }
                 }
-                Text("Để so sánh A/B, chọn nút Chuẩn bị A/B bên dưới HRTF đã lưu. Mỗi mẫu chỉ phát khi bạn nhấn nút; không đổi HRTF đang dùng.")
             }
 
             Text("Mặc định", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
@@ -347,7 +343,6 @@ internal fun HrtfLibraryDialog(
 
             if (showCatalog) {
                 Text(HrtfCatalog.CREDIT)
-                Text("Giấy phép Apache 2.0. Dữ liệu 48 kHz, HRIR 256 mẫu theo tên tệp nguồn; mỗi tệp phải được kiểm tra trên thiết bị trước khi sử dụng. Không tự động tải tất cả.")
                 TextButton(onClick = {
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.SOURCE_URL))) }
                 }) { Text("Nguồn và giấy phép SADIE II") }
@@ -361,7 +356,7 @@ internal fun HrtfLibraryDialog(
                         onClick = {
                             perform("Đang tải và kiểm tra ${candidate.name}…") {
                                 library.download(candidate) { progress.value = it }
-                                status = "Đã xác minh ${candidate.name}. Hãy chọn Áp dụng nếu muốn sử dụng."
+                                status = "Đã tải ${candidate.name}."
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -371,7 +366,6 @@ internal fun HrtfLibraryDialog(
                     }
                 }
             }
-            Text("BRIR đo thực tế không được chồng thêm HRTF. Các bộ SOFA đang dùng hoặc có hồ sơ tham chiếu được bảo vệ khỏi xóa.")
         }
     }
 
@@ -383,23 +377,15 @@ internal fun HrtfLibraryDialog(
             text = {
                 Column(
                     Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("SHA-256: ${entry.id}")
-                    Text("Dung lượng: ${entry.bytes} byte")
-                    Text("Phiên bản bộ kiểm tra: ${entry.validatorVersion}")
-                    Text("Bộ kiểm tra: HRTF trực tiếp ở 44,1 / 48 / 96 kHz; giải mã Ambisonics bậc 1 và 2 ở 48 kHz.")
-                    entry.attribution?.let { Text(it) }
-                    entry.license?.let { Text("Giấy phép: $it") }
-                    entry.sourceUrl?.let { Text("Nguồn: $it") }
-                    Text("Đạt kiểm tra tương thích SDK không có nghĩa đây là HRTF phù hợp nhất với đôi tai của bạn.")
-                    if (inUse) {
-                        Text(
-                            "Tệp này đang được áp dụng hoặc có hồ sơ HRTF tham chiếu nên không thể xóa.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    val info = buildString {
+                        appendLine("Dung lượng: ${entry.bytes / 1024} KiB · SDK v${entry.validatorVersion}")
+                        appendLine("SHA-256: ${entry.id.take(16)}…")
+                        entry.attribution?.let { appendLine(it) }
+                        entry.license?.let { appendLine("Giấy phép: $it") }
+                        if (inUse) append("Đang sử dụng (không thể xóa).")
+                    }.trimEnd()
+                    Text(info, style = MaterialTheme.typography.bodySmall)
                 }
             },
             dismissButton = if (!inUse && !busy) {
@@ -417,7 +403,7 @@ internal fun HrtfLibraryDialog(
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
             title = { Text("Xóa tệp SOFA?") },
-            text = { Text("Xóa ${entry.name} khỏi thư viện để giải phóng ${entry.bytes / 1024} KiB. Bạn có thể nhập hoặc tải lại bất cứ lúc nào.") },
+            text = { Text("Xóa ${entry.name}?") },
             confirmButton = {
                 TextButton(onClick = {
                     val target = entry

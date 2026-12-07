@@ -132,7 +132,7 @@ fun EnvironmentModeSection(
                     onSelectedPresetIdChange(imported.id)
                     Toast.makeText(context, "Đã nhập môi trường \"${imported.name}\"", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
-                    Toast.makeText(context, "Tệp môi trường không hợp lệ: ${err.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Tệp không hợp lệ.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -195,11 +195,6 @@ fun EnvironmentModeSection(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "Chạm để chọn · Nhấn giữ để sửa, đổi tên, xuất, nhập hoặc xóa",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     presets.forEach { preset ->
                         val isSelected = preset.id == activePreset?.id
                         Surface(
@@ -712,11 +707,6 @@ private fun RoomBoundariesDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "Hướng nào bỏ chọn sẽ để trống hoàn toàn. Mặt đang bật có thể chọn vật liệu riêng.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 BoundaryMaterialSection(
                     label = "Tường Bắc (Phía trước)",
                     checked = north,
@@ -860,11 +850,6 @@ private fun WallObstaclesDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "Chạm vào vách để sửa · Nhấn giữ để nhân đôi hoặc xóa.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 if (walls.isEmpty()) {
                     Text(
                         text = "Chưa có vách ngăn nào bên trong phòng.",

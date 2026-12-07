@@ -289,7 +289,7 @@ fun SpatialSoundstageScreen(
                 player.clearMediaItems()
                 vm.spatialProcessor.setSourceChannelMask(0)
                 vm.lastPreparedUriText = null
-                Toast.makeText(context, layoutError.message ?: "Không xác minh được sơ đồ kênh âm thanh.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, layoutError.message ?: "Sơ đồ kênh không hợp lệ.", Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
             }
             vm.spatialProcessor.setSourceChannelMask(layout.getOrThrow())
@@ -317,7 +317,7 @@ fun SpatialSoundstageScreen(
             player.setPlaybackParameters(PlaybackParameters(config.playbackSpeed, config.pitchFactor()))
         } catch (error: Exception) {
             player.pause()
-            Toast.makeText(context, "Thiết bị không áp dụng được tốc độ hoặc cao độ đã chọn.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Không đổi được tốc độ hoặc cao độ.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -338,7 +338,7 @@ fun SpatialSoundstageScreen(
         val previous = multiPlayer.currentTracks()
         try {
             val ok = multiPlayer.loadStems(pairs, referenceUri)
-            if (!ok) Toast.makeText(context, "Không thể nạp lớp mới; giữ nguyên dữ liệu đang dùng.", Toast.LENGTH_LONG).show()
+            if (!ok) Toast.makeText(context, "Không nạp được lớp mới.", Toast.LENGTH_LONG).show()
         } finally {
             // A cancellation at withContext's return boundary can occur after the
             // player committed. Reconcile identity with the actual PCM snapshot.
@@ -402,7 +402,7 @@ fun SpatialSoundstageScreen(
                     if (downloader.isModelDownloaded(chosenModel.modelSpec)) {
                         chosenModel
                     } else {
-                        error("Mô hình ${chosenModel.displayName} chưa được tải. Hãy tải trong mục Tách nhạc hoặc chọn Tự động.")
+                        error("Chưa tải mô hình ${chosenModel.displayName}.")
                     }
                 } else {
                     val preferredOrder = listOf(
@@ -413,7 +413,7 @@ fun SpatialSoundstageScreen(
                         StemModelRegistry.demucsTwoStemLite,
                     )
                     preferredOrder.firstOrNull { downloader.isModelDownloaded(it.modelSpec) }
-                        ?: error("Hãy tải trước một mô hình trong mục Tách nhạc")
+                        ?: error("Chưa có mô hình tách nhạc.")
                 }
                 val modelFile = downloader.modelFile(readyModel.modelSpec)
                 val router = StemEngineRouter(context, modelFile, readyModel, UUID.randomUUID().toString())
@@ -452,7 +452,7 @@ fun SpatialSoundstageScreen(
 
     fun applySourceMedia(uri: Uri, name: String) {
         if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) {
-            Toast.makeText(context, "Hãy hoàn tất tác vụ đang chạy trước khi đổi nguồn.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Đang xử lý, chờ hoàn tất.", Toast.LENGTH_SHORT).show()
             return
         }
         sourceUriText = uri.toString()
@@ -1053,7 +1053,7 @@ fun SpatialSoundstageScreen(
                         val nextMode = SoundstageMode.entries[idx]
                         if (nextMode != config.mode) {
                             if (vm.isSeparating.value || vm.isLoadingSpeakers.value || vm.isExporting.value) {
-                                Toast.makeText(context, "Hãy hoàn tất tác vụ đang chạy trước khi đổi chế độ.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Đang xử lý, chờ hoàn tất.", Toast.LENGTH_SHORT).show()
                                 return@CompactDropdown
                             }
                             player.pause()
@@ -1657,11 +1657,6 @@ fun SpatialSoundstageScreen(
                     modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "Chạm để áp dụng · Nhấn giữ vào tên để đổi tên, xóa, xuất hoặc nhập",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     presets.forEach { preset ->
                         val isSelected = preset.id == selectedPresetId
                         Surface(
@@ -1896,11 +1891,6 @@ fun SpatialSoundstageScreen(
                     modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "Chạm để áp dụng · Nhấn giữ vào tên để đổi tên, xóa, xuất hoặc nhập",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     val effectiveRoomId = config.selectedBrirRoomId
                         ?: if (config.brirPreset == BundledBrirPreset.NONE) brirRooms.firstOrNull()?.id
                         else brirRooms.firstOrNull { it.assetFileName != null && it.assetFileName == config.brirPreset.assetFileName }?.id
@@ -1943,7 +1933,7 @@ fun SpatialSoundstageScreen(
                                     val restored = withContext(Dispatchers.IO) { BrirRoomStore.restoreDefaults(context) }
                                     vm.setBrirRooms(restored)
                                     updateConfig(config.copy(selectedBrirRoomId = restored.firstOrNull()?.id))
-                                    Toast.makeText(context, "Đã khôi phục danh sách phòng BRIR mặc định", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Đã khôi phục BRIR mặc định.", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),

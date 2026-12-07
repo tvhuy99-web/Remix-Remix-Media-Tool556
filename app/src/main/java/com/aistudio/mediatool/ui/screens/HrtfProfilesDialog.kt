@@ -265,7 +265,7 @@ internal fun HrtfProfilesDialog(
                             }
                         }
                     } else if (suggestions.size > 1) Text("Có ${suggestions.size} hồ sơ có thể phù hợp với tai nghe này.")
-                    if (snapshot.profiles.isEmpty()) Text("Chưa có hồ sơ. Hiệu chuẩn tai nghe để tìm HRTF phù hợp.")
+                    if (snapshot.profiles.isEmpty()) Text("Chưa có hồ sơ.")
                     for (profile in snapshot.profiles) {
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -306,7 +306,6 @@ internal fun HrtfProfilesDialog(
                 if (showScoreDetails) {
                     HrtfScoreRows(detail.referenceScore, detail.score)
                     Text("Phiên bản ${detail.protocol} · ${detail.answered} mẫu")
-                    Text("Điểm nghe thử, không phải phép đo HRTF riêng.")
                 }
                 OutlinedButton(onClick = {
                     perform("Đang chuẩn bị âm thử…") {

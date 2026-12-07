@@ -250,7 +250,6 @@ fun InteractiveEnvironmentOverlay(
                     )
                     if (engineResult == null) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Đang nạp dữ liệu HRTF và mô phỏng âm học, giữ nguyên chất lượng đã chọn.")
                     } else {
                         Text(engineResult.exceptionOrNull()?.message ?: "Hãy giải phóng bộ nhớ rồi thử lại.")
                     }
@@ -551,7 +550,7 @@ fun InteractiveEnvironmentOverlay(
                 result.onSuccess { (devL, devR) ->
                     vibrate(45L, 200)
                     player.play3dDeviceCue(devL.x, devL.y, devL.z, isPickup = false)
-                    speak("Đã đặt cặp loa Stereo: $displayName, loa ${devL.slotIndex + 1} bên trái và loa ${devR.slotIndex + 1} bên phải trước mặt.")
+                    speak("Đã đặt cặp Stereo ${devL.slotIndex + 1} và ${devR.slotIndex + 1}.")
                 }.onFailure { err ->
                     vibrate(90L, 255)
                     sfx.playLimitError()
@@ -573,7 +572,7 @@ fun InteractiveEnvironmentOverlay(
                 result.onSuccess { dev ->
                     vibrate(45L, 200)
                     player.play3dDeviceCue(dev.x, dev.y, dev.z, isPickup = false)
-                    speak("Đã đặt loa ${dev.slotIndex + 1}: ${dev.displayName} ở trước mặt.")
+                    speak("Đã đặt loa ${dev.slotIndex + 1}.")
                 }.onFailure { err ->
                     vibrate(90L, 255)
                     sfx.playLimitError()
@@ -616,7 +615,7 @@ fun InteractiveEnvironmentOverlay(
     ) { granted ->
         if (granted) {
             showStoragePermissionDialog = false
-            speak("Đã cấp quyền. Vuốt hai ngón lên để chọn tệp.")
+            speak("Đã cấp quyền.")
         } else {
             speak("Chưa cấp quyền đọc âm thanh.")
         }
@@ -846,7 +845,7 @@ fun InteractiveEnvironmentOverlay(
                 if (options.size <= 1) {
                     vibrate(60L, 200)
                     sfx.playLimitError()
-                    speak("Chưa có tệp HRTF khác trong thư viện.")
+                    speak("Không có HRTF khác.")
                     return
                 }
                 val currentKey = activeSofaPath.takeIf { HrtfSelection.isFile(it) }
@@ -863,7 +862,7 @@ fun InteractiveEnvironmentOverlay(
                         onSofaHrtfChanged(nextPath)
                         vibrate(25L, 140)
                         sfx.playAdjustTick(isUp)
-                        speak("HRTF: $nextLabel. Nhấn phát để tiếp tục.")
+                        speak("HRTF: $nextLabel.")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -920,7 +919,7 @@ fun InteractiveEnvironmentOverlay(
                         liveSimOptions = nextOpts
                         vibrate(25L, 140)
                         sfx.playAdjustTick(isUp)
-                        speak(describeEnvSetting(item) + ". Nhấn phát để tiếp tục.")
+                        speak(describeEnvSetting(item))
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -1814,14 +1813,9 @@ fun InteractiveEnvironmentOverlay(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Hãy tạm tắt trình đọc màn hình (TalkBack) để bắt đầu đi lại và điều khiển bằng cử chỉ riêng trong môi trường 3D.",
+                        text = "Tạm tắt TalkBack để điều khiển bằng cử chỉ và giọng đọc riêng.",
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                    Text(
-                        text = "Khi bạn tắt TalkBack, môi trường sẽ tự kích hoạt ngay và dùng giọng đọc riêng.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFF9FB0C4),
                     )
                     OutlinedButton(
                         onClick = onExit,
@@ -2121,11 +2115,6 @@ fun InteractiveEnvironmentOverlay(
                                         )
                                     }
                                 }
-                                Text(
-                                    text = "Vuốt Trái/Phải đổi mục · Vuốt Lên/Xuống chỉnh mục đang chọn · Chạm đúp 1 ngón kích hoạt · Vuốt Xuống rồi sang Trái để về phòng",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF6E7681),
-                                )
                             }
                         }
 
@@ -2163,14 +2152,10 @@ fun InteractiveEnvironmentOverlay(
                                 },
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = "Định dạng giữ nguyên: .$ext. Để trống để dùng tên mặc định.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
                             OutlinedTextField(
                                 value = saveFileNameInput,
                                 onValueChange = { saveFileNameInput = it },
-                                label = { Text("Tên tệp lưu (để trống dùng tên mặc định)") },
+                                label = { Text("Tên tệp (.$ext)") },
                                 placeholder = { Text(defaultStem) },
                                 singleLine = true,
                                 modifier = Modifier
@@ -2280,7 +2265,7 @@ fun InteractiveEnvironmentOverlay(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = "Chạm vào từng lệnh trên bản đồ để thay đổi cử chỉ. Các menu con luôn dùng cử chỉ mặc định.",
+                                text = "Chạm lệnh để đổi cử chỉ.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -2366,7 +2351,7 @@ fun InteractiveEnvironmentOverlay(
                                 onClick = {
                                     roomGestureMap = EnvironmentGestureBindingsStore.resetAll(context)
                                     sfx.playAdjustTick(false)
-                                    speak("Đã khôi phục tất cả cử chỉ mặc định.")
+                                    speak("Đã đặt lại cử chỉ.")
                                 },
                             ) { Text("Khôi phục mặc định") }
                         }
@@ -2434,7 +2419,7 @@ fun InteractiveEnvironmentOverlay(
                                             val swapped = res.swappedAction
                                             val swappedGesture = res.swappedToGesture
                                             if (swapped != null && swappedGesture != null) {
-                                                speak("Đã gán ${candidate.labelVi} cho ${targetAction.labelVi}. Lệnh ${swapped.labelVi} đổi sang ${swappedGesture.labelVi}.")
+                                                speak("Đã đổi ${targetAction.labelVi} và ${swapped.labelVi}.")
                                             } else {
                                                 speak("Đã gán ${candidate.labelVi} cho ${targetAction.labelVi}.")
                                             }

@@ -300,7 +300,7 @@ internal fun HrtfCalibrationDialog(
             when {
                 active == null -> {
                     Text("Âm thanh của riêng bạn", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-                    Text("Đeo tai nghe, hạ âm lượng và tắt hiệu ứng âm thanh bên ngoài. Giữ đầu cố định.")
+                    Text("Đeo tai nghe, giữ đầu cố định.")
                     if (legacy) Text("Hãy nhập HRTF đang dùng vào thư viện trước.", color = MaterialTheme.colorScheme.error)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedButton(onClick = { checkChannel(true) }, enabled = !busy,
@@ -326,8 +326,7 @@ internal fun HrtfCalibrationDialog(
                     }
                     if (showCandidates) {
                         Text("Mốc: ${name(reference)}")
-                        Text("Mặc định luôn tham gia. Tối đa 8 SOFA.")
-                        for (entry in entries) {
+                                    for (entry in entries) {
                             val enabled = !busy && entry.id != reference && (entry.id in selected || selected.size < 8)
                             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
                                 value = entry.id in selected, enabled = enabled, role = Role.Checkbox,
@@ -368,8 +367,7 @@ internal fun HrtfCalibrationDialog(
                     TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) "Thu gọn" else "Chi tiết kết quả") }
                     if (showDetails) {
                         Text("Ứng viên cuối: ${name(result.finalist)} · ${result.answered} mẫu.")
-                        Text("Điểm nghe thử theo giao thức v${HrtfCalibrationScoring.VERSION}, không phải phép đo HRTF cá nhân. Hồ sơ dùng đúng bộ Steam Audio hoặc SOFA đã kiểm tra.")
-                    }
+                                }
                     OutlinedTextField(value = profileName, onValueChange = { profileName = it.take(80) },
                         label = { Text("Tên hồ sơ tai nghe") }, singleLine = true,
                         enabled = !busy, modifier = Modifier.fillMaxWidth())

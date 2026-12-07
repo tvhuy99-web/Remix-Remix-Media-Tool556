@@ -1075,7 +1075,7 @@ public:
             alSourcei(sources_[i], AL_BUFFER, static_cast<ALint>(buffers_[i]));
             // Surround speakers are room-fixed: listener rotation must rotate the
             // perceived bed, not move the sources with the listener.
-            alSourcei(sources_[i], AL_SOURCE_RELATIVE, sourceCount_ > 2 ? AL_FALSE : AL_TRUE);
+            alSourcei(sources_[i], AL_SOURCE_RELATIVE, AL_FALSE);
             alSourcei(sources_[i], AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
             alSourcei(sources_[i], AL_SOURCE_SPATIALIZE_SOFT, AL_TRUE);
             alSourcef(sources_[i], AL_GAIN, 0.78f);
@@ -1302,7 +1302,7 @@ public:
         motionPhaseRad_ = 0.0;
         wetMixEnvelope_ = params_.enabled ? (brirConvolver_.isLoaded() ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 1.0f) : 0.0f;
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        smoothSideGain_ = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+        smoothSideGain_ = std::min(widthNorm, 1.0f);
         bassPreserveEnv_ = params_.preserveBass ? 1.0f : 0.0f;
     }
 
@@ -1689,7 +1689,7 @@ private:
         const float smoothStep = 1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_));
         const float coeff1Pole = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.015f * static_cast<float>(sampleRate_)));
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-        const float targetSideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+        const float targetSideGain = std::min(widthNorm, 1.0f);
         const bool useBrir = brirConvolver_.isLoaded();
 
         if (useBrir) {

@@ -145,7 +145,7 @@ public:
             for (int ch = 0; ch < 2; ++ch) {
                 const ALuint src = sources_[obj * 2 + ch];
                 alSourcei(src, AL_BUFFER, static_cast<ALint>(buffers_[obj * 2 + ch]));
-                alSourcei(src, AL_SOURCE_RELATIVE, AL_TRUE);
+                alSourcei(src, AL_SOURCE_RELATIVE, AL_FALSE);
                 alSourcei(src, AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
                 alSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, AL_TRUE);
                 alSourcef(src, AL_GAIN, 0.72f);
@@ -351,7 +351,7 @@ public:
             const bool audible = !op.muted && (!anySolo || op.solo);
             smoothedGain_[obj] = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float width = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-            smoothedSideGain_[obj] = width <= 1.0f ? width : 1.0f + (width - 1.0f) * 1.4f;
+            smoothedSideGain_[obj] = std::min(width, 1.0f);
         }
         if (initialized_) {
             mediatool_openal::ScopedThreadContext ctxGuard(context_);
@@ -574,7 +574,7 @@ private:
             const bool audible = !op.muted && (!anySolo || op.solo);
             const float targetGain = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
-            const float targetSideGain = widthNorm <= 1.0f ? widthNorm : (1.0f + (widthNorm - 1.0f) * 1.4f);
+            const float targetSideGain = std::min(widthNorm, 1.0f);
             const float* srcBase = objectInputsFlat +
                 (static_cast<size_t>(obj) * static_cast<size_t>(totalFramesPerObj) + static_cast<size_t>(frameOffset)) * 2u;
 

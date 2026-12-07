@@ -1,6 +1,5 @@
 package com.aistudio.mediatool.ui.screens
 
-import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -342,13 +341,6 @@ internal fun HrtfLibraryDialog(
             ) { Text(if (showCatalog) "Thu gọn danh mục SADIE II" else "Tải HRTF đo thực tế — SADIE II (8 bộ)") }
 
             if (showCatalog) {
-                Text(HrtfCatalog.CREDIT)
-                TextButton(onClick = {
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.SOURCE_URL))) }
-                }) { Text("Nguồn và giấy phép SADIE II") }
-                TextButton(onClick = {
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HrtfCatalog.LICENSE_URL))) }
-                }) { Text("Đọc Apache License 2.0") }
                 for (candidate in HrtfCatalog.candidates) {
                     val installed = entries.any { it.catalogId == candidate.id }
                     OutlinedButton(

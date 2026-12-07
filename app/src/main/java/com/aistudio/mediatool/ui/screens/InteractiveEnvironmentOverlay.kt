@@ -128,8 +128,8 @@ private enum class EnvironmentMenuState {
 }
 
 private enum class AddSpeakerModeOption(val labelVi: String) {
-    MONO("Đặt 1 loa đơn Mono"),
-    STEREO_PAIR("Đặt cặp loa Stereo Trái và Phải"),
+    MONO("Loa đơn Mono"),
+    STEREO_PAIR("Cặp loa Stereo"),
 }
 
 private enum class EnvironmentSettingItem(val titleVi: String) {
@@ -137,12 +137,12 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     DIRECT_MIX("Âm trực tiếp"),
     MOVEMENT_MODE("Kiểu di chuyển"),
     HEAD_TRACKING("Xoay theo điện thoại"),
-    RECENTER_HEAD_TRACKING("Căn giữa lại góc xoay"),
-    HRTF("HRTF (Không gian tai nghe)"),
-    HEADPHONE_EQ("Bù tai nghe (EQ)"),
-    LIVE_QUALITY("Chất lượng âm thanh"),
-    IR_DURATION("Thời lượng phản xạ phòng"),
-    DOPPLER("Đổi cao độ khi di chuyển"),
+    RECENTER_HEAD_TRACKING("Căn giữa góc xoay"),
+    HRTF("HRTF"),
+    HEADPHONE_EQ("Bù tai nghe"),
+    LIVE_QUALITY("Chất lượng"),
+    IR_DURATION("Thời lượng phản xạ"),
+    DOPPLER("Doppler"),
 }
 
 private enum class SaveMenuOption(val labelVi: String) {
@@ -750,28 +750,25 @@ fun InteractiveEnvironmentOverlay(
         EnvironmentSettingItem.DIRECT_MIX ->
             "Âm trực tiếp: ${(liveSimOptions.directMix * 100f).roundToInt()}%"
         EnvironmentSettingItem.MOVEMENT_MODE ->
-            "Kiểu di chuyển: ${if (moveRelativeToFacing) "Theo hướng mặt" else "Theo la bàn Bắc Nam"}"
+            "Kiểu di chuyển: ${if (moveRelativeToFacing) "Hướng mặt" else "La bàn"}"
         EnvironmentSettingItem.HEAD_TRACKING ->
             if (!headTracker.isAvailable) {
-                "Xoay theo điện thoại: Thiết bị không hỗ trợ"
+                "Xoay theo điện thoại: Không hỗ trợ"
             } else {
                 "Xoay theo điện thoại: ${if (headTrackingEnabled) "Bật" else "Tắt"}"
             }
-        EnvironmentSettingItem.RECENTER_HEAD_TRACKING ->
-            if (headTrackingEnabled) "Căn giữa lại góc xoay: Sẵn sàng" else "Căn giữa lại góc xoay: Cần bật xoay theo điện thoại"
+        EnvironmentSettingItem.RECENTER_HEAD_TRACKING -> "Căn giữa góc xoay"
         EnvironmentSettingItem.HRTF -> "HRTF: $activeHrtfLabel"
-        EnvironmentSettingItem.HEADPHONE_EQ -> "Bù tai nghe (EQ): ${activeEqPreset.label}"
-        EnvironmentSettingItem.DOPPLER -> "Đổi cao độ khi di chuyển: " + if (liveSimOptions.enableDoppler) "Bật" else "Tắt"
-        EnvironmentSettingItem.LIVE_QUALITY -> "Chất lượng âm thanh: " + when (liveSimOptions.qualityTier) {
+        EnvironmentSettingItem.HEADPHONE_EQ -> "Bù tai nghe: ${activeEqPreset.label}"
+        EnvironmentSettingItem.DOPPLER -> "Doppler: ${if (liveSimOptions.enableDoppler) "Bật" else "Tắt"}"
+        EnvironmentSettingItem.LIVE_QUALITY -> "Chất lượng: " + when (liveSimOptions.qualityTier) {
             EnvironmentQualityTier.MOBILE_BALANCED -> "Cân bằng"
             EnvironmentQualityTier.HIGH_FIDELITY -> "Chi tiết cao"
             EnvironmentQualityTier.ULTRA_OFFLINE -> "Ultra"
         }
         EnvironmentSettingItem.IR_DURATION -> {
-            val seconds = player.reflectionDurationSeconds(liveSimOptions)
-            val mode = if (liveSimOptions.qualityTier.fullConvolution) "Tự nhiên theo phòng (luôn bật ở Ultra)"
-                else if (liveSimOptions.longRoomIr) "Tự nhiên theo phòng" else "Tiêu chuẩn"
-            "Thời lượng phản xạ: $mode, $seconds giây dự kiến."
+            val mode = if (liveSimOptions.qualityTier.fullConvolution || liveSimOptions.longRoomIr) "Tự nhiên" else "Tiêu chuẩn"
+            "Thời lượng phản xạ: $mode"
         }
     }
 
@@ -807,7 +804,7 @@ fun InteractiveEnvironmentOverlay(
                 if (!headTracker.isAvailable) {
                     vibrate(60L, 200)
                     sfx.playLimitError()
-                    speak("Thiết bị không có cảm biến xoay.")
+                    speak("Không có cảm biến xoay.")
                 } else {
                     val next = !headTrackingEnabled
                     headTrackingEnabled = next
@@ -824,7 +821,7 @@ fun InteractiveEnvironmentOverlay(
                 if (!headTrackingEnabled) {
                     vibrate(60L, 200)
                     sfx.playLimitError()
-                    speak("Xoay theo điện thoại đang tắt.")
+                    speak("Chưa bật xoay.")
                 } else {
                     headTracker.recenter()
                     headOrientationRef.yawDeg = 0f
@@ -834,12 +831,12 @@ fun InteractiveEnvironmentOverlay(
                     player.updateListenerPose(effectiveListenerPose())
                     vibrate(25L, 140)
                     sfx.playTurnTick()
-                    speak("Đã căn giữa lại góc xoay.")
+                    speak("Đã căn giữa.")
                 }
             }
             EnvironmentSettingItem.HRTF -> {
                 if (isLoadingDevice) {
-                    speak("Đang nạp loa. Hãy thử lại.")
+                    speak("Đang nạp loa.")
                     return
                 }
                 val options = hrtfOptions
@@ -904,7 +901,7 @@ fun InteractiveEnvironmentOverlay(
                     return
                 }
                 if (isLoadingDevice) {
-                    speak("Đang nạp loa. Hãy thử lại.")
+                    speak("Đang nạp loa.")
                     return
                 }
                 val tiers = EnvironmentQualityTier.entries
@@ -913,7 +910,7 @@ fun InteractiveEnvironmentOverlay(
                     liveSimOptions.copy(longRoomIr = !liveSimOptions.longRoomIr)
                 else liveSimOptions.copy(qualityTier = nextTier)
                 isSwitchingQuality = true
-                speak("Đang chuẩn bị chất lượng âm thanh.")
+                speak("Đang đổi chất lượng.")
                 scope.launch {
                     try {
                         player.changeQuality(nextOpts)
@@ -1692,7 +1689,7 @@ fun InteractiveEnvironmentOverlay(
                 vibrate(25L, 120)
                 val rt60 = player.readAverageRt60Seconds()
                 val rt60Text = if (rt60 != null) " Độ vang trung bình ${formatCoord(rt60)} giây." else ""
-                speak("${safePreset.name}, ${safePreset.summaryText()}, ${placedDevices.size} loa. HRTF đã nạp: $activeHrtfLabel.$rt60Text")
+                speak("${safePreset.name}, ${placedDevices.size} loa, HRTF $activeHrtfLabel.$rt60Text")
             }
 
             EnvironmentRoomAction.TOGGLE_STEP_SIZE -> {
@@ -2087,7 +2084,7 @@ fun InteractiveEnvironmentOverlay(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF58A6FF),
                             )
-                            Text("HRTF đã nạp: $activeHrtfLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
+                            Text("HRTF: $activeHrtfLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
                         }
 
                         if (menuState == EnvironmentMenuState.ROOM) {

@@ -8,23 +8,23 @@ enum class EnvironmentRoomAction(
     val labelVi: String,
     val defaultGesture: EnvironmentGestureId,
 ) {
-    MOVE_NORTH("move_north", "Đi về phía Bắc / Tiến thẳng", EnvironmentGestureId.SWIPE_UP),
-    MOVE_SOUTH("move_south", "Đi về phía Nam / Lùi lại", EnvironmentGestureId.SWIPE_DOWN),
-    MOVE_WEST("move_west", "Đi về phía Tây / Sang trái", EnvironmentGestureId.SWIPE_LEFT),
-    MOVE_EAST("move_east", "Đi về phía Đông / Sang phải", EnvironmentGestureId.SWIPE_RIGHT),
+    MOVE_NORTH("move_north", "Đi Bắc / Tiến", EnvironmentGestureId.SWIPE_UP),
+    MOVE_SOUTH("move_south", "Đi Nam / Lùi", EnvironmentGestureId.SWIPE_DOWN),
+    MOVE_WEST("move_west", "Đi Tây / Trái", EnvironmentGestureId.SWIPE_LEFT),
+    MOVE_EAST("move_east", "Đi Đông / Phải", EnvironmentGestureId.SWIPE_RIGHT),
     MOVE_Z_UP("move_z_up", "Nâng độ cao Z", EnvironmentGestureId.SWIPE_DOWN_UP),
     MOVE_Z_DOWN("move_z_down", "Hạ độ cao Z", EnvironmentGestureId.SWIPE_UP_DOWN),
-    READ_COORDINATES("read_coordinates", "Đọc tọa độ hiện tại", EnvironmentGestureId.SWIPE_DOWN_LEFT),
-    READ_ENVIRONMENT_INFO("read_environment_info", "Đọc tổng quan môi trường", EnvironmentGestureId.SWIPE_DOWN_RIGHT),
-    TOGGLE_STEP_SIZE("toggle_step_size", "Đổi cỡ bước 0,5 m hoặc 1 m", EnvironmentGestureId.SWIPE_UP_RIGHT),
+    READ_COORDINATES("read_coordinates", "Đọc tọa độ", EnvironmentGestureId.SWIPE_DOWN_LEFT),
+    READ_ENVIRONMENT_INFO("read_environment_info", "Thông tin phòng", EnvironmentGestureId.SWIPE_DOWN_RIGHT),
+    TOGGLE_STEP_SIZE("toggle_step_size", "Đổi cỡ bước", EnvironmentGestureId.SWIPE_UP_RIGHT),
     EXIT_ENVIRONMENT("exit_environment", "Thoát môi trường", EnvironmentGestureId.SWIPE_UP_LEFT),
-    TOGGLE_PLAY_ALL("toggle_play_all", "Phát hoặc tạm dừng tất cả loa", EnvironmentGestureId.TAP_1_2),
-    ADD_AUDIO_DEVICE("add_audio_device", "Thêm loa mới", EnvironmentGestureId.SWIPE_2_UP),
-    PICK_OR_PLACE_DEVICE("pick_or_place_device", "Nhấc hoặc đặt loa", EnvironmentGestureId.SWIPE_2_DOWN),
-    TURN_LEFT("turn_left", "Xoay mặt sang trái 45 độ", EnvironmentGestureId.SWIPE_2_LEFT),
-    TURN_RIGHT("turn_right", "Xoay mặt sang phải 45 độ", EnvironmentGestureId.SWIPE_2_RIGHT),
-    OPEN_SPEAKER_MENU("open_speaker_menu", "Mở menu loa và thiết lập môi trường", EnvironmentGestureId.TAP_2_2),
-    OPEN_SAVE_MENU("open_save_menu", "Lưu bản phối âm thanh 3D", EnvironmentGestureId.HOLD_1);
+    TOGGLE_PLAY_ALL("toggle_play_all", "Phát / Tạm dừng tất cả", EnvironmentGestureId.TAP_1_2),
+    ADD_AUDIO_DEVICE("add_audio_device", "Thêm loa", EnvironmentGestureId.SWIPE_2_UP),
+    PICK_OR_PLACE_DEVICE("pick_or_place_device", "Nhấc / Đặt loa", EnvironmentGestureId.SWIPE_2_DOWN),
+    TURN_LEFT("turn_left", "Xoay trái", EnvironmentGestureId.SWIPE_2_LEFT),
+    TURN_RIGHT("turn_right", "Xoay phải", EnvironmentGestureId.SWIPE_2_RIGHT),
+    OPEN_SPEAKER_MENU("open_speaker_menu", "Mở menu", EnvironmentGestureId.TAP_2_2),
+    OPEN_SAVE_MENU("open_save_menu", "Lưu âm thanh 3D", EnvironmentGestureId.HOLD_1);
 
     companion object {
         fun fromActionId(id: String?): EnvironmentRoomAction? =

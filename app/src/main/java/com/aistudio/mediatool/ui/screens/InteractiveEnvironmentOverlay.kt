@@ -1685,7 +1685,7 @@ fun InteractiveEnvironmentOverlay(
                     nearby != null -> " Tại đây có loa ${nearby.slotIndex + 1}, ${nearby.displayName}."
                     else -> ""
                 }
-                speak("X ${formatCoord(listenerPose.x)}, Y ${formatCoord(listenerPose.y)}, Z ${formatCoord(listenerPose.z)}, hướng ${formatFacingVi(listenerPose.yawDeg)}.$extra")
+                speak("X ${formatCoord(listenerPose.x)}, Y ${formatCoord(listenerPose.y)}, Z ${formatCoord(listenerPose.z)}, trước mặt hướng ${formatFacingVi(effectiveListenerPose().yawDeg)}.$extra")
             }
 
             EnvironmentRoomAction.READ_ENVIRONMENT_INFO -> {
@@ -2078,7 +2078,7 @@ fun InteractiveEnvironmentOverlay(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "X: ${formatCoord(listenerPose.x)}m · Y: ${formatCoord(listenerPose.y)}m · Z: ${formatCoord(listenerPose.z)}m · Hướng ${formatFacingVi(listenerPose.yawDeg)}",
+                                text = "X: ${formatCoord(listenerPose.x)}m · Y: ${formatCoord(listenerPose.y)}m · Z: ${formatCoord(listenerPose.z)}m · Trước mặt: ${formatFacingVi(effectiveListenerPose(hYaw = if (headTrackingEnabled) uiHeadYawDeg else 0f).yawDeg)}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Color(0xFF8B949E),
                             )

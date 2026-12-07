@@ -978,8 +978,8 @@ fun InteractiveEnvironmentOverlay(
             "Chuyển mục menu. Vuốt trái hoặc phải.",
             "Chỉnh giá trị. Vuốt lên hoặc xuống.",
             "Chọn mục. Chạm đúp 1 ngón.",
-            "Quay lại. Vuốt lên rồi trái.",
-            "Về phòng. Vuốt xuống rồi trái.",
+            "Quay lại. Vuốt xuống rồi trái.",
+            "Về phòng. Chạm đúp 2 ngón.",
         )
     }
 
@@ -1283,12 +1283,6 @@ fun InteractiveEnvironmentOverlay(
     }
 
     fun handleMenuGesture(gesture: EnvironmentGesture) {
-        // Down-then-Left (↓←) ALWAYS returns straight back to the room from any menu level.
-        if (gesture == EnvironmentGesture.READ_COORDINATES) {
-            closeMenuToRoom()
-            return
-        }
-
         if (menuState == EnvironmentMenuState.SPEAKER_LIST) {
             val list = placedDevices
             val total = list.size + 1
@@ -1949,10 +1943,10 @@ fun InteractiveEnvironmentOverlay(
         if (menuState != EnvironmentMenuState.ROOM) {
             when (gestureId) {
                 EnvironmentGestureId.TAP_1_2 -> handleSingleFingerDoubleTap()
-                EnvironmentGestureId.TAP_2_2,
+                EnvironmentGestureId.TAP_2_2 -> closeMenuToRoom()
                 EnvironmentGestureId.SWIPE_DOWN_LEFT,
-                -> closeMenuToRoom()
-                EnvironmentGestureId.SWIPE_UP_LEFT -> handleMenuGesture(EnvironmentGesture.EXIT_ENVIRONMENT)
+                EnvironmentGestureId.SWIPE_UP_LEFT,
+                -> handleMenuGesture(EnvironmentGesture.EXIT_ENVIRONMENT)
                 EnvironmentGestureId.SWIPE_RIGHT -> handleMenuGesture(EnvironmentGesture.MOVE_EAST)
                 EnvironmentGestureId.SWIPE_LEFT -> handleMenuGesture(EnvironmentGesture.MOVE_WEST)
                 EnvironmentGestureId.SWIPE_UP -> handleMenuGesture(EnvironmentGesture.MOVE_NORTH)

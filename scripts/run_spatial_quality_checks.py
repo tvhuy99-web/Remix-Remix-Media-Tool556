@@ -20,7 +20,7 @@ CLASSES = {
     "HrtfProfileStoreTest": 2,
     "HrtfLibraryDeletionTest": 2,
     "SteamAudioQualityTest": 3,
-    "UltraConvolutionIntegrationTest": 4,
+    "UltraConvolutionIntegrationTest": 5,
     "EnvironmentPropagationTest": 3,
     "SpatialQualityRegressionTest": 14,
     "DiscreteSurroundHrtfTest": 4,

@@ -314,7 +314,13 @@ public:
             return false;
         }
 
-        // HYBRID cannot use IPLReflectionMixer; sum full per-source Ambisonics instead.
+        // Convolution may share the inverse FFT across all reflected sources.
+        // HYBRID must retain per-source PCM summation (SDK restriction).
+        if (isFullConvolution() && !createReflectionMixer(reflectionMixer_, maxAmbisonicChannels_, maxIrSamples_)) {
+            errorOut = "Không tạo được IPLReflectionMixer cho Ultra";
+            shutdown();
+            return false;
+        }
 
         sources_.resize(static_cast<size_t>(numSources_));
         sourceSpecs_.resize(static_cast<size_t>(numSources_));
@@ -431,6 +437,8 @@ public:
             if (slot.directEffect) iplDirectEffectRelease(&slot.directEffect);
             if (slot.simSource) iplSourceRelease(&slot.simSource);
         }
+        if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
+        reflectionMixerTail_ = false;
         sources_.clear();
         sourceSpecs_.clear();
         renderSpecs_.clear();
@@ -840,6 +848,8 @@ public:
             slot.nearBassStateR = 0.0f;
         }
         hasRenderedListener_ = false;
+        if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
+        reflectionMixerTail_ = false;
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
@@ -976,6 +986,18 @@ public:
         return true;
     }
 
+    // Regression-only switch: compare the same simulator-owned IR and the same
+    // DSP state on the legacy and shared-IFFT paths. Never switch mid-tail.
+    bool setReflectionMixerForTest(bool enabled) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        if (!initialized_ || !reflectionMixer_ || tailPending_ || inputFifoFill_ > 0 ||
+            outputFifoReadPos_ < outputFifo_.size()) return false;
+        iplReflectionMixerReset(reflectionMixer_);
+        reflectionMixerTail_ = false;
+        useReflectionMixer_ = enabled;
+        return true;
+    }
+
     // Expose actual capacity and simulator output, not just a Kotlin preset.
     // Only when explicitly enabled by the test harness scan degree-3 PCM.
     void setAmbisonicsDiagnosticCapture(bool enabled) {
@@ -1082,10 +1104,12 @@ private:
         std::vector<bool> stagedRegistered(sources_.size(), false);
         IPLAudioBuffer stagedTemp{}, stagedMix{};
         IPLAmbisonicsDecodeEffect stagedDecode = nullptr;
+        IPLReflectionMixer stagedMixer = nullptr;
         const bool capacityChanges = nextOrder != allocatedOrder_;
-        auto dispose = [this, &stagedTemp, &stagedMix, &stagedDecode](
+        auto dispose = [this, &stagedTemp, &stagedMix, &stagedDecode, &stagedMixer](
                           IPLSimulator& sim, std::vector<IPLSource>& src,
                           std::vector<IPLReflectionEffect>& effects, const std::vector<bool>& registered) {
+            if (stagedMixer) iplReflectionMixerRelease(&stagedMixer);
             if (stagedDecode) iplAmbisonicsDecodeEffectRelease(&stagedDecode);
             if (stagedTemp.data) iplAudioBufferFree(context_, &stagedTemp);
             if (stagedMix.data) iplAudioBufferFree(context_, &stagedMix);
@@ -1096,6 +1120,11 @@ private:
             }
             if (sim) iplSimulatorRelease(&sim);
         };
+        if (requested == IPL_REFLECTIONEFFECTTYPE_CONVOLUTION &&
+            !createReflectionMixer(stagedMixer, nextChannels, nextIrSamples)) {
+            dispose(next, stagedSources, stagedEffects, stagedRegistered);
+            return false;
+        }
         if (capacityChanges) {
             IPLAmbisonicsDecodeEffectSettings decoderSettings{};
             decoderSettings.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
@@ -1195,6 +1224,10 @@ private:
             return false;
         }
         simulationSettings_ = settings;
+        // Old tail is already drained; commit only after matching SDK IRs were validated.
+        std::swap(reflectionMixer_, stagedMixer);
+        reflectionMixerTail_ = false;
+        useReflectionMixer_ = true;
         // Commit the matching buffers and decoder only after SDK IR validation.
         // Staged variables then own the old capacity and dispose() releases it.
         if (capacityChanges) {
@@ -1228,6 +1261,18 @@ private:
         reflectionNanos_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
         reflectionRuns_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool createReflectionMixer(IPLReflectionMixer& mixer, int channels, int irFrames) {
+        IPLReflectionEffectSettings settings{};
+        settings.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
+        settings.irSize = irFrames;
+        settings.numChannels = channels;
+        if (iplReflectionMixerCreate(context_, &audioSettings_, &settings, &mixer) != IPL_STATUS_SUCCESS || !mixer) {
+            if (mixer) iplReflectionMixerRelease(&mixer);
+            return false;
+        }
+        return true;
     }
 
     bool createReflectionEffect(IPLReflectionEffect& effect) {
@@ -1315,6 +1360,8 @@ private:
                 if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
                 slot.reflectionTail = false;
             }
+            if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
+            reflectionMixerTail_ = false;
             if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
             decodeTail_ = false;
         }
@@ -1326,6 +1373,7 @@ private:
         for (int c = 0; c < maxAmbisonicChannels_; ++c) {
             std::memset(ambiMixBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         }
+        const IPLReflectionMixer mixer = useReflectionMixer_ ? reflectionMixer_ : nullptr;
         bool mixedAnyReflection = false;
         bool hadDspActivity = false;
         bool sourceTailPending = false;
@@ -1477,7 +1525,7 @@ private:
             const bool reflectInput = hasInput && slot.reflectionEffect &&
                 qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr;
             if (slot.reflectionEffect && (reflectInput || slot.reflectionTail)) {
-                for (int c = 0; c < maxAmbisonicChannels_; ++c) {
+                if (!mixer) for (int c = 0; c < maxAmbisonicChannels_; ++c) {
                     std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
                 }
                 if (reflectInput) {
@@ -1487,12 +1535,12 @@ private:
                     reflParams.irSize = std::min(maxIrSamples_,
                         static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
                     slot.reflectionTail = iplReflectionEffectApply(slot.reflectionEffect, &reflParams,
-                        &monoInBuf_, &ambiTempBuf_, nullptr) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                        &monoInBuf_, &ambiTempBuf_, mixer) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
                 } else {
-                    slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &ambiTempBuf_, nullptr)
+                    slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &ambiTempBuf_, mixer)
                         == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
                 }
-                for (int c = 0; c < activeAmbiCh; ++c) {
+                if (!mixer) for (int c = 0; c < activeAmbiCh; ++c) {
                     float* dst = ambiMixBuf_.data[c];
                     const float* src = ambiTempBuf_.data[c];
                     for (int i = 0; i < frameSize_; ++i) dst[i] += src[i];
@@ -1502,6 +1550,19 @@ private:
             sourceTailPending = sourceTailPending || slot.directTail || slot.binauralTail ||
                 slot.reflectionTail || std::fabs(slot.nearBassStateL) > kTailSilence ||
                 std::fabs(slot.nearBassStateR) > kTailSilence;
+        }
+
+        // Retrieve once, AFTER all source apply/GetTail calls, including the
+        // final block whose source returns TAILCOMPLETE. Do not drop that block.
+        if (mixer && (mixedAnyReflection || reflectionMixerTail_)) {
+            IPLReflectionEffectParams mixParams{};
+            mixParams.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
+            mixParams.numChannels = activeAmbiCh;
+            mixParams.irSize = std::min(maxIrSamples_,
+                static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
+            reflectionMixerTail_ = iplReflectionMixerApply(mixer, &mixParams, &ambiMixBuf_)
+                == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            mixedAnyReflection = true;
         }
 
         // 4. Decode combined room Ambisonics reflections to binaural stereo (live head rotation).
@@ -1559,12 +1620,12 @@ private:
         }
         // After SDK tail completion, settle IIR EQ and limiter. Do not stop on
         // silence alone while a reflection or HRTF tail is still pending.
-        if (hadDspActivity || sourceTailPending || decodeTail_ || peak > kTailSilence) {
+        if (hadDspActivity || sourceTailPending || reflectionMixerTail_ || decodeTail_ || peak > kTailSilence) {
             postQuietBlocks_ = 0;
         } else {
             postQuietBlocks_ = std::min(kPostQuietBlocks, postQuietBlocks_ + 1);
         }
-        tailPending_ = sourceTailPending || decodeTail_ || postQuietBlocks_ < kPostQuietBlocks;
+        tailPending_ = sourceTailPending || reflectionMixerTail_ || decodeTail_ || postQuietBlocks_ < kPostQuietBlocks;
     }
 
     bool createHrtfLocked(const char* sofaFilePath, std::string& errorOut) {
@@ -1925,6 +1986,9 @@ private:
     IPLSimulationSettings simulationSettings_{};
     IPLReflectionEffectType reflectionType_ = IPL_REFLECTIONEFFECTTYPE_HYBRID;
     IPLAmbisonicsDecodeEffect ambiDecodeEffect_ = nullptr;
+    IPLReflectionMixer reflectionMixer_ = nullptr;
+    bool reflectionMixerTail_ = false;
+    bool useReflectionMixer_ = true;
 
     bool buffersAllocated_ = false;
     IPLAudioBuffer monoInBuf_{};

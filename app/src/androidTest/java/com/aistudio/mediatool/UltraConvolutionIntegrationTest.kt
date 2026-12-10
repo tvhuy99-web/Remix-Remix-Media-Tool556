@@ -155,6 +155,75 @@ class UltraConvolutionIntegrationTest {
         }
     }
 
+    @Test fun reflectionMixerPreservesSignedWaveformAndCompleteTail() {
+        // Same SDK instance and IRs, four independent sources. No stochastic
+        // resimulation between the reference and optimized render.
+        val block = 512
+        val count = 4
+        val room = RoomDimensions(18f, 26f, 12f)
+        val plaster = AcousticMaterialPreset.PLASTER.toMaterial()
+        val options = ultra.copy(directMix = 0f, reflectionsMix = 1f)
+        val plan = EnvironmentReflectionPlan(5f, 128)
+        val cfg = AcousticEnvironmentConfig(room = room,
+            surfaces = RoomSurfaceMaterials(plaster, plaster, plaster, plaster, plaster, plaster),
+            sources = List(count) { i -> EnvironmentSource(i, "Source $i", -3f + i * 2f, 3f + i, gain = .35f) },
+            options = options)
+        checkNotNull(SteamAudioEnvironmentBridge.create(maxSources = count, maxDurationSec = plan.capacitySec,
+            qualityTier = ultra.qualityTier)).use { bridge ->
+            assertTrue(bridge.applyConfig(cfg, runSync = true, plan = plan))
+            val rng = kotlin.random.Random(93)
+            val samples = List(64) { b -> FloatArray(count * block) { i ->
+                if (b == 63 && i % block == block - 1) .12f else (rng.nextFloat() - .5f) * .06f
+            } }
+            fun render(mixed: Boolean): Pair<FloatArray, Double> {
+                bridge.resetAudioState()
+                assertTrue(bridge.setReflectionMixerForTest(mixed))
+                val silence = FloatArray(count * block)
+                val output = FloatArray(block * 2)
+                // Settle the direct/reflected gain envelope before measuring.
+                repeat(32) { assertTrue(bridge.processMultiSourcePlanar(silence, count, output, block)) }
+                val pcm = ArrayList<FloatArray>()
+                val start = System.nanoTime()
+                samples.forEach {
+                    assertTrue(bridge.processMultiSourcePlanar(it, count, output, block))
+                    pcm.add(output.copyOf())
+                }
+                val meanMs = (System.nanoTime() - start) / 1e6 / samples.size
+                assertFalse(bridge.setReflectionMixerForTest(!mixed))
+                var drained = 0
+                while (bridge.hasPendingTail() && drained < 30 * 48000 / block) {
+                    assertTrue(bridge.processTail(output, block))
+                    pcm.add(output.copyOf())
+                    drained++
+                }
+                assertFalse("SDK tail did not finish", bridge.hasPendingTail())
+                val flat = FloatArray(pcm.size * block * 2)
+                pcm.forEachIndexed { index, data -> data.copyInto(flat, index * block * 2) }
+                assertTrue(flat.all { it.isFinite() })
+                return flat to meanMs
+            }
+            val (reference, legacyMs) = render(false)
+            val (optimized, mixerMs) = render(true)
+            val size = maxOf(reference.size, optimized.size)
+            var signalEnergy = 0.0
+            var errorEnergy = 0.0
+            var lateEnergy = 0.0
+            for (i in 0 until size) {
+                val a = reference.getOrElse(i) { 0f }.toDouble()
+                val b = optimized.getOrElse(i) { 0f }.toDouble()
+                signalEnergy += a*a
+                errorEnergy += (a-b)*(a-b)
+                if (i >= 64*block*2 + 48000) lateEnergy += b*b
+            }
+            val error = kotlin.math.sqrt(errorEnergy / signalEnergy)
+            assertTrue("No late reflections", lateEnergy > 1e-12)
+            assertTrue("ReflectionMixer changed signed PCM: $error", signalEnergy > 1e-12 && error <= .002)
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                putString("spatial_quality", "reflection_mixer_four_sources_5s;relative_rms=$error;legacy_ms=$legacyMs;mixer_ms=$mixerMs;reference_samples=${reference.size};optimized_samples=${optimized.size}")
+            })
+        }
+    }
+
     @Test fun ultraCapacityCannotSilentlyClamp() {
         assertNull(SteamAudioEnvironmentBridge.create(maxSources = 1, maxOrder = 1,
             qualityTier = ultra.qualityTier))

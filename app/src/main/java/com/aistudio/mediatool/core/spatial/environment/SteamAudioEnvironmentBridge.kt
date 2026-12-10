@@ -398,6 +398,12 @@ class SteamAudioEnvironmentBridge private constructor(
     ): Boolean
 
     private external fun nativeIsFullConvolution(handle: Long): Boolean
+    private external fun nativeSetReflectionMixerForTest(handle: Long, enabled: Boolean): Boolean
+    internal fun setReflectionMixerForTest(enabled: Boolean): Boolean = lifetime.write {
+        val h = handleRef.get()
+        h != 0L && nativeSetReflectionMixerForTest(h, enabled)
+    }
+
     private external fun nativeSetAmbisonicsDiagnosticCapture(handle: Long, enabled: Boolean)
     private external fun nativeReadAmbisonicsDiagnostics(handle: Long, index: Int, output: FloatArray): Boolean
 

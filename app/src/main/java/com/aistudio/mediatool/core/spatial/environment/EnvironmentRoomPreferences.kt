@@ -8,6 +8,7 @@ data class EnvironmentRoomUserSettings(
     val headTrackingEnabled: Boolean = false,
     val stepMeters: Float = 0.5f,
     val playbackBuffer: EnvironmentPlaybackBuffer = EnvironmentPlaybackBuffer.AUTO,
+    val simulationThreads: Int = 2,
 )
 
 object EnvironmentRoomPreferences {
@@ -37,6 +38,7 @@ object EnvironmentRoomPreferences {
             stepMeters = step,
             playbackBuffer = EnvironmentPlaybackBuffer.entries.firstOrNull { it.name == prefs.getString("playback_buffer", null) }
                 ?: EnvironmentPlaybackBuffer.AUTO,
+            simulationThreads = prefs.getInt("simulation_threads", 2).coerceIn(2, 4),
         )
     }
 
@@ -49,6 +51,7 @@ object EnvironmentRoomPreferences {
             .putBoolean("enable_doppler", opts.enableDoppler)
             .putBoolean("long_room_ir", opts.longRoomIr)
             .putString("playback_buffer", settings.playbackBuffer.name)
+            .putInt("simulation_threads", settings.simulationThreads.coerceIn(2, 4))
             .putBoolean("move_relative_to_facing", settings.moveRelativeToFacing)
             .putBoolean("head_tracking_enabled", settings.headTrackingEnabled)
             .putFloat("step_meters", if (settings.stepMeters >= 0.75f) 1.0f else 0.5f)

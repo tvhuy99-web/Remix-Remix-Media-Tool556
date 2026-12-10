@@ -54,7 +54,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jfloat maxDurationSec,
     jstring sofaPath,
     jint lazyMusicSlots,
-    jboolean fullConvolution
+    jboolean fullConvolution,
+    jint simulationThreads
 ) {
     auto session = std::unique_ptr<EnvJniSession>(new (std::nothrow) EnvJniSession());
     if (!session) return 0L;
@@ -78,7 +79,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
         sofaStr.empty() ? nullptr : sofaStr.c_str(),
         errorOut,
         std::max(0, std::min(static_cast<int>(maxSources), static_cast<int>(lazyMusicSlots))),
-        fullConvolution == JNI_TRUE
+        fullConvolution == JNI_TRUE,
+        static_cast<int>(simulationThreads)
     );
     if (!ok) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SteamAudioEnvironmentEngine init failed: %s", errorOut.c_str());

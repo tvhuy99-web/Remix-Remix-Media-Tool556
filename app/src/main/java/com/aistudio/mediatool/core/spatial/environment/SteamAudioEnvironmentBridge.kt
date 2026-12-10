@@ -338,6 +338,7 @@ class SteamAudioEnvironmentBridge private constructor(
         sofaPath: String?,
         lazyMusicSlots: Int,
         fullConvolution: Boolean,
+        simulationThreads: Int,
     ): Long
 
     private external fun nativeDestroy(handle: Long)
@@ -493,16 +494,18 @@ class SteamAudioEnvironmentBridge private constructor(
             sofaPath: String? = null,
             lazyMusicSlots: Int = 0,
             qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
+            simulationThreads: Int = 2,
         ): SteamAudioEnvironmentBridge? {
             if (maxOrder !in 1..EnvironmentQualityTier.MAX_AMBISONICS_ORDER ||
                 qualityTier.ambisonicsOrder > maxOrder || !maxDurationSec.isFinite() ||
                 qualityTier.durationSec > maxDurationSec) return null
+            if (simulationThreads !in 2..4) return null
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = HrtfSelection.withPinned(sofaPath) {
                 MediaResourceManager.createNativeSession {
                     bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec,
-                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots, qualityTier.fullConvolution)
+                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots, qualityTier.fullConvolution, simulationThreads)
                 }
             }
             if (handle == 0L) return null

@@ -24,7 +24,7 @@ CLASSES = {
     "EnvironmentPropagationTest": 3,
     "SpatialQualityRegressionTest": 14,
     "DiscreteSurroundHrtfTest": 4,
-    "EnvironmentRenderBudgetTest": 1,
+    "EnvironmentRenderBudgetTest": 2,
     "EnvironmentRealtimeOutputTest": 3,
     "EnvironmentDryParityTest": 3,
     "SpatialExportEncodingTest": 1,

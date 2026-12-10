@@ -52,6 +52,7 @@ object EnvironmentAudioExporter {
         sofaHrtfPath: String? = null,
         headphoneEq: HeadphoneEqProfile? = null,
         exportFormat: SoundstageExportFormat = SoundstageExportFormat.DEFAULT,
+        simulationThreads: Int = 2,
         onProgress: (Float) -> Unit = {},
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val lease = MediaResourceManager.acquireOffline(context, "steam_audio_export")
@@ -80,6 +81,7 @@ object EnvironmentAudioExporter {
                 maxDurationSec = plan.capacitySec, // identical room-derived capacity as live
                 sofaPath = sofaHrtfPath,
                 qualityTier = simulationOptions.qualityTier,
+                simulationThreads = simulationThreads,
             ) ?: error("Không khởi tạo được Steam Audio/HRTF đã chọn để xuất tệp.")
 
             val tempDir = File(context.cacheDir, "env_export_${UUID.randomUUID().toString().take(8)}").apply {

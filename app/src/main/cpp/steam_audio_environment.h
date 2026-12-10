@@ -206,7 +206,8 @@ public:
         const char* sofaFilePath,
         std::string& errorOut,
         int lazyMusicSlots = 0,
-        bool fullConvolution = false
+        bool fullConvolution = false,
+        int simulationThreads = 2
     ) {
         shutdown();
 
@@ -268,7 +269,12 @@ public:
         simSettings.maxDuration = maxDurationSec_;
         simSettings.maxOrder = allocatedOrder_;
         simSettings.maxNumSources = numSources_;
-        simSettings.numThreads = 2;
+        if (simulationThreads < 2 || simulationThreads > 4) {
+            errorOut = "Unsupported simulation worker count";
+            shutdown();
+            return false;
+        }
+        simSettings.numThreads = simulationThreads;
         simSettings.samplingRate = sampleRate_;
         simSettings.frameSize = frameSize_;
 
@@ -325,6 +331,7 @@ public:
         sources_.resize(static_cast<size_t>(numSources_));
         sourceSpecs_.resize(static_cast<size_t>(numSources_));
         renderSpecs_.resize(static_cast<size_t>(numSources_));
+        renderOutputs_.resize(static_cast<size_t>(numSources_));
         telemetry_.resize(static_cast<size_t>(numSources_));
         inputFifo_.resize(static_cast<size_t>(numSources_));
         for (int i = 0; i < numSources_; ++i) {
@@ -442,6 +449,8 @@ public:
         sources_.clear();
         sourceSpecs_.clear();
         renderSpecs_.clear();
+        renderOutputs_.clear();
+        geometryConfigured_ = false;
         telemetry_.clear();
         inputFifo_.clear();
         outputFifo_.clear();
@@ -480,23 +489,44 @@ public:
     ) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            room_.widthX = clampF(dims.widthX, 1.5f, 80.0f, 6.0f);
-            room_.lengthY = clampF(dims.lengthY, 1.5f, 80.0f, 8.0f);
-            room_.heightZ = clampF(dims.heightZ, 2.0f, 30.0f, 3.2f);
-            for (int i = 0; i < 6; ++i) {
-                roomMaterials_[i] = sanitizeMaterial(surfaces[i]);
-            }
-            walls_.clear();
+            const RoomDimensions nextRoom{clampF(dims.widthX, 1.5f, 80.0f, 6.0f),
+                clampF(dims.lengthY, 1.5f, 80.0f, 8.0f), clampF(dims.heightZ, 2.0f, 30.0f, 3.2f)};
+            IPLMaterial nextMaterials[6]{};
             const size_t count = std::min(walls.size(), static_cast<size_t>(kMaxWallObstacles));
-            walls_.reserve(count);
+            std::vector<WallObstacle> nextWalls;
+            nextWalls.reserve(count);
+            for (int i = 0; i < 6; ++i) nextMaterials[i] = sanitizeMaterial(surfaces[i]);
             for (size_t i = 0; i < count; ++i) {
                 WallObstacle w = walls[i];
-                w.width = clampF(w.width, 0.2f, std::max(room_.widthX, room_.lengthY), 2.0f);
-                w.height = clampF(w.height, 0.2f, room_.heightZ, 2.5f);
+                w.width = clampF(w.width, 0.2f, std::max(nextRoom.widthX, nextRoom.lengthY), 2.0f);
+                w.height = clampF(w.height, 0.2f, nextRoom.heightZ, 2.5f);
                 w.thickness = clampF(w.thickness, 0.05f, 2.0f, 0.2f);
                 w.material = sanitizeMaterial(w.material);
-                walls_.push_back(w);
+                nextWalls.push_back(w);
             }
+            auto sameMaterial = [](const IPLMaterial& a, const IPLMaterial& b) {
+                if (a.scattering != b.scattering) return false;
+                for (int band = 0; band < 3; ++band)
+                    if (a.absorption[band] != b.absorption[band] || a.transmission[band] != b.transmission[band]) return false;
+                return true;
+            };
+            bool identical = geometryConfigured_ && room_.widthX == nextRoom.widthX &&
+                room_.lengthY == nextRoom.lengthY && room_.heightZ == nextRoom.heightZ &&
+                walls_.size() == nextWalls.size();
+            for (int i = 0; identical && i < 6; ++i)
+                identical = sameMaterial(roomMaterials_[i], nextMaterials[i]);
+            for (size_t i = 0; identical && i < nextWalls.size(); ++i) {
+                const auto& a = walls_[i]; const auto& b = nextWalls[i];
+                identical = a.centerX == b.centerX && a.centerY == b.centerY && a.centerZ == b.centerZ &&
+                    a.width == b.width && a.height == b.height && a.thickness == b.thickness &&
+                    a.yawDeg == b.yawDeg && sameMaterial(a.material, b.material);
+            }
+            // Preserve dirty work; only exact normalized duplicates are skipped.
+            if (identical) return true;
+            geometryConfigured_ = true;
+            room_ = nextRoom;
+            std::copy_n(nextMaterials, 6, roomMaterials_);
+            walls_ = std::move(nextWalls);
             listener_.x = clampF(listener_.x, -room_.widthX * 0.49f, room_.widthX * 0.49f, 0.0f);
             listener_.y = clampF(listener_.y, -room_.lengthY * 0.49f, room_.lengthY * 0.49f, 0.0f);
             listener_.z = clampF(listener_.z, 0.2f, room_.heightZ - 0.15f, 1.65f);
@@ -544,7 +574,7 @@ public:
                 directDirty_ = true;
                 shouldNotify = true;
             }
-            if (movedSq >= 0.0025f) { // >= 5 cm movement
+            if (posDeltaSq > 0.0f && movedSq >= 0.0025f) { // >= 5 cm movement
                 reflectionsDirty_ = true;
                 shouldNotify = true;
             }
@@ -734,7 +764,7 @@ public:
             reflectionsDirty_ = false;
         }
         if (needScene || needDirect || needRefl) {
-            rebuildSceneAndSimulateLocked(needScene, needRefl);
+            rebuildSceneAndSimulateLocked(needScene, needRefl, needDirect);
         }
         // Snap rendered listener pose so offline export / sync startup has zero glide lag.
         std::lock_guard<std::mutex> audioLock(audioMutex_);
@@ -751,6 +781,8 @@ public:
         std::vector<SourceSpec> specsSnap;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            // The worker may already have calculated these direct inputs.
+            if (!directDirty_ && !sceneDirty_) return;
             listenerSnap = listener_;
             qSnap = quality_;
             specsSnap = sourceSpecs_;
@@ -1377,6 +1409,12 @@ private:
         bool mixedAnyReflection = false;
         bool hadDspActivity = false;
         bool sourceTailPending = false;
+        // Copy one coherent set of simulator outputs, using preallocated storage.
+        {
+            std::lock_guard<std::mutex> outLock(outputsMutex_);
+            for (int s = 0; s < numSources_; ++s)
+                renderOutputs_[static_cast<size_t>(s)] = sources_[static_cast<size_t>(s)].latestOutputs;
+        }
 
         for (int s = 0; s < numSources_; ++s) {
             const SourceSpec& spec = specsSnap[static_cast<size_t>(s)];
@@ -1411,11 +1449,7 @@ private:
                 !slot.reflectionTail && !nearPending) continue;
             hadDspActivity = true;
 
-            IPLSimulationOutputs simOut{};
-            {
-                std::lock_guard<std::mutex> outLock(outputsMutex_);
-                simOut = slot.latestOutputs;
-            }
+            const IPLSimulationOutputs& simOut = renderOutputs_[static_cast<size_t>(s)];
 
             // 1. Direct Path: distance + air absorption + volumetric occlusion + frequency-dependent transmission.
             IPLDirectEffectParams directParams = simOut.direct;
@@ -1721,7 +1755,7 @@ private:
         appendQuad(verts, tris, matIndices, b3, b2, b1, b0, matIdx);
     }
 
-    void rebuildSceneAndSimulateLocked(bool rebuildScene, bool runReflections) {
+    void rebuildSceneAndSimulateLocked(bool rebuildScene, bool runReflections, bool runDirect = true) {
         RoomDimensions roomSnap{};
         IPLMaterial matsSnap[6]{};
         std::vector<WallObstacle> wallsSnap;
@@ -1879,7 +1913,7 @@ private:
             }
             return;
         }
-        runTimedDirectSimulation();
+        if (runDirect) runTimedDirectSimulation();
         if (runReflections && qSnap.enableReflections) {
             runTimedReflectionSimulation();
             std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -1956,7 +1990,7 @@ private:
                 if (needRefl) reflectionsDirty_ = false;
             }
             if (needScene || needDirect || needRefl) {
-                rebuildSceneAndSimulateLocked(needScene, needRefl);
+                rebuildSceneAndSimulateLocked(needScene, needRefl, needDirect);
             }
         }
     }
@@ -2003,6 +2037,7 @@ private:
     std::vector<SourceSlot> sources_;
     std::vector<SourceSpec> sourceSpecs_;
     std::vector<SourceSpec> renderSpecs_; // allocated once, render thread only
+    std::vector<IPLSimulationOutputs> renderOutputs_;
     std::vector<SourceTelemetry> telemetry_;
 
     // Click-free arbitrary-block-size framing FIFOs
@@ -2012,6 +2047,7 @@ private:
     size_t outputFifoReadPos_ = 0;
     std::vector<float> blockStereoScratch_;
 
+    bool geometryConfigured_ = false;
     RoomDimensions room_{};
     IPLMaterial roomMaterials_[6]{};
     std::vector<WallObstacle> walls_;

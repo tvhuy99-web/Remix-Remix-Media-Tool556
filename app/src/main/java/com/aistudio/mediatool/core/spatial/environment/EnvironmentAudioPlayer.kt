@@ -69,6 +69,7 @@ class EnvironmentAudioPlayer(
     private val headphoneEq: HeadphoneEqProfile? = null,
     initialOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions(),
     initialPlaybackBuffer: EnvironmentPlaybackBuffer = EnvironmentPlaybackBuffer.AUTO,
+    val simulationWorkerThreads: Int = 2,
 ) {
     data class PlacedAudioDevice(
         val id: String,
@@ -250,6 +251,7 @@ class EnvironmentAudioPlayer(
         sofaPath = sofaHrtfPath,
         lazyMusicSlots = MAX_DEVICES,
         qualityTier = simulationOptions.qualityTier,
+        simulationThreads = simulationWorkerThreads,
     )
 
     private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
@@ -299,12 +301,14 @@ class EnvironmentAudioPlayer(
     private val _performanceWarning = MutableStateFlow<String?>(null)
     val performanceWarning: StateFlow<String?> = _performanceWarning.asStateFlow()
 
+    private var nativeConfigReady = false
+
     init {
         bridge?.let { b ->
             val cfg = roomPreset.toEnvironmentConfig().copy(options = simulationOptions, sources = emptyList())
             headphoneEq?.let { b.setHeadphoneEq(it) }
-            b.applyConfig(cfg, runSync = true, plan = initialPlan)
-            for (i in 0 until TOTAL_BRIDGE_SOURCES) {
+            nativeConfigReady = b.applyConfig(cfg, runSync = true, plan = initialPlan)
+            if (nativeConfigReady) for (i in 0 until TOTAL_BRIDGE_SOURCES) {
                 b.updateSource(
                     EnvironmentSource(
                         index = i,
@@ -395,7 +399,7 @@ class EnvironmentAudioPlayer(
     }
 
     val isNativeReady: Boolean
-        get() = bridge?.isOpen == true
+        get() = nativeConfigReady && bridge?.isOpen == true
 
     private fun roomDims(): RoomDimensions =
         RoomDimensions(roomPreset.widthX, roomPreset.lengthY, roomPreset.heightZ)
@@ -1375,7 +1379,7 @@ class EnvironmentAudioPlayer(
     }
 
     private fun startAudioEngine() {
-        if (released.get() || bridge == null || playbackJob?.isActive == true) return
+        if (released.get() || !isNativeReady || playbackJob?.isActive == true) return
         playbackJob = scope.launch(renderDispatcher) {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             runPlaybackLoop()
@@ -1411,9 +1415,12 @@ class EnvironmentAudioPlayer(
         var output: EnvironmentRealtimeOutput? = null
         var idleWaitStarted = 0L
         var contextLogAt = 0L
+        var renderHint: EnvironmentRenderHint? = null
         fun resetOutput() {
             output?.close()
             output = null
+            renderHint?.close()
+            renderHint = null
             idleWaitStarted = 0L
             performance.markTrackIdle()
             ultraLoad.reset()
@@ -1476,9 +1483,11 @@ class EnvironmentAudioPlayer(
                     preferAudioTrackAfterFailure
                 ).also {
                     output = it
+                    renderHint = EnvironmentRenderHint.open(appContext, BLOCK_FRAMES * 1_000_000_000L / SAMPLE_RATE)
                     DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf(
                         "backend" to it.backendName, "buffer_target_frames" to it.bufferTargetFrames,
                         "explicit_audio_track_retry" to preferAudioTrackAfterFailure,
+                        "performance_hint_active" to (renderHint != null),
                     ))
                 }
                 val nowContext = System.nanoTime()
@@ -1491,6 +1500,8 @@ class EnvironmentAudioPlayer(
                         "active_music_sources" to if (musicActive) snapshot.count { EnvironmentMixPolicy.isAudible(it, anySolo) } else 0,
                         "sfx_active" to sfxActive, "ir_duration_sec" to plan.durationSec, "reflection_bounces" to plan.numBounces,
                         "full_convolution" to simulationOptions.qualityTier.fullConvolution,
+                        "simulation_threads" to simulationWorkerThreads,
+                        "thermal_status" to if (android.os.Build.VERSION.SDK_INT >= 29) appContext.getSystemService(android.os.PowerManager::class.java)?.currentThermalStatus else null,
                         "buffer_target_frames" to activeOutput.bufferTargetFrames, "backend" to activeOutput.backendName,
                     ))
                 }
@@ -1500,6 +1511,7 @@ class EnvironmentAudioPlayer(
                     Thread.sleep(1)
                 }
                 if (released.get() || hardStopRequested.get() || (musicActive && !globalPlaying.get())) continue
+                val workStarted = System.nanoTime()
                 finished.fill(false)
 
                 java.util.Arrays.fill(planarIn, 0f)
@@ -1558,6 +1570,7 @@ class EnvironmentAudioPlayer(
                 val rendered = b.processMultiSourcePlanar(planarIn, TOTAL_BRIDGE_SOURCES, stereoOut, BLOCK_FRAMES)
                 val renderNanos = System.nanoTime() - renderStarted
                 performance.recordRender(renderNanos, BLOCK_FRAMES, SAMPLE_RATE)
+                renderHint?.report(System.nanoTime() - workStarted)
                 if (rendered) {
                     val duck = focusDuckGain
                     if (duck < 0.999f) {

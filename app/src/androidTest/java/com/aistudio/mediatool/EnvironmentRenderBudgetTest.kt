@@ -20,6 +20,30 @@ import kotlin.math.sin
 /** Unpaced render smoke benchmark, not AudioTrack underrun or sustained thermal testing. */
 @RunWith(AndroidJUnit4::class)
 class EnvironmentRenderBudgetTest {
+    @Test fun identicalGeometryAndGainDoNotRepeatSimulation() {
+        val source = EnvironmentSource(0, "Stationary", 1.5f, 2f, gain = .5f)
+        val cfg = AcousticEnvironmentConfig(sources = listOf(source))
+        checkNotNull(SteamAudioEnvironmentBridge.create(maxSources = 1, simulationThreads = 3)).use { bridge ->
+            assertTrue(bridge.applyConfig(cfg, runSync = true))
+            val before = LongArray(4)
+            val after = LongArray(4)
+            assertTrue(bridge.readSimulationStats(before))
+            repeat(3) {
+                assertTrue(bridge.updateRoomGeometry(cfg.room, cfg.surfaces, cfg.walls))
+                bridge.updateSource(source.copy(gain = .35f))
+                bridge.updateListenerPose(cfg.listener.copy(yawDeg = 70f))
+                bridge.runSimulationSync()
+            }
+            assertTrue(bridge.readSimulationStats(after))
+            assertEquals(before[0], after[0])
+            assertEquals(before[2], after[2])
+            bridge.updateListenerPose(cfg.listener.copy(x = .5f))
+            bridge.runSimulationSync()
+            assertTrue(bridge.readSimulationStats(after))
+            assertTrue(after[0] > before[0] && after[2] > before[2])
+        }
+    }
+
     @Test fun sixSourceRoomReportsRenderBudgetAtEveryQualityTier() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager

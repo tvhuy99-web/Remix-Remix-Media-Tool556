@@ -13,7 +13,7 @@
 namespace {
 constexpr int kRate = 48000;
 constexpr int kBlock = 512;
-constexpr int kCapacity = 8192;
+constexpr int kCapacity = 16384;
 using Clock = std::chrono::steady_clock;
 
 struct Callback final : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCallback {
@@ -49,6 +49,7 @@ struct Output {
     std::shared_ptr<oboe::AudioStream> stream;
     std::array<float, kBlock * 2> scratch{};
     int target = kBlock * 2;
+    int32_t lastCallError = 0;
     int burst = 0;
     int device = 0;
     bool started = false;
@@ -69,7 +70,7 @@ struct Output {
         }
     }
 
-    bool open(oboe::SharingMode mode) {
+    bool open(oboe::SharingMode mode, int requestedTarget) {
         oboe::AudioStreamBuilder builder;
         builder.setAudioApi(oboe::AudioApi::AAudio);
         builder.setDirection(oboe::Direction::Output);
@@ -96,7 +97,7 @@ struct Output {
             burst <= 0 || burst > kCapacity / 2) return false;
         device = stream->getDeviceId();
         // Keep the prefill a whole number of DSP blocks; producer reserves a full block.
-        target = std::max(kBlock * 2, ((2 * burst + kBlock - 1) / kBlock) * kBlock);
+        target = std::min(kCapacity, std::max(requestedTarget, ((2 * burst + kBlock - 1) / kBlock) * kBlock));
         const int hardwareTarget = std::min(stream->getBufferCapacityInFrames(), 2 * burst);
         if (hardwareTarget > 0) stream->setBufferSizeInFrames(hardwareTarget);
         return true;
@@ -109,7 +110,8 @@ struct Output {
     bool startIfReady(bool force) {
         if (!healthy()) return false;
         if (started || !callback->ring.queued() || (!force && callback->ring.queued() < static_cast<size_t>(target))) return true;
-        if (stream->requestStart() != oboe::Result::OK) return false;
+        const auto status = stream->requestStart();
+        if (status != oboe::Result::OK) { lastCallError = static_cast<int32_t>(status); return false; }
         started = true;
         return true;
     }
@@ -197,11 +199,12 @@ Output* from(jlong h) { return reinterpret_cast<Output*>(static_cast<intptr_t>(h
 }
 
 #define JNI_OUTPUT(name) Java_com_aistudio_mediatool_core_spatial_environment_OboeEnvironmentOutput_##name
-extern "C" JNIEXPORT jlong JNICALL JNI_OUTPUT(nativeOpen)(JNIEnv*, jobject) {
+extern "C" JNIEXPORT jlong JNICALL JNI_OUTPUT(nativeOpen)(JNIEnv*, jobject, jint target) {
+    if (target < kBlock * 2 || target > kCapacity || target % kBlock != 0) return 0;
     for (auto mode : {oboe::SharingMode::Exclusive, oboe::SharingMode::Shared}) {
         auto output = std::unique_ptr<Output>(new (std::nothrow) Output());
         if (!output) return 0;
-        if (output->open(mode)) return static_cast<jlong>(reinterpret_cast<intptr_t>(output.release()));
+        if (output->open(mode, target)) return static_cast<jlong>(reinterpret_cast<intptr_t>(output.release()));
     }
     return 0;
 }
@@ -228,6 +231,17 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_OUTPUT(nativePoll)(JNIEnv* env, jobjec
     output->poll(values);
     env->SetLongArrayRegion(stats, 0, 16, values);
     return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+// Safe producer-side diagnostic access even after disconnection. No callback logging.
+extern "C" JNIEXPORT jint JNICALL JNI_OUTPUT(nativeErrorCode)(JNIEnv*, jobject, jlong h) {
+    auto* output = from(h);
+    if (!output) return 0;
+    const int32_t callbackError = output->callback->error.load(std::memory_order_acquire);
+    return callbackError != 0 ? callbackError : output->lastCallError;
+}
+extern "C" JNIEXPORT jint JNICALL JNI_OUTPUT(nativeStreamState)(JNIEnv*, jobject, jlong h) {
+    auto* output = from(h);
+    return output && output->stream ? static_cast<jint>(output->stream->getState()) : -1;
 }
 extern "C" JNIEXPORT void JNICALL JNI_OUTPUT(nativeClose)(JNIEnv*, jobject, jlong h) {
     delete from(h);

@@ -68,6 +68,7 @@ class EnvironmentAudioPlayer(
     private val sofaHrtfPath: String? = null,
     private val headphoneEq: HeadphoneEqProfile? = null,
     initialOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions(),
+    initialPlaybackBuffer: EnvironmentPlaybackBuffer = EnvironmentPlaybackBuffer.AUTO,
 ) {
     data class PlacedAudioDevice(
         val id: String,
@@ -155,6 +156,18 @@ class EnvironmentAudioPlayer(
     }
 
     private val appContext = context.applicationContext
+    private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
+    private val roomAcoustics = roomPreset.toEnvironmentConfig()
+    // Fail before opening threads/cache/native resources. Never silently select Balanced.
+    @Volatile private var simulationOptions: EnvironmentSimulationOptions = EnvironmentMixPolicy.options(initialOptions).also { requested ->
+        if (requested.qualityTier.fullConvolution || requested.longRoomIr) {
+            val plan = EnvironmentReflectionPlan.resolve(roomAcoustics, requested)
+            EnvironmentQualityAdmission.requireSwitchMemory(appContext, requested.qualityTier, TOTAL_BRIDGE_SOURCES, plan.capacitySec)
+        }
+    }
+    @Volatile private var playbackBuffer = initialPlaybackBuffer
+    fun setPlaybackBuffer(buffer: EnvironmentPlaybackBuffer) { playbackBuffer = buffer }
+    @Volatile private var preferAudioTrackAfterFailure = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Keep the producer separate from shared IO workers and the AAudio callback.
     private val renderDispatcher = Executors.newSingleThreadExecutor { task ->
@@ -225,20 +238,6 @@ class EnvironmentAudioPlayer(
         }
     }
 
-    private var roomPreset: SavedEnvironmentPreset = initialPreset.normalized()
-    private val roomAcoustics = roomPreset.toEnvironmentConfig()
-    @Volatile private var simulationOptions: EnvironmentSimulationOptions = run {
-        val requested = EnvironmentMixPolicy.options(initialOptions)
-        if (!requested.qualityTier.fullConvolution && !requested.longRoomIr) {
-            requested
-        } else {
-            val plan = EnvironmentReflectionPlan.resolve(roomAcoustics, requested)
-            val admitted = runCatching {
-                EnvironmentQualityAdmission.requireSwitchMemory(appContext, requested.qualityTier, TOTAL_BRIDGE_SOURCES, plan.capacitySec)
-            }.isSuccess
-            if (admitted) requested else requested.copy(qualityTier = EnvironmentQualityTier.MOBILE_BALANCED, longRoomIr = false)
-        }
-    }
     val currentSimulationOptions: EnvironmentSimulationOptions
         get() = simulationOptions
     private val initialPlan = EnvironmentReflectionPlan.resolve(roomAcoustics, simulationOptions)
@@ -1411,6 +1410,7 @@ class EnvironmentAudioPlayer(
         val finished = BooleanArray(MAX_DEVICES)
         var output: EnvironmentRealtimeOutput? = null
         var idleWaitStarted = 0L
+        var contextLogAt = 0L
         fun resetOutput() {
             output?.close()
             output = null
@@ -1471,9 +1471,28 @@ class EnvironmentAudioPlayer(
                 if (outputNeedsUserResume) { Thread.sleep(5); continue }
                 if (!hasAudioFocus) check(requestPlaybackAudioFocus()) { "Không được cấp quyền phát âm thanh." }
                 if (hardStopRequested.get() || outputNeedsUserResume) continue
-                val activeOutput = output ?: EnvironmentRealtimeOutput.open().also {
+                val activeOutput = output ?: EnvironmentRealtimeOutput.open(
+                    playbackBuffer.targetFrames(simulationOptions.qualityTier.fullConvolution),
+                    preferAudioTrackAfterFailure
+                ).also {
                     output = it
-                    DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf("backend" to it.backendName))
+                    DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf(
+                        "backend" to it.backendName, "buffer_target_frames" to it.bufferTargetFrames,
+                        "explicit_audio_track_retry" to preferAudioTrackAfterFailure,
+                    ))
+                }
+                val nowContext = System.nanoTime()
+                if (contextLogAt == 0L || nowContext - contextLogAt >= 5_000_000_000L) {
+                    contextLogAt = nowContext
+                    val plan = EnvironmentReflectionPlan.resolve(roomAcoustics, simulationOptions)
+                    DiagnosticLogger.info("SpatialPerformance", "environment_render_context", fields = mapOf(
+                        "room" to roomPreset.name, "width_m" to roomPreset.widthX, "length_m" to roomPreset.lengthY,
+                        "height_m" to roomPreset.heightZ, "quality_tier" to simulationOptions.qualityTier.name,
+                        "active_music_sources" to if (musicActive) snapshot.count { EnvironmentMixPolicy.isAudible(it, anySolo) } else 0,
+                        "sfx_active" to sfxActive, "ir_duration_sec" to plan.durationSec, "reflection_bounces" to plan.numBounces,
+                        "full_convolution" to simulationOptions.qualityTier.fullConvolution,
+                        "buffer_target_frames" to activeOutput.bufferTargetFrames, "backend" to activeOutput.backendName,
+                    ))
                 }
                 val waitStarted = android.os.SystemClock.elapsedRealtime()
                 while (!activeOutput.readyForBlock() && !released.get() && !hardStopRequested.get()) {
@@ -1610,9 +1629,23 @@ class EnvironmentAudioPlayer(
               } catch (t: Exception) {
                   if (!released.get()) {
                       DiagnosticLogger.error("EnvironmentAudioPlayer", "playback_loop_error", message = t.message, error = t)
+                      // Never reopen mid-buffer: the hardware may have presented an
+                      // unknown prefix. Preserve per-device cursors and require an
+                      // explicit Play. On the next stream use the same Float32/48k
+                      // PCM through AudioTrack if AAudio itself failed.
+                      if (t is EnvironmentOutputFailure) {
+                          preferAudioTrackAfterFailure = true
+                          DiagnosticLogger.info("EnvironmentAudioPlayer", "aaudio_transport_failed", fields = mapOf(
+                              "native_error" to t.code, "stream_state" to t.streamState,
+                              "resume_policy" to "explicit_play_exact_float_audiotrack",
+                              "cursor_frames" to deviceCursorFrames.map { it.get() }.joinToString(","),
+                          ))
+                      }
                       synchronized(focusLock) {
                           outputNeedsUserResume = true
-                          _playbackError.value = "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
+                          _playbackError.value = if (t is EnvironmentOutputFailure)
+                              "AAudio gián đoạn (mã ${t.code}). Nhấn phát để thử lại bằng AudioTrack Float32. Có thể mất phần âm đã đệm."
+                          else "Đường phát âm thanh bị gián đoạn. Nhấn phát để thử lại."
                           globalPlaying.set(false)
                           _isPlaying.value = false
                           abandonPlaybackAudioFocus()

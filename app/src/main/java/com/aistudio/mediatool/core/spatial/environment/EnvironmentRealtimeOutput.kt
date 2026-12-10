@@ -21,31 +21,38 @@ internal interface EnvironmentRealtimeOutput : Closeable {
     /** AAudio can reserve a complete DSP block before the producer renders. */
     fun readyForBlock(): Boolean = true
     val backendName: String
+    val bufferTargetFrames: Int
     /** May start a final short prefill. True only once queued content has drained. */
     fun drained(): Boolean
     fun sample(performance: SpatialPerformanceMonitor): Long
 
     companion object {
-        fun open(): EnvironmentRealtimeOutput {
-            if (Build.VERSION.SDK_INT >= 27) {
-                val candidate = OboeEnvironmentOutput.tryOpen()
+        fun open(targetFrames: Int = 1024, preferAudioTrack: Boolean = false): EnvironmentRealtimeOutput {
+            require(targetFrames in 1024..16384 && targetFrames % 512 == 0)
+            if (!preferAudioTrack && Build.VERSION.SDK_INT >= 27) {
+                val candidate = OboeEnvironmentOutput.tryOpen(targetFrames)
                 if (candidate != null) return candidate
                 DiagnosticLogger.info("EnvironmentAudioPlayer", "oboe_unavailable_audio_track")
             }
             // Fallback only BEFORE rendering/consuming any input for this stream.
-            return TrackEnvironmentOutput()
+            return TrackEnvironmentOutput(targetFrames)
         }
     }
 }
 
-internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtimeOutput {
+internal class EnvironmentOutputFailure(val code: Int, val streamState: Int, operation: String) :
+    IllegalStateException("AAudio $operation: mã lỗi $code, trạng thái $streamState")
+
+internal class OboeEnvironmentOutput private constructor(override val bufferTargetFrames: Int) : EnvironmentRealtimeOutput {
     private var handle = 0L
     private val stats = LongArray(16)
     private var sampledAt = 0L
     private var previousUnderruns = 0L
     private var previousXruns = -1L
 
-    private external fun nativeOpen(): Long
+    private external fun nativeOpen(targetFrames: Int): Long
+    private external fun nativeErrorCode(handle: Long): Int
+    private external fun nativeStreamState(handle: Long): Int
     private external fun nativeWritable(handle: Long): Int
     private external fun nativeWrite(handle: Long, pcm: FloatArray, offset: Int, frames: Int): Int
     private external fun nativeDrain(handle: Long): Int
@@ -53,11 +60,12 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     private external fun nativeClose(handle: Long)
 
     companion object {
-        fun tryOpen(): OboeEnvironmentOutput? {
-            val output = OboeEnvironmentOutput()
+        fun tryOpen(targetFrames: Int = 1024): OboeEnvironmentOutput? {
+            require(targetFrames in 1024..16384 && targetFrames % 512 == 0)
+            val output = OboeEnvironmentOutput(targetFrames)
             return try {
                 System.loadLibrary("mediatool_spatial")
-                output.handle = output.nativeOpen()
+                output.handle = output.nativeOpen(targetFrames)
                 if (output.handle == 0L) null else output
             } catch (error: LinkageError) {
                 output.close()
@@ -68,22 +76,26 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
 
     override val backendName = "AAudio"
 
+    private fun failure(operation: String): Nothing = throw EnvironmentOutputFailure(
+        if (handle != 0L) nativeErrorCode(handle) else 0,
+        if (handle != 0L) nativeStreamState(handle) else -1, operation)
+
     override fun readyForBlock(): Boolean {
         val writable = nativeWritable(handle)
-        check(writable >= 0) { "Đường phát AAudio đã ngắt kết nối." }
+        if (writable < 0) failure("reserve")
         return writable >= 512
     }
 
     override fun write(pcm: FloatArray, sampleOffset: Int, frames: Int): Int {
         check(handle != 0L)
         val n = nativeWrite(handle, pcm, sampleOffset, frames)
-        check(n in 0..frames) { "Đường phát AAudio bị gián đoạn." }
+        if (n !in 0..frames) failure("write")
         return n
     }
 
     override fun drained(): Boolean {
         val status = nativeDrain(handle)
-        check(status >= 0) { "Đường phát AAudio bị gián đoạn khi xả âm thanh." }
+        if (status < 0) failure("drain")
         if (status == 1) {
             readStats(stats)
             DiagnosticLogger.info("SpatialPerformance", "oboe_drain_complete", fields = mapOf(
@@ -119,7 +131,7 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
 
     internal fun readStats(destination: LongArray) {
         require(destination.size >= 16)
-        check(handle != 0L && nativePoll(handle, destination)) { "Đường phát AAudio đã ngắt kết nối." }
+        if (handle == 0L || !nativePoll(handle, destination)) failure("poll")
     }
 
     override fun close() {
@@ -129,7 +141,7 @@ internal class OboeEnvironmentOutput private constructor() : EnvironmentRealtime
     }
 }
 
-internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
+internal class TrackEnvironmentOutput(private val requestedTargetFrames: Int = 1024) : EnvironmentRealtimeOutput {
     override val backendName = "AudioTrack"
     private val minBytes = AudioTrack.getMinBufferSize(48_000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
         .coerceAtLeast(512 * 2 * 4 * 2)
@@ -143,10 +155,11 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
             }.build())
         .setAudioFormat(AudioFormat.Builder().setSampleRate(48_000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .setEncoding(AudioFormat.ENCODING_PCM_FLOAT).build())
-        .setBufferSizeInBytes(maxOf(minBytes, 512 * 2 * 4 * 8))
+        .setBufferSizeInBytes(maxOf(minBytes, 512 * 2 * 4 * 8, requestedTargetFrames * 8))
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
     private val bufferController: SpatialAudioBufferController
+    override val bufferTargetFrames: Int
     private var started = false
     private var submitted = 0L
     private var contentEnd = 0L
@@ -171,7 +184,9 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED && track.sampleRate == 48_000 &&
                 track.channelCount == 2 && track.audioFormat == AudioFormat.ENCODING_PCM_FLOAT)
-            bufferController = SpatialAudioBufferController(track, 512, minBytes / 8, "steam_audio_environment")
+            bufferController = SpatialAudioBufferController(track, 512,
+                maxOf(minBytes / 8, requestedTargetFrames), "steam_audio_environment")
+            bufferTargetFrames = minOf(requestedTargetFrames, track.bufferSizeInFrames.coerceAtLeast(1))
             if (Build.VERSION.SDK_INT >= 31) {
                 // Ensure a very short one-shot is not trapped by the startup threshold.
                 track.setStartThresholdInFrames(1)
@@ -199,15 +214,20 @@ internal class TrackEnvironmentOutput : EnvironmentRealtimeOutput {
         check(written >= 0 && written % 2 == 0) { "Đường phát AudioTrack bị gián đoạn." }
         submitted += written / 2
         if (written > 0) contentEnd = submitted
-        if (!started && written > 0) {
-            track.play(); started = true
-            track.routedDevice?.id?.let { firstRoute.compareAndSet(0, it) }
-        }
+        if (!started && submitted >= bufferTargetFrames) startIfReady()
         return written / 2
+    }
+
+    private fun startIfReady() {
+        if (started || submitted == 0L) return
+        track.play(); started = true
+        track.routedDevice?.id?.let { firstRoute.compareAndSet(0, it) }
     }
 
     override fun drained(): Boolean {
         checkRoute()
+        // Force-start short one-shots even if they did not fill the requested buffer.
+        startIfReady()
         if (!started) return true
         updateHead()
         if (played >= contentEnd) return true

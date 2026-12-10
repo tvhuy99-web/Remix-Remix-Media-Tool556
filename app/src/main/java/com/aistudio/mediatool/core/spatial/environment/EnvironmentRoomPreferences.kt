@@ -7,6 +7,7 @@ data class EnvironmentRoomUserSettings(
     val moveRelativeToFacing: Boolean = false,
     val headTrackingEnabled: Boolean = false,
     val stepMeters: Float = 0.5f,
+    val playbackBuffer: EnvironmentPlaybackBuffer = EnvironmentPlaybackBuffer.AUTO,
 )
 
 object EnvironmentRoomPreferences {
@@ -34,6 +35,8 @@ object EnvironmentRoomPreferences {
             moveRelativeToFacing = prefs.getBoolean("move_relative_to_facing", false),
             headTrackingEnabled = prefs.getBoolean("head_tracking_enabled", false),
             stepMeters = step,
+            playbackBuffer = EnvironmentPlaybackBuffer.entries.firstOrNull { it.name == prefs.getString("playback_buffer", null) }
+                ?: EnvironmentPlaybackBuffer.AUTO,
         )
     }
 
@@ -45,6 +48,7 @@ object EnvironmentRoomPreferences {
             .putFloat("reflections_mix", opts.reflectionsMix)
             .putBoolean("enable_doppler", opts.enableDoppler)
             .putBoolean("long_room_ir", opts.longRoomIr)
+            .putString("playback_buffer", settings.playbackBuffer.name)
             .putBoolean("move_relative_to_facing", settings.moveRelativeToFacing)
             .putBoolean("head_tracking_enabled", settings.headTrackingEnabled)
             .putFloat("step_meters", if (settings.stepMeters >= 0.75f) 1.0f else 0.5f)

@@ -64,6 +64,27 @@ class EnvironmentRealtimeOutputTest {
         }
     }
 
+    @Test fun largeBufferPrefillAlsoDrainsShortAndPartialClips() {
+        TrackEnvironmentOutput(8192).use { submitAndDrain(it, 37) }
+        TrackEnvironmentOutput(8192).use { submitAndDrain(it, 8192 + 173) }
+        val strict = InstrumentationRegistry.getArguments().getString("requireAAudio") == "true"
+        if (Build.VERSION.SDK_INT >= 27) {
+            for (frames in listOf(37, 16384 + 173)) {
+                val stream = OboeEnvironmentOutput.tryOpen(16384)
+                if (stream == null) {
+                    assertFalse("Exact Float32 AAudio required", strict)
+                    return
+                }
+                stream.use {
+                    val stats = LongArray(16)
+                    it.readStats(stats)
+                    assertEquals(16384L, stats[4])
+                    submitAndDrain(it, frames)
+                }
+            }
+        }
+    }
+
     @Test fun aaudioCallbackConsumesEveryFrameAndReopens() {
         val strict = InstrumentationRegistry.getArguments().getString("requireAAudio") == "true"
         if (Build.VERSION.SDK_INT < 27) {

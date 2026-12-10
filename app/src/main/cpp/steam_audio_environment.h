@@ -3,6 +3,7 @@
 #include <phonon.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include "openal_spatial_common.h"
 #include "propagation_delay.h"
 #include "environment_ambisonics.h"
+#include "environment_dsp_lane_pool.h"
 
 namespace mediatool_env {
 
@@ -207,9 +209,16 @@ public:
         std::string& errorOut,
         int lazyMusicSlots = 0,
         bool fullConvolution = false,
-        int simulationThreads = 2
+        int simulationThreads = 2,
+        int dspThreads = 1
     ) {
         shutdown();
+        if (dspThreads < 1 || dspThreads > DspLanePool::kMaxLanes) {
+            errorOut = "Invalid DSP worker count";
+            return false;
+        }
+        dspThreads_ = std::min(dspThreads, maxSources);
+        parallelDspEnabled_ = true;
 
         sampleRate_ = std::max(16000, std::min(96000, sampleRate));
         frameSize_ = std::max(128, std::min(2048, frameSize));
@@ -322,7 +331,8 @@ public:
 
         // Convolution may share the inverse FFT across all reflected sources.
         // HYBRID must retain per-source PCM summation (SDK restriction).
-        if (isFullConvolution() && !createReflectionMixer(reflectionMixer_, maxAmbisonicChannels_, maxIrSamples_)) {
+        if (isFullConvolution() && (!createReflectionMixer(reflectionMixer_, maxAmbisonicChannels_, maxIrSamples_) ||
+            !createExtraReflectionLanes(extraLanes_, maxAmbisonicChannels_, maxIrSamples_))) {
             errorOut = "Không tạo được IPLReflectionMixer cho Ultra";
             shutdown();
             return false;
@@ -412,6 +422,11 @@ public:
         rebuildSceneAndSimulateLocked(true, true);
         lastReflRunTime_ = std::chrono::steady_clock::now();
 
+        if (!dspPool_.start(dspThreads_)) {
+            errorOut = "Không khởi tạo được luồng DSP";
+            shutdown();
+            return false;
+        }
         stopWorker_.store(false, std::memory_order_release);
         workerThread_ = std::thread(&SteamAudioEnvironmentEngine::simulationWorkerLoop, this);
 
@@ -432,6 +447,7 @@ public:
         }
 
         std::lock_guard<std::mutex> audioLock(audioMutex_);
+        dspPool_.stop();
         std::lock_guard<std::mutex> stateLock(stateMutex_);
 
         for (auto& slot : sources_) {
@@ -445,6 +461,7 @@ public:
             if (slot.simSource) iplSourceRelease(&slot.simSource);
         }
         if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
+        releaseExtraReflectionLanes(extraLanes_);
         reflectionMixerTail_ = false;
         sources_.clear();
         sourceSpecs_.clear();
@@ -880,8 +897,7 @@ public:
             slot.nearBassStateR = 0.0f;
         }
         hasRenderedListener_ = false;
-        if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
-        reflectionMixerTail_ = false;
+        resetReflectionMixers();
         if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
         for (auto& buf : inputFifo_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
@@ -1024,10 +1040,28 @@ public:
         std::lock_guard<std::mutex> lock(audioMutex_);
         if (!initialized_ || !reflectionMixer_ || tailPending_ || inputFifoFill_ > 0 ||
             outputFifoReadPos_ < outputFifo_.size()) return false;
-        iplReflectionMixerReset(reflectionMixer_);
-        reflectionMixerTail_ = false;
+        resetReflectionMixers();
         useReflectionMixer_ = enabled;
         return true;
+    }
+
+    // Test-only idle A/B: reuse the exact same source IRs and effects.
+    bool setParallelDspForTest(bool enabled) {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        if (!initialized_ || !isFullConvolution() || tailPending_ || inputFifoFill_ > 0 ||
+            outputFifoReadPos_ < outputFifo_.size() || (enabled && dspThreads_ < 2)) return false;
+        resetReflectionMixers();
+        parallelDspEnabled_ = enabled;
+        return true;
+    }
+
+    // Cumulative, lock-free telemetry; no audio lock needed by diagnostics.
+    // Values: blocks, parallel blocks, preparation, direct/HRTF, reflection
+    // stage wall time, largest lane work, join wait, HOA decode, EQ/limiter,
+    // sum of lane work, total lanes used, rendered source reflection jobs.
+    void readDspStats(int64_t* out) const {
+        for (size_t i = 0; i < dspStats_.size(); ++i)
+            out[i] = dspStats_[i].load(std::memory_order_relaxed);
     }
 
     // Expose actual capacity and simulator output, not just a Kotlin preset.
@@ -1137,11 +1171,13 @@ private:
         IPLAudioBuffer stagedTemp{}, stagedMix{};
         IPLAmbisonicsDecodeEffect stagedDecode = nullptr;
         IPLReflectionMixer stagedMixer = nullptr;
+        std::array<ReflectionLane, DspLanePool::kMaxLanes - 1> stagedLanes{};
         const bool capacityChanges = nextOrder != allocatedOrder_;
-        auto dispose = [this, &stagedTemp, &stagedMix, &stagedDecode, &stagedMixer](
+        auto dispose = [this, &stagedTemp, &stagedMix, &stagedDecode, &stagedMixer, &stagedLanes](
                           IPLSimulator& sim, std::vector<IPLSource>& src,
                           std::vector<IPLReflectionEffect>& effects, const std::vector<bool>& registered) {
             if (stagedMixer) iplReflectionMixerRelease(&stagedMixer);
+            releaseExtraReflectionLanes(stagedLanes);
             if (stagedDecode) iplAmbisonicsDecodeEffectRelease(&stagedDecode);
             if (stagedTemp.data) iplAudioBufferFree(context_, &stagedTemp);
             if (stagedMix.data) iplAudioBufferFree(context_, &stagedMix);
@@ -1153,7 +1189,8 @@ private:
             if (sim) iplSimulatorRelease(&sim);
         };
         if (requested == IPL_REFLECTIONEFFECTTYPE_CONVOLUTION &&
-            !createReflectionMixer(stagedMixer, nextChannels, nextIrSamples)) {
+            (!createReflectionMixer(stagedMixer, nextChannels, nextIrSamples) ||
+             !createExtraReflectionLanes(stagedLanes, nextChannels, nextIrSamples))) {
             dispose(next, stagedSources, stagedEffects, stagedRegistered);
             return false;
         }
@@ -1258,6 +1295,7 @@ private:
         simulationSettings_ = settings;
         // Old tail is already drained; commit only after matching SDK IRs were validated.
         std::swap(reflectionMixer_, stagedMixer);
+        std::swap(extraLanes_, stagedLanes);
         reflectionMixerTail_ = false;
         useReflectionMixer_ = true;
         // Commit the matching buffers and decoder only after SDK IR validation.
@@ -1324,6 +1362,56 @@ private:
         return true;
     }
 
+    struct ReflectionLane {
+        IPLReflectionMixer mixer = nullptr;
+        IPLAudioBuffer scratch{};
+        IPLAudioBuffer output{};
+        bool tail = false;
+        bool produced = false;
+        int64_t nanos = 0;
+    };
+
+    bool createExtraReflectionLanes(
+        std::array<ReflectionLane, DspLanePool::kMaxLanes - 1>& lanes,
+        int channels, int irFrames) {
+        // One mixer and two buffers per worker, never a shared mutable mixer.
+        // Every source retains its original full-sized reflection effect.
+        for (int i = 0; i < dspThreads_ - 1; ++i) {
+            auto& lane = lanes[static_cast<size_t>(i)];
+            if (!createReflectionMixer(lane.mixer, channels, irFrames) ||
+                iplAudioBufferAllocate(context_, channels, frameSize_, &lane.scratch) != IPL_STATUS_SUCCESS ||
+                iplAudioBufferAllocate(context_, channels, frameSize_, &lane.output) != IPL_STATUS_SUCCESS)
+                return false;
+        }
+        return true;
+    }
+
+    void releaseExtraReflectionLanes(std::array<ReflectionLane, DspLanePool::kMaxLanes - 1>& lanes) {
+        for (auto& lane : lanes) {
+            if (lane.mixer) iplReflectionMixerRelease(&lane.mixer);
+            if (lane.scratch.data) iplAudioBufferFree(context_, &lane.scratch);
+            if (lane.output.data) iplAudioBufferFree(context_, &lane.output);
+            lane = ReflectionLane{};
+        }
+    }
+
+    void resetReflectionMixers() {
+        if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
+        reflectionMixerTail_ = false;
+        for (auto& lane : extraLanes_) {
+            if (lane.mixer) iplReflectionMixerReset(lane.mixer);
+            lane.tail = false;
+            lane.produced = false;
+            lane.nanos = 0;
+        }
+    }
+
+    bool anyReflectionMixerTail() const {
+        if (reflectionMixerTail_) return true;
+        for (const auto& lane : extraLanes_) if (lane.tail) return true;
+        return false;
+    }
+
     struct SourceSlot {
         IPLSource simSource = nullptr;
         IPLDirectEffect directEffect = nullptr;
@@ -1343,12 +1431,99 @@ private:
         bool simRegistered = false;
     };
 
+    using DspClock = std::chrono::steady_clock;
+    static int64_t elapsedNanos(DspClock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(DspClock::now() - start).count();
+    }
+
+    struct SourceFrame {
+        bool hasInput = false;
+        bool nearPending = false;
+        bool active = false;
+        bool reflectInput = false;
+        bool reflectionJob = false;
+    };
+
+    struct ReflectionFrame {
+        SteamAudioEnvironmentEngine* engine;
+        int lanes;
+        int channels;
+        int irFrames;
+        bool useMixer;
+        bool produced = false; // lane 0 only
+        int64_t nanos = 0; // lane 0 only
+    };
+
+    void renderReflectionLane(ReflectionFrame& frame, int laneIndex) {
+        const auto started = DspClock::now();
+        auto* lane = laneIndex == 0 ? nullptr : &extraLanes_[static_cast<size_t>(laneIndex - 1)];
+        IPLAudioBuffer& scratch = lane ? lane->scratch : ambiTempBuf_;
+        IPLAudioBuffer& output = lane ? lane->output : ambiMixBuf_;
+        IPLReflectionMixer mixer = frame.useMixer ? (lane ? lane->mixer : reflectionMixer_) : nullptr;
+        bool& tail = lane ? lane->tail : reflectionMixerTail_;
+        bool produced = false;
+        for (int c = 0; c < maxAmbisonicChannels_; ++c)
+            std::memset(output.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+
+        // Fixed lane assignment across blocks, including removal and EOF.
+        // Distinct effect/IR handles and exclusive output/mixer scratch.
+        for (int s = laneIndex; s < numSources_; s += frame.lanes) {
+            const auto& job = sourceFrames_[static_cast<size_t>(s)];
+            if (!job.reflectionJob) continue;
+            auto& slot = sources_[static_cast<size_t>(s)];
+            if (!mixer) for (int c = 0; c < maxAmbisonicChannels_; ++c)
+                std::memset(scratch.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
+            if (job.reflectInput) {
+                // Both direct and reflected paths read the same post-propagation
+                // PCM. Steam Audio effects are out-of-place; input is read-only.
+                float* mono = inputFifo_[static_cast<size_t>(s)].data();
+                IPLAudioBuffer in{1, frameSize_, &mono};
+                auto params = renderOutputs_[static_cast<size_t>(s)].reflections;
+                params.type = reflectionType_;
+                params.numChannels = frame.channels;
+                params.irSize = frame.irFrames;
+                slot.reflectionTail = iplReflectionEffectApply(slot.reflectionEffect, &params,
+                    &in, &scratch, mixer) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            } else {
+                slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &scratch, mixer)
+                    == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            }
+            if (!mixer) for (int c = 0; c < frame.channels; ++c) {
+                float* dst = output.data[c];
+                const float* src = scratch.data[c];
+                for (int i = 0; i < frameSize_; ++i) dst[i] += src[i];
+            }
+            produced = true; // include the final block returning TAILCOMPLETE
+        }
+        if (mixer && (produced || tail)) {
+            IPLReflectionEffectParams params{};
+            params.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
+            params.numChannels = frame.channels;
+            params.irSize = frame.irFrames;
+            tail = iplReflectionMixerApply(mixer, &params, &output) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+            produced = true;
+        }
+        if (lane) {
+            lane->produced = produced;
+            lane->nanos = elapsedNanos(started);
+        } else {
+            frame.produced = produced;
+            frame.nanos = elapsedNanos(started);
+        }
+    }
+
+    static void reflectionLaneJob(void* context, int lane) {
+        auto& frame = *static_cast<ReflectionFrame*>(context);
+        frame.engine->renderReflectionLane(frame, lane);
+    }
+
     void processExactFrameLocked(
         const ListenerPose& listenerSnap,
         const QualitySettings& qSnap,
         const std::vector<SourceSpec>& specsSnap,
         float* outStereoInterleaved
     ) {
+        const auto prepareStarted = DspClock::now();
         // Smoothly interpolate listener position (walking glide) & orientation per audio frame,
         // snapping immediately on first frame or large teleports (> 2.0 m).
         if (!hasRenderedListener_) {
@@ -1392,8 +1567,7 @@ private:
                 if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
                 slot.reflectionTail = false;
             }
-            if (reflectionMixer_) iplReflectionMixerReset(reflectionMixer_);
-            reflectionMixerTail_ = false;
+            resetReflectionMixers();
             if (ambiDecodeEffect_) iplAmbisonicsDecodeEffectReset(ambiDecodeEffect_);
             decodeTail_ = false;
         }
@@ -1402,10 +1576,10 @@ private:
 
         std::memset(directMixBuf_.data[0], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         std::memset(directMixBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-        for (int c = 0; c < maxAmbisonicChannels_; ++c) {
-            std::memset(ambiMixBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-        }
-        const IPLReflectionMixer mixer = useReflectionMixer_ ? reflectionMixer_ : nullptr;
+        const bool useMixer = useReflectionMixer_ && reflectionMixer_ != nullptr;
+        const int lanes = (useMixer && parallelDspEnabled_) ? dspThreads_ : 1;
+        unsigned activeMask = 0;
+        int reflectionJobs = 0;
         bool mixedAnyReflection = false;
         bool hadDspActivity = false;
         bool sourceTailPending = false;
@@ -1421,8 +1595,10 @@ private:
             SourceSlot& slot = sources_[static_cast<size_t>(s)];
             const float targetGain = spec.active ? spec.gain : 0.0f;
 
-            const float* srcPtr = inputFifo_[static_cast<size_t>(s)].data();
-            float* monoDst = monoInBuf_.data[0];
+            // Reuse the fully filled FIFO as per-source post-gain/delay PCM.
+            // All sources are prepared before any worker can read it.
+            float* monoDst = inputFifo_[static_cast<size_t>(s)].data();
+            const float* srcPtr = monoDst;
             float g = slot.smoothedGain;
             bool hasInput = false;
             for (int i = 0; i < frameSize_; ++i) {
@@ -1445,11 +1621,44 @@ private:
             sourceTailPending = sourceTailPending || slot.propagation.pending();
             const bool nearPending = std::fabs(slot.nearBassStateL) > kTailSilence ||
                                      std::fabs(slot.nearBassStateR) > kTailSilence;
-            if (!hasInput && !slot.directTail && !slot.binauralTail &&
-                !slot.reflectionTail && !nearPending) continue;
-            hadDspActivity = true;
+            auto& frame = sourceFrames_[static_cast<size_t>(s)];
+            frame.hasInput = hasInput;
+            frame.nearPending = nearPending;
+            frame.active = hasInput || slot.directTail || slot.binauralTail || slot.reflectionTail || nearPending;
+            const auto& simOut = renderOutputs_[static_cast<size_t>(s)];
+            frame.reflectInput = hasInput && slot.reflectionEffect &&
+                qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr;
+            frame.reflectionJob = slot.reflectionEffect && (frame.reflectInput || slot.reflectionTail);
+            if (frame.reflectionJob) {
+                activeMask |= 1u << (s % lanes);
+                ++reflectionJobs;
+            }
+            hadDspActivity = hadDspActivity || frame.active;
+        }
+        for (int lane = 1; lane < lanes; ++lane) {
+            if (extraLanes_[static_cast<size_t>(lane - 1)].tail) activeMask |= 1u << lane;
+        }
+        ReflectionFrame reflection{this, lanes, activeAmbiCh, std::min(maxIrSamples_,
+            static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_)))), useMixer};
+        const unsigned workerMask = activeMask & ~1u;
+        const int64_t prepareNs = elapsedNanos(prepareStarted);
+        const auto reflectionStarted = DspClock::now();
+        if (workerMask) dspPool_.begin(workerMask, &reflection, reflectionLaneJob);
 
-            const IPLSimulationOutputs& simOut = renderOutputs_[static_cast<size_t>(s)];
+        // Direct/binaural HRTF stays on this thread. IPLHRTF has mutable
+        // interpolation scratch and is NOT safe to share between worker calls.
+        // Meanwhile the workers render independent full convolution groups.
+        const auto directStarted = DspClock::now();
+        for (int s = 0; s < numSources_; ++s) {
+            const auto& frame = sourceFrames_[static_cast<size_t>(s)];
+            if (!frame.active) continue;
+            const bool hasInput = frame.hasInput;
+            const bool nearPending = frame.nearPending;
+            const auto& spec = specsSnap[static_cast<size_t>(s)];
+            auto& slot = sources_[static_cast<size_t>(s)];
+            const auto& simOut = renderOutputs_[static_cast<size_t>(s)];
+            float* mono = inputFifo_[static_cast<size_t>(s)].data();
+            IPLAudioBuffer monoView{1, frameSize_, &mono};
 
             // 1. Direct Path: distance + air absorption + volumetric occlusion + frequency-dependent transmission.
             IPLDirectEffectParams directParams = simOut.direct;
@@ -1465,7 +1674,7 @@ private:
 
             bool directProduced = false;
             if (hasInput) {
-                slot.directTail = iplDirectEffectApply(slot.directEffect, &directParams, &monoInBuf_, &directOutBuf_)
+                slot.directTail = iplDirectEffectApply(slot.directEffect, &directParams, &monoView, &directOutBuf_)
                     == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
                 directProduced = true;
             } else if (slot.directTail) {
@@ -1555,49 +1764,40 @@ private:
 
             iplAudioBufferMix(context_, &binauralTempBuf_, &directMixBuf_);
 
-            // SDK tail state is independent of a removed source's simulation outputs.
-            const bool reflectInput = hasInput && slot.reflectionEffect &&
-                qSnap.enableReflections && qSnap.reflectionsMix > 1e-4f && simOut.reflections.ir != nullptr;
-            if (slot.reflectionEffect && (reflectInput || slot.reflectionTail)) {
-                if (!mixer) for (int c = 0; c < maxAmbisonicChannels_; ++c) {
-                    std::memset(ambiTempBuf_.data[c], 0, static_cast<size_t>(frameSize_) * sizeof(float));
-                }
-                if (reflectInput) {
-                    IPLReflectionEffectParams reflParams = simOut.reflections;
-                    reflParams.type = reflectionType_;
-                    reflParams.numChannels = activeAmbiCh;
-                    reflParams.irSize = std::min(maxIrSamples_,
-                        static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
-                    slot.reflectionTail = iplReflectionEffectApply(slot.reflectionEffect, &reflParams,
-                        &monoInBuf_, &ambiTempBuf_, mixer) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
-                } else {
-                    slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &ambiTempBuf_, mixer)
-                        == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
-                }
-                if (!mixer) for (int c = 0; c < activeAmbiCh; ++c) {
-                    float* dst = ambiMixBuf_.data[c];
-                    const float* src = ambiTempBuf_.data[c];
-                    for (int i = 0; i < frameSize_; ++i) dst[i] += src[i];
-                }
-                mixedAnyReflection = true;
+        }
+        const int64_t directNs = elapsedNanos(directStarted);
+        // Lane 0 is computed on the render producer, including serial mode.
+        // If only other lanes have jobs, lane 0 still clears its output.
+        renderReflectionLane(reflection, 0);
+        const auto waitStarted = DspClock::now();
+        if (workerMask) dspPool_.finish();
+        const int64_t waitNs = workerMask ? elapsedNanos(waitStarted) : 0;
+        mixedAnyReflection = reflection.produced;
+        int64_t maxLaneNs = reflection.nanos, sumLaneNs = reflection.nanos;
+        int usedLanes = (activeMask & 1u) ? 1 : 0;
+        // All workers are joined; deterministic ascending-lane sum. No
+        // per-group EQ, limiter or binaural decode (those are applied once).
+        for (int lane = 1; lane < lanes; ++lane) {
+            if (!(workerMask & (1u << lane))) continue;
+            auto& result = extraLanes_[static_cast<size_t>(lane - 1)];
+            ++usedLanes;
+            maxLaneNs = std::max(maxLaneNs, result.nanos);
+            sumLaneNs += result.nanos;
+            if (!result.produced) continue;
+            mixedAnyReflection = true;
+            for (int c = 0; c < activeAmbiCh; ++c) {
+                float* dst = ambiMixBuf_.data[c];
+                const float* src = result.output.data[c];
+                for (int i = 0; i < frameSize_; ++i) dst[i] += src[i];
             }
+        }
+        const int64_t reflectionNs = elapsedNanos(reflectionStarted);
+        for (const auto& slot : sources_) {
             sourceTailPending = sourceTailPending || slot.directTail || slot.binauralTail ||
                 slot.reflectionTail || std::fabs(slot.nearBassStateL) > kTailSilence ||
                 std::fabs(slot.nearBassStateR) > kTailSilence;
         }
-
-        // Retrieve once, AFTER all source apply/GetTail calls, including the
-        // final block whose source returns TAILCOMPLETE. Do not drop that block.
-        if (mixer && (mixedAnyReflection || reflectionMixerTail_)) {
-            IPLReflectionEffectParams mixParams{};
-            mixParams.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
-            mixParams.numChannels = activeAmbiCh;
-            mixParams.irSize = std::min(maxIrSamples_,
-                static_cast<int>(std::ceil(qSnap.durationSec * static_cast<float>(sampleRate_))));
-            reflectionMixerTail_ = iplReflectionMixerApply(mixer, &mixParams, &ambiMixBuf_)
-                == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
-            mixedAnyReflection = true;
-        }
+        const auto decodeStarted = DspClock::now();
 
         // 4. Decode combined room Ambisonics reflections to binaural stereo (live head rotation).
         lastDecodedOrder_ = 0;
@@ -1635,6 +1835,8 @@ private:
             hadDspActivity = true;
         }
 
+        const int64_t decodeNs = elapsedNanos(decodeStarted);
+        const auto postStarted = DspClock::now();
         // 5. Smooth mix combine + Headphone Parametric EQ + Lookahead Limiter.
         const float targetDirectMix = qSnap.directMix;
         const float targetReflMix = qSnap.enableReflections ? qSnap.reflectionsMix : 0.0f;
@@ -1654,12 +1856,17 @@ private:
         }
         // After SDK tail completion, settle IIR EQ and limiter. Do not stop on
         // silence alone while a reflection or HRTF tail is still pending.
-        if (hadDspActivity || sourceTailPending || reflectionMixerTail_ || decodeTail_ || peak > kTailSilence) {
+        const bool mixerPending = anyReflectionMixerTail();
+        if (hadDspActivity || sourceTailPending || mixerPending || decodeTail_ || peak > kTailSilence) {
             postQuietBlocks_ = 0;
         } else {
             postQuietBlocks_ = std::min(kPostQuietBlocks, postQuietBlocks_ + 1);
         }
-        tailPending_ = sourceTailPending || reflectionMixerTail_ || decodeTail_ || postQuietBlocks_ < kPostQuietBlocks;
+        tailPending_ = sourceTailPending || mixerPending || decodeTail_ || postQuietBlocks_ < kPostQuietBlocks;
+        const int64_t values[12] = {1, workerMask ? 1 : 0, prepareNs, directNs, reflectionNs,
+            maxLaneNs, waitNs, decodeNs, elapsedNanos(postStarted), sumLaneNs, usedLanes, reflectionJobs};
+        for (size_t i = 0; i < dspStats_.size(); ++i)
+            dspStats_[i].fetch_add(values[i], std::memory_order_relaxed);
     }
 
     bool createHrtfLocked(const char* sofaFilePath, std::string& errorOut) {
@@ -2023,6 +2230,12 @@ private:
     IPLReflectionMixer reflectionMixer_ = nullptr;
     bool reflectionMixerTail_ = false;
     bool useReflectionMixer_ = true;
+    int dspThreads_ = 1;
+    bool parallelDspEnabled_ = true;
+    DspLanePool dspPool_;
+    std::array<ReflectionLane, DspLanePool::kMaxLanes - 1> extraLanes_{};
+    std::array<SourceFrame, kMaxEnvironmentSources> sourceFrames_{};
+    std::array<std::atomic<int64_t>, 12> dspStats_{};
 
     bool buffersAllocated_ = false;
     IPLAudioBuffer monoInBuf_{};

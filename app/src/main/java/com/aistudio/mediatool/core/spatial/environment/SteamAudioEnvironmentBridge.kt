@@ -339,6 +339,7 @@ class SteamAudioEnvironmentBridge private constructor(
         lazyMusicSlots: Int,
         fullConvolution: Boolean,
         simulationThreads: Int,
+        dspThreads: Int,
     ): Long
 
     private external fun nativeDestroy(handle: Long)
@@ -403,6 +404,19 @@ class SteamAudioEnvironmentBridge private constructor(
     internal fun setReflectionMixerForTest(enabled: Boolean): Boolean = lifetime.write {
         val h = handleRef.get()
         h != 0L && nativeSetReflectionMixerForTest(h, enabled)
+    }
+
+    private external fun nativeSetParallelDspForTest(handle: Long, enabled: Boolean): Boolean
+    internal fun setParallelDspForTest(enabled: Boolean): Boolean = lifetime.write {
+        val h = handleRef.get()
+        h != 0L && nativeSetParallelDspForTest(h, enabled)
+    }
+
+    private external fun nativeReadDspStats(handle: Long, output: LongArray): Boolean
+    internal fun readDspStats(output: LongArray): Boolean = lifetime.read {
+        require(output.size >= 12)
+        val h = handleRef.get()
+        h != 0L && nativeReadDspStats(h, output)
     }
 
     private external fun nativeSetAmbisonicsDiagnosticCapture(handle: Long, enabled: Boolean)
@@ -495,17 +509,18 @@ class SteamAudioEnvironmentBridge private constructor(
             lazyMusicSlots: Int = 0,
             qualityTier: EnvironmentQualityTier = EnvironmentQualityTier.MOBILE_BALANCED,
             simulationThreads: Int = 2,
+            dspThreads: Int = 1,
         ): SteamAudioEnvironmentBridge? {
             if (maxOrder !in 1..EnvironmentQualityTier.MAX_AMBISONICS_ORDER ||
                 qualityTier.ambisonicsOrder > maxOrder || !maxDurationSec.isFinite() ||
                 qualityTier.durationSec > maxDurationSec) return null
-            if (simulationThreads !in 2..4) return null
+            if (simulationThreads !in 2..4 || dspThreads !in 1..4) return null
             if (!ensureNativeLoaded()) return null
             val bridge = SteamAudioEnvironmentBridge(0L, sampleRate, frameSize, maxSources)
             val handle = HrtfSelection.withPinned(sofaPath) {
                 MediaResourceManager.createNativeSession {
                     bridge.nativeCreate(sampleRate, frameSize, maxSources, maxOrder, maxDurationSec,
-                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots, qualityTier.fullConvolution, simulationThreads)
+                        sofaPath.takeIf { HrtfSelection.isFile(it) }, lazyMusicSlots, qualityTier.fullConvolution, simulationThreads, dspThreads)
                 }
             }
             if (handle == 0L) return null

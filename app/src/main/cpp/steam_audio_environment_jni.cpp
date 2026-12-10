@@ -55,7 +55,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     jstring sofaPath,
     jint lazyMusicSlots,
     jboolean fullConvolution,
-    jint simulationThreads
+    jint simulationThreads,
+    jint dspThreads
 ) {
     auto session = std::unique_ptr<EnvJniSession>(new (std::nothrow) EnvJniSession());
     if (!session) return 0L;
@@ -80,7 +81,8 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
         errorOut,
         std::max(0, std::min(static_cast<int>(maxSources), static_cast<int>(lazyMusicSlots))),
         fullConvolution == JNI_TRUE,
-        static_cast<int>(simulationThreads)
+        static_cast<int>(simulationThreads),
+        static_cast<int>(dspThreads)
     );
     if (!ok) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SteamAudioEnvironmentEngine init failed: %s", errorOut.c_str());
@@ -323,6 +325,26 @@ JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeSetReflectionMixerForTest(JNIEnv*, jobject, jlong handle, jboolean enabled) {
     auto* session = fromHandle(handle);
     return session && session->engine.setReflectionMixerForTest(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeSetParallelDspForTest(
+    JNIEnv*, jobject, jlong handle, jboolean enabled) {
+    auto* session = fromHandle(handle);
+    return session && session->engine.setParallelDspForTest(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadDspStats(
+    JNIEnv* env, jobject, jlong handle, jlongArray output) {
+    auto* session = fromHandle(handle);
+    if (!session || !output || env->GetArrayLength(output) < 12) return JNI_FALSE;
+    int64_t stats[12]{};
+    jlong values[12]{};
+    session->engine.readDspStats(stats);
+    for (int i = 0; i < 12; ++i) values[i] = static_cast<jlong>(stats[i]);
+    env->SetLongArrayRegion(output, 0, 12, values);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL

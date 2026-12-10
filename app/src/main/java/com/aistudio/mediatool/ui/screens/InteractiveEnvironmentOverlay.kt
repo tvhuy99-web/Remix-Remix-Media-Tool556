@@ -147,6 +147,7 @@ private enum class EnvironmentSettingItem(val titleVi: String) {
     IR_DURATION("Thời lượng phản xạ"),
     PLAYBACK_BUFFER("Bộ đệm phát"),
     SIMULATION_THREADS("Luồng mô phỏng"),
+    DSP_THREADS("Luồng xử lý DSP Ultra"),
     DOPPLER("Doppler"),
 }
 
@@ -226,6 +227,7 @@ fun InteractiveEnvironmentOverlay(
                     initialOptions = savedRoomSettings.simulationOptions,
                     initialPlaybackBuffer = savedRoomSettings.playbackBuffer,
                     simulationWorkerThreads = savedRoomSettings.simulationThreads,
+                    dspWorkerThreads = savedRoomSettings.dspThreads,
                 )
                 check(owned?.isNativeReady == true) { "Không thể nạp HRTF hoặc Steam Audio ở chất lượng đã chọn." }
             }
@@ -346,7 +348,8 @@ fun InteractiveEnvironmentOverlay(
     var headTrackingEnabled by remember { mutableStateOf(savedRoomSettings.headTrackingEnabled) }
     var playbackBuffer by remember { mutableStateOf(savedRoomSettings.playbackBuffer) }
     var simulationThreads by remember { mutableIntStateOf(savedRoomSettings.simulationThreads) }
-    LaunchedEffect(liveSimOptions, moveRelativeToFacing, headTrackingEnabled, stepMeters, playbackBuffer, simulationThreads) {
+    var dspThreads by remember { mutableIntStateOf(savedRoomSettings.dspThreads) }
+    LaunchedEffect(liveSimOptions, moveRelativeToFacing, headTrackingEnabled, stepMeters, playbackBuffer, simulationThreads, dspThreads) {
         withContext(Dispatchers.IO) {
             EnvironmentRoomPreferences.save(
                 context,
@@ -357,6 +360,7 @@ fun InteractiveEnvironmentOverlay(
                     stepMeters = stepMeters,
                     playbackBuffer = playbackBuffer,
                     simulationThreads = simulationThreads,
+                    dspThreads = dspThreads,
                 ),
             )
         }
@@ -661,6 +665,7 @@ fun InteractiveEnvironmentOverlay(
                     headphoneEq = activeEqProfile,
                     exportFormat = exportFormat,
                     simulationThreads = player.simulationWorkerThreads,
+                    dspThreads = player.dspWorkerThreads,
                     onProgress = { exportProgress = it },
                 )
                 result.onSuccess { res ->
@@ -772,6 +777,7 @@ fun InteractiveEnvironmentOverlay(
         EnvironmentSettingItem.RECENTER_HEAD_TRACKING -> "Căn giữa góc xoay"
         EnvironmentSettingItem.HRTF -> "HRTF: $activeHrtfLabel"
         EnvironmentSettingItem.HEADPHONE_EQ -> "Bù tai nghe: ${activeEqPreset.label}"
+        EnvironmentSettingItem.DSP_THREADS -> "Luồng xử lý DSP Ultra: $dspThreads. Hiện tại ${player.dspWorkerThreads}. Áp dụng khi mở phòng lần sau. Một luồng là đường đối chiếu tuần tự; không thay đổi IR, Ambisonics hoặc HRTF."
         EnvironmentSettingItem.SIMULATION_THREADS -> "Luồng mô phỏng: $simulationThreads. Hiện tại ${player.simulationWorkerThreads}. Áp dụng khi mở phòng lần sau; không đổi chất lượng âm học."
         EnvironmentSettingItem.PLAYBACK_BUFFER -> "Bộ đệm phát: ${playbackBuffer.label}. Áp dụng khi mở đường phát tiếp theo; bộ đệm lớn tăng độ trễ điều khiển, không đổi chất lượng âm."
         EnvironmentSettingItem.DOPPLER -> "Doppler: ${if (liveSimOptions.enableDoppler) "Bật" else "Tắt"}"
@@ -907,6 +913,11 @@ fun InteractiveEnvironmentOverlay(
                 liveSimOptions = next
                 vibrate(25L, 140)
                 sfx.playAdjustTick(next.enableDoppler)
+                speak(describeEnvSetting(item))
+            }
+            EnvironmentSettingItem.DSP_THREADS -> {
+                dspThreads = 1 + (dspThreads - 1 + if (isUp) 1 else 3) % 4
+                vibrate(25L, 140)
                 speak(describeEnvSetting(item))
             }
             EnvironmentSettingItem.SIMULATION_THREADS -> {
@@ -1547,6 +1558,7 @@ fun InteractiveEnvironmentOverlay(
                     currentItem == EnvironmentSettingItem.IR_DURATION ||
                     currentItem == EnvironmentSettingItem.PLAYBACK_BUFFER ||
                     currentItem == EnvironmentSettingItem.SIMULATION_THREADS ||
+                    currentItem == EnvironmentSettingItem.DSP_THREADS ||
                     currentItem == EnvironmentSettingItem.DOPPLER
                 ) {
                     handleEnvSettingAdjust(currentItem, isUp = true)

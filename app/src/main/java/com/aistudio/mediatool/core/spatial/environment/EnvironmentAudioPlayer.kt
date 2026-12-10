@@ -70,6 +70,7 @@ class EnvironmentAudioPlayer(
     initialOptions: EnvironmentSimulationOptions = EnvironmentSimulationOptions(),
     initialPlaybackBuffer: EnvironmentPlaybackBuffer = EnvironmentPlaybackBuffer.AUTO,
     val simulationWorkerThreads: Int = 2,
+    val dspWorkerThreads: Int = 2,
 ) {
     data class PlacedAudioDevice(
         val id: String,
@@ -252,6 +253,7 @@ class EnvironmentAudioPlayer(
         lazyMusicSlots = MAX_DEVICES,
         qualityTier = simulationOptions.qualityTier,
         simulationThreads = simulationWorkerThreads,
+        dspThreads = dspWorkerThreads,
     )
 
     private val cacheDir = File(appContext.cacheDir, "env_audio_${UUID.randomUUID().toString().take(8)}").apply {
@@ -1353,7 +1355,9 @@ class EnvironmentAudioPlayer(
         scope.launch {
             val previous = LongArray(4)
             val current = LongArray(4)
-            if (!engine.readSimulationStats(previous)) return@launch
+            val previousDsp = LongArray(12)
+            val currentDsp = LongArray(12)
+            if (!engine.readSimulationStats(previous) || !engine.readDspStats(previousDsp)) return@launch
             while (!released.get()) {
                 delay(5_000)
                 if (!engine.readSimulationStats(current)) break
@@ -1374,6 +1378,28 @@ class EnvironmentAudioPlayer(
                     )
                 }
                 current.copyInto(previous)
+                if (!engine.readDspStats(currentDsp)) break
+                val blocks = currentDsp[0] - previousDsp[0]
+                if (blocks > 0) {
+                    fun meanMs(index: Int) = (currentDsp[index] - previousDsp[index]).toDouble() / blocks / 1e6
+                    DiagnosticLogger.info("SpatialPerformance", "dsp_stage_window", fields = mapOf(
+                        "quality_tier" to simulationOptions.qualityTier.name,
+                        "dsp_threads_configured" to dspWorkerThreads,
+                        "blocks" to blocks,
+                        "parallel_blocks" to currentDsp[1] - previousDsp[1],
+                        "prepare_mean_ms" to meanMs(2),
+                        "direct_hrtf_mean_ms" to meanMs(3),
+                        "reflection_stage_wall_mean_ms" to meanMs(4), // overlaps direct HRTF
+                        "largest_lane_mean_ms" to meanMs(5),
+                        "worker_join_wait_mean_ms" to meanMs(6),
+                        "hoa_decode_mean_ms" to meanMs(7),
+                        "eq_limiter_mean_ms" to meanMs(8),
+                        "sum_lane_work_mean_ms" to meanMs(9),
+                        "mean_active_reflection_lanes" to (currentDsp[10] - previousDsp[10]).toDouble() / blocks,
+                        "mean_source_reflection_jobs" to (currentDsp[11] - previousDsp[11]).toDouble() / blocks,
+                    ))
+                }
+                currentDsp.copyInto(previousDsp)
             }
         }
     }
@@ -1483,11 +1509,13 @@ class EnvironmentAudioPlayer(
                     preferAudioTrackAfterFailure
                 ).also {
                     output = it
-                    renderHint = EnvironmentRenderHint.open(appContext, BLOCK_FRAMES * 1_000_000_000L / SAMPLE_RATE)
+                    val workerIds = if (simulationOptions.qualityTier.fullConvolution) b.dspWorkerIds() else IntArray(0)
+                    renderHint = EnvironmentRenderHint.open(appContext, BLOCK_FRAMES * 1_000_000_000L / SAMPLE_RATE, workerIds)
                     DiagnosticLogger.info("EnvironmentAudioPlayer", "realtime_output_open", fields = mapOf(
                         "backend" to it.backendName, "buffer_target_frames" to it.bufferTargetFrames,
                         "explicit_audio_track_retry" to preferAudioTrackAfterFailure,
                         "performance_hint_active" to (renderHint != null),
+                        "performance_hint_worker_count" to workerIds.size,
                     ))
                 }
                 val nowContext = System.nanoTime()
@@ -1501,6 +1529,7 @@ class EnvironmentAudioPlayer(
                         "sfx_active" to sfxActive, "ir_duration_sec" to plan.durationSec, "reflection_bounces" to plan.numBounces,
                         "full_convolution" to simulationOptions.qualityTier.fullConvolution,
                         "simulation_threads" to simulationWorkerThreads,
+                        "dsp_threads" to dspWorkerThreads,
                         "thermal_status" to if (android.os.Build.VERSION.SDK_INT >= 29) appContext.getSystemService(android.os.PowerManager::class.java)?.currentThermalStatus else null,
                         "buffer_target_frames" to activeOutput.bufferTargetFrames, "backend" to activeOutput.backendName,
                     ))

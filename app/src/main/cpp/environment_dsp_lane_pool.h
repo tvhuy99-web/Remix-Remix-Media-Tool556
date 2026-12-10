@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <cstdint>
@@ -8,6 +9,8 @@
 #include <thread>
 #ifdef __ANDROID__
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace mediatool_env {
@@ -34,6 +37,8 @@ public:
             generation_ = 0;
             mask_ = 0;
             remaining_ = 0;
+            ready_ = 0;
+            for (auto& id : workerIds_) id.store(0, std::memory_order_relaxed);
             lanes_ = lanes;
         }
         try {
@@ -43,7 +48,20 @@ public:
             stop();
             return false;
         }
+        // Startup happens off the audio thread. Ensure IDs exist before the
+        // producer opens its Android performance hint session.
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [this] { return ready_ == lanes_ - 1; });
         return true;
+    }
+
+    int readWorkerIds(int* out) const {
+        int count = 0;
+        for (const auto& id : workerIds_) {
+            const int value = id.load(std::memory_order_acquire);
+            if (value > 0) out[count++] = value;
+        }
+        return count;
     }
 
     void begin(unsigned mask, void* context, Job job) {
@@ -77,6 +95,7 @@ public:
         wake_.notify_all();
         for (auto& worker : workers_) if (worker.joinable()) worker.join();
         lanes_ = 1;
+        for (auto& id : workerIds_) id.store(0, std::memory_order_release);
     }
 
 private:
@@ -84,9 +103,12 @@ private:
 #ifdef __ANDROID__
         // Best-effort scheduling priority only. Never pin a CPU or busy-wait.
         setpriority(PRIO_PROCESS, 0, -16);
+        workerIds_[lane - 1].store(static_cast<int>(syscall(SYS_gettid)), std::memory_order_release);
 #endif
         uint64_t seen = 0;
         std::unique_lock<std::mutex> lock(mutex_);
+        ++ready_;
+        done_.notify_all();
         while (true) {
             wake_.wait(lock, [&] { return stopping_ || generation_ != seen; });
             if (stopping_) return;
@@ -106,6 +128,8 @@ private:
     uint64_t generation_ = 0;
     unsigned mask_ = 0;
     int remaining_ = 0;
+    int ready_ = 0;
+    std::array<std::atomic<int>, kMaxLanes - 1> workerIds_{};
     void* context_ = nullptr;
     Job job_ = nullptr;
     std::mutex mutex_;

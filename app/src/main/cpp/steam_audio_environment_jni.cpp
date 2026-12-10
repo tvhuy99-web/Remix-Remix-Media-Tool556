@@ -334,6 +334,19 @@ Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge
     return session && session->engine.setParallelDspForTest(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadDspWorkerIds(
+    JNIEnv* env, jobject, jlong handle, jintArray output) {
+    auto* session = fromHandle(handle);
+    if (!session || !output || env->GetArrayLength(output) < 3) return 0;
+    int ids[3]{};
+    const int count = session->engine.readDspWorkerIds(ids);
+    jint values[3]{};
+    for (int i = 0; i < count; ++i) values[i] = static_cast<jint>(ids[i]);
+    env->SetIntArrayRegion(output, 0, count, values);
+    return env->ExceptionCheck() ? 0 : count;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_aistudio_mediatool_core_spatial_environment_SteamAudioEnvironmentBridge_nativeReadDspStats(
     JNIEnv* env, jobject, jlong handle, jlongArray output) {

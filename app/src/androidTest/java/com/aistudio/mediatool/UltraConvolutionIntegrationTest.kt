@@ -224,6 +224,110 @@ class UltraConvolutionIntegrationTest {
         }
     }
 
+    @Test fun parallelLanesMatchSingleMixerOnSameFullIrWithHeadRotationAndTails() {
+        val block = 512
+        val count = 6
+        val plan = EnvironmentReflectionPlan(5f, 180)
+        val room = RoomDimensions(18f, 26f, 12f)
+        val material = AcousticMaterialPreset.PLASTER.toMaterial()
+        val cfg = AcousticEnvironmentConfig(
+            room = room,
+            surfaces = RoomSurfaceMaterials(material,material,material,material,material,material),
+            sources = List(count) { i -> EnvironmentSource(i, "Source $i",
+                -3f + 1.2f*i, 2f + i*.5f, gain = .3f) },
+            options = ultra
+        )
+        // Same room, same SDK IRs and states for all comparisons. No position
+        // changes during A/B (yaw changes do not trigger a new ray trace).
+        for (threads in listOf(2,4)) {
+            checkNotNull(SteamAudioEnvironmentBridge.create(maxSources = count,
+                qualityTier = ultra.qualityTier, maxDurationSec = plan.capacitySec,
+                simulationThreads = 2, dspThreads = threads)).use { bridge ->
+                assertTrue(bridge.applyConfig(cfg, runSync = true, plan = plan))
+                val field = checkNotNull(bridge.readAmbisonicsDiagnostics())
+                assertEquals(16,field.simulatedChannels)
+                assertEquals(240000,field.irFrames)
+                val rng = kotlin.random.Random(471)
+                val samples = List(96) { b -> FloatArray(count*block) { i ->
+                    val source = i/block
+                    // 2, 4, then 6 sources; previous sources retain their tails.
+                    val active = if (b < 24) 2 else if (b < 48) 4 else 6
+                    if(source >= active || (b >= 80 && source % 2 == 1)) 0f
+                    else if (b == 95 && i % block == block-1) .1f
+                    else (rng.nextFloat()-.5f)*.035f
+                } }
+                fun render(parallel:Boolean): Pair<FloatArray,LongArray> {
+                    bridge.updateListenerPose(cfg.listener)
+                    bridge.resetAudioState()
+                    assertTrue(bridge.setParallelDspForTest(parallel))
+                    val out = FloatArray(block*2)
+                    val silence = FloatArray(count*block)
+                    repeat(32) { assertTrue(bridge.processMultiSourcePlanar(silence,count,out,block)) }
+                    val before = LongArray(12)
+                    val after = LongArray(12)
+                    assertTrue(bridge.readDspStats(before))
+                    val chunks = ArrayList<FloatArray>()
+                    val timings = LongArray(samples.size)
+                    for ((index,pcm) in samples.withIndex()) {
+                        if(index % 8 == 0) bridge.updateListenerPose(cfg.listener.copy(yawDeg = index*1.25f))
+                        val start = System.nanoTime()
+                        assertTrue(bridge.processMultiSourcePlanar(pcm,count,out,block))
+                        timings[index]=System.nanoTime()-start
+                        assertTrue(out.all { it.isFinite() })
+                        chunks.add(out.copyOf())
+                    }
+                    assertTrue(bridge.readDspStats(after))
+                    val parallelBlocks = after[1]-before[1]
+                    if(parallel) {
+                        assertTrue("No actual parallel DSP blocks",parallelBlocks>0)
+                        assertTrue("Only one lane rendered",after[10]-before[10]>samples.size)
+                    } else assertEquals(0L,parallelBlocks)
+                    assertFalse(bridge.setParallelDspForTest(!parallel))
+                    var drained = 0
+                    while(bridge.hasPendingTail() && drained < plan.drainWatchdogSec*48000/block) {
+                        assertTrue(bridge.processTail(out,block))
+                        assertTrue(out.all { it.isFinite() })
+                        chunks.add(out.copyOf())
+                        drained++
+                    }
+                    assertFalse("Tail did not drain",bridge.hasPendingTail())
+                    val flat=FloatArray(chunks.size*block*2)
+                    chunks.forEachIndexed { index,pcm -> pcm.copyInto(flat,index*block*2) }
+                    val times=timings.sortedArray()
+                    InstrumentationRegistry.getInstrumentation().sendStatus(2,Bundle().apply {
+                        putString("spatial_quality","dsp_threads=$threads;parallel=$parallel;ir_frames=${field.irFrames};parallel_blocks=$parallelBlocks;p50_ms=${times[times.size/2]/1e6};p95_ms=${times[(times.size*.95).toInt().coerceAtMost(times.lastIndex)]/1e6};drain_blocks=$drained")
+                    })
+                    return flat to timings
+                }
+                val (reference,_) = render(false)
+                val (optimized,_) = render(true)
+                val len=maxOf(reference.size,optimized.size)
+                var maxError=0.0
+                val errors=DoubleArray(2)
+                val energy=DoubleArray(2)
+                var refLate=0.0
+                var optLate=0.0
+                for(i in 0 until len) {
+                    val a=reference.getOrElse(i){0f}.toDouble()
+                    val b=optimized.getOrElse(i){0f}.toDouble()
+                    val delta=a-b
+                    errors[i%2]+=delta*delta
+                    energy[i%2]+=a*a
+                    maxError=maxOf(maxError,kotlin.math.abs(delta))
+                    if(i >= samples.size*block*2 + 48000) { refLate+=a*a;optLate+=b*b }
+                }
+                for(ear in 0..1) {
+                    assertTrue("No signal ear=$ear",energy[ear]>1e-12)
+                    val relative=kotlin.math.sqrt(errors[ear]/energy[ear])
+                    assertTrue("Signed PCM changed, threads=$threads ear=$ear error=$relative",relative<=.002)
+                }
+                assertTrue("Maximum sample error $maxError",maxError<=.001)
+                assertTrue("Missing late energy",refLate>1e-12 && optLate>1e-12)
+                assertTrue("Late reflection energy changed",kotlin.math.abs(optLate/refLate-1)<.005)
+            }
+        }
+    }
+
     @Test fun ultraCapacityCannotSilentlyClamp() {
         assertNull(SteamAudioEnvironmentBridge.create(maxSources = 1, maxOrder = 1,
             qualityTier = ultra.qualityTier))

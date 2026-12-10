@@ -217,8 +217,10 @@ public:
             errorOut = "Invalid DSP worker count";
             return false;
         }
-        dspThreads_ = std::min(dspThreads, maxSources);
+        dspThreads_ = std::max(1, std::min(dspThreads, maxSources));
         parallelDspEnabled_ = true;
+        useReflectionMixer_ = true;
+        for (auto& value : dspStats_) value.store(0, std::memory_order_relaxed);
 
         sampleRate_ = std::max(16000, std::min(96000, sampleRate));
         frameSize_ = std::max(128, std::min(2048, frameSize));
@@ -305,8 +307,7 @@ public:
         roomMaterials_[4] = plasterMat; // Left (-X)
         roomMaterials_[5] = plasterMat; // Right (+X)
 
-        if (iplAudioBufferAllocate(context_, 1, frameSize_, &monoInBuf_) != IPL_STATUS_SUCCESS ||
-            iplAudioBufferAllocate(context_, 1, frameSize_, &directOutBuf_) != IPL_STATUS_SUCCESS ||
+        if (iplAudioBufferAllocate(context_, 1, frameSize_, &directOutBuf_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &binauralTempBuf_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, 2, frameSize_, &directMixBuf_) != IPL_STATUS_SUCCESS ||
             iplAudioBufferAllocate(context_, maxAmbisonicChannels_, frameSize_, &ambiTempBuf_) != IPL_STATUS_SUCCESS ||
@@ -480,7 +481,6 @@ public:
                 if (buffer.data) iplAudioBufferFree(context_, &buffer);
                 buffer = IPLAudioBuffer{};
             };
-            freeBuffer(monoInBuf_);
             freeBuffer(directOutBuf_);
             freeBuffer(binauralTempBuf_);
             freeBuffer(directMixBuf_);
@@ -1053,6 +1053,10 @@ public:
         resetReflectionMixers();
         parallelDspEnabled_ = enabled;
         return true;
+    }
+
+    int readDspWorkerIds(int* out) const {
+        return dspPool_.readWorkerIds(out);
     }
 
     // Cumulative, lock-free telemetry; no audio lock needed by diagnostics.
@@ -2238,7 +2242,6 @@ private:
     std::array<std::atomic<int64_t>, 12> dspStats_{};
 
     bool buffersAllocated_ = false;
-    IPLAudioBuffer monoInBuf_{};
     IPLAudioBuffer directOutBuf_{};
     IPLAudioBuffer binauralTempBuf_{};
     IPLAudioBuffer directMixBuf_{};

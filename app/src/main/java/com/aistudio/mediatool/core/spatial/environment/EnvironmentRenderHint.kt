@@ -11,8 +11,8 @@ import java.io.Closeable
 internal interface EnvironmentRenderHint : Closeable {
     fun report(durationNanos: Long)
     companion object {
-        fun open(context: Context, targetNanos: Long): EnvironmentRenderHint? =
-            if (Build.VERSION.SDK_INT >= 31) runCatching { Api31.open(context, targetNanos) }.getOrNull() else null
+        fun open(context: Context, targetNanos: Long, workerIds: IntArray = IntArray(0)): EnvironmentRenderHint? =
+            if (Build.VERSION.SDK_INT >= 31) runCatching { Api31.open(context, targetNanos, workerIds) }.getOrNull() else null
     }
 
     @RequiresApi(31)
@@ -30,9 +30,9 @@ internal interface EnvironmentRenderHint : Closeable {
         }
 
         companion object {
-            fun open(context: Context, targetNanos: Long): EnvironmentRenderHint? {
+            fun open(context: Context, targetNanos: Long, workerIds: IntArray): EnvironmentRenderHint? {
                 val manager = context.getSystemService(PerformanceHintManager::class.java) ?: return null
-                val session = manager.createHintSession(intArrayOf(Process.myTid()), targetNanos) ?: return null
+                val session = manager.createHintSession(intArrayOf(Process.myTid(), *workerIds), targetNanos) ?: return null
                 return Api31(session)
             }
         }

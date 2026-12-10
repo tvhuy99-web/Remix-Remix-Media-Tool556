@@ -412,6 +412,14 @@ class SteamAudioEnvironmentBridge private constructor(
         h != 0L && nativeSetParallelDspForTest(h, enabled)
     }
 
+    private external fun nativeReadDspWorkerIds(handle: Long, output: IntArray): Int
+    internal fun dspWorkerIds(): IntArray = lifetime.read {
+        val h = handleRef.get()
+        if (h == 0L) return@read IntArray(0)
+        val ids = IntArray(3)
+        ids.copyOf(nativeReadDspWorkerIds(h, ids).coerceIn(0, ids.size))
+    }
+
     private external fun nativeReadDspStats(handle: Long, output: LongArray): Boolean
     internal fun readDspStats(output: LongArray): Boolean = lifetime.read {
         require(output.size >= 12)

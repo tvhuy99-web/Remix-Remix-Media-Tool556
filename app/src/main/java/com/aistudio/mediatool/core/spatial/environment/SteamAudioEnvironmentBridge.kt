@@ -195,7 +195,7 @@ class SteamAudioEnvironmentBridge private constructor(
     }
 
     fun resetAudioState() {
-        lifetime.read {
+        lifetime.write {
             val h = handleRef.get()
             if (h != 0L) nativeResetAudioState(h)
         }

@@ -366,6 +366,11 @@ public:
             sourceSpecs_[static_cast<size_t>(i)] = spec;
 
             SourceSlot& slot = sources_[static_cast<size_t>(i)];
+            if (iplAudioBufferAllocate(context_, 1, frameSize_, &slot.mono) != IPL_STATUS_SUCCESS) {
+                errorOut = "Không cấp phát được PCM riêng cho nguồn";
+                shutdown();
+                return false;
+            }
             slot.propagation.configure(sampleRate_);
             slot.smoothedGain = spec.active ? spec.gain : 0.0f;
 
@@ -460,6 +465,7 @@ public:
             if (slot.binauralEffect) iplBinauralEffectRelease(&slot.binauralEffect);
             if (slot.directEffect) iplDirectEffectRelease(&slot.directEffect);
             if (slot.simSource) iplSourceRelease(&slot.simSource);
+            if (slot.mono.data) iplAudioBufferFree(context_, &slot.mono);
         }
         if (reflectionMixer_) iplReflectionMixerRelease(&reflectionMixer_);
         releaseExtraReflectionLanes(extraLanes_);
@@ -881,11 +887,20 @@ public:
     }
 
     void resetAudioState() {
+        bool refreshIr = false;
+        {
         std::lock_guard<std::mutex> audioLock(audioMutex_);
         for (auto& slot : sources_) {
             if (slot.directEffect) iplDirectEffectReset(slot.directEffect);
             if (slot.binauralEffect) iplBinauralEffectReset(slot.binauralEffect);
-            if (slot.reflectionEffect) iplReflectionEffectReset(slot.reflectionEffect);
+            if (slot.reflectionEffect) {
+                // Steam Audio 4.8.1 Reset clears the effect-owned previous
+                // FFT IR. Its simulator handoff is consumable, not a reusable
+                // PCM pointer. Re-publish fresh IR before resuming after reset.
+                refreshIr = refreshIr || slot.reflectionIrConsumed;
+                iplReflectionEffectReset(slot.reflectionEffect);
+                slot.reflectionIrConsumed = false;
+            }
             slot.propagation.reset();
             slot.directTail = false;
             slot.binauralTail = false;
@@ -912,6 +927,14 @@ public:
         lastThirdOrderPeak_ = 0.0f;
         postQuietBlocks_ = kPostQuietBlocks;
         tailPending_ = false;
+        if (refreshIr) {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            reflectionsDirty_ = true;
+        }
+        } // Release audioMutex_ before the simulator lock (lock order).
+        // A hard stop has closed the output. Re-simulate only if an IR was
+        // consumed, and finish before the next PCM block can be submitted.
+        if (refreshIr) runSimulationSync();
     }
 
     // Accepts ANY arbitrary `numFrames` (even non-multiples of `frameSize_`) via internal FIFO framing
@@ -1300,6 +1323,7 @@ private:
         // Old tail is already drained; commit only after matching SDK IRs were validated.
         std::swap(reflectionMixer_, stagedMixer);
         std::swap(extraLanes_, stagedLanes);
+        for (auto& slot : sources_) slot.reflectionIrConsumed = false;
         reflectionMixerTail_ = false;
         useReflectionMixer_ = true;
         // Commit the matching buffers and decoder only after SDK IR validation.
@@ -1422,7 +1446,9 @@ private:
         IPLBinauralEffect binauralEffect = nullptr;
         IPLReflectionEffect reflectionEffect = nullptr;
         IPLSimulationOutputs latestOutputs{};
+        IPLAudioBuffer mono{}; // SDK-aligned, dedicated post-gain/delay PCM
         PropagationDelay propagation;
+        bool reflectionIrConsumed = false;
         float smoothedGain = 1.0f;
         float smoothedNearL = 1.0f;
         float smoothedNearR = 1.0f;
@@ -1480,14 +1506,13 @@ private:
             if (job.reflectInput) {
                 // Both direct and reflected paths read the same post-propagation
                 // PCM. Steam Audio effects are out-of-place; input is read-only.
-                float* mono = inputFifo_[static_cast<size_t>(s)].data();
-                IPLAudioBuffer in{1, frameSize_, &mono};
                 auto params = renderOutputs_[static_cast<size_t>(s)].reflections;
                 params.type = reflectionType_;
                 params.numChannels = frame.channels;
                 params.irSize = frame.irFrames;
                 slot.reflectionTail = iplReflectionEffectApply(slot.reflectionEffect, &params,
-                    &in, &scratch, mixer) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                    &slot.mono, &scratch, mixer) == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
+                slot.reflectionIrConsumed = true;
             } else {
                 slot.reflectionTail = iplReflectionEffectGetTail(slot.reflectionEffect, &scratch, mixer)
                     == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
@@ -1582,7 +1607,7 @@ private:
         std::memset(directMixBuf_.data[1], 0, static_cast<size_t>(frameSize_) * sizeof(float));
         const bool useMixer = useReflectionMixer_ && reflectionMixer_ != nullptr;
         const int lanes = (useMixer && parallelDspEnabled_) ? dspThreads_ : 1;
-        unsigned activeMask = 0;
+        unsigned activeMask = reflectionMixerTail_ ? 1u : 0u;
         int reflectionJobs = 0;
         bool mixedAnyReflection = false;
         bool hadDspActivity = false;
@@ -1599,10 +1624,10 @@ private:
             SourceSlot& slot = sources_[static_cast<size_t>(s)];
             const float targetGain = spec.active ? spec.gain : 0.0f;
 
-            // Reuse the fully filled FIFO as per-source post-gain/delay PCM.
-            // All sources are prepared before any worker can read it.
-            float* monoDst = inputFifo_[static_cast<size_t>(s)].data();
-            const float* srcPtr = monoDst;
+            // SDK-aligned per-source storage, allocated before playback.
+            // All sources are prepared before any worker can read them.
+            float* monoDst = slot.mono.data[0];
+            const float* srcPtr = inputFifo_[static_cast<size_t>(s)].data();
             float g = slot.smoothedGain;
             bool hasInput = false;
             for (int i = 0; i < frameSize_; ++i) {
@@ -1661,9 +1686,6 @@ private:
             const auto& spec = specsSnap[static_cast<size_t>(s)];
             auto& slot = sources_[static_cast<size_t>(s)];
             const auto& simOut = renderOutputs_[static_cast<size_t>(s)];
-            float* mono = inputFifo_[static_cast<size_t>(s)].data();
-            IPLAudioBuffer monoView{1, frameSize_, &mono};
-
             // 1. Direct Path: distance + air absorption + volumetric occlusion + frequency-dependent transmission.
             IPLDirectEffectParams directParams = simOut.direct;
             int directFlags = IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION;
@@ -1678,7 +1700,7 @@ private:
 
             bool directProduced = false;
             if (hasInput) {
-                slot.directTail = iplDirectEffectApply(slot.directEffect, &directParams, &monoView, &directOutBuf_)
+                slot.directTail = iplDirectEffectApply(slot.directEffect, &directParams, &slot.mono, &directOutBuf_)
                     == IPL_AUDIOEFFECTSTATE_TAILREMAINING;
                 directProduced = true;
             } else if (slot.directTail) {

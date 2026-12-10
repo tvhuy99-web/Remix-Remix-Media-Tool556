@@ -176,12 +176,14 @@ class UltraConvolutionIntegrationTest {
                 if (b == 63 && i % block == block - 1) .12f else (rng.nextFloat() - .5f) * .06f
             } }
             fun render(mixed: Boolean): Pair<FloatArray, Double> {
-                bridge.resetAudioState()
                 assertTrue(bridge.setReflectionMixerForTest(mixed))
-                val silence = FloatArray(count * block)
+                val warm = FloatArray(count * block) { 1e-10f }
                 val output = FloatArray(block * 2)
-                // Settle the direct/reflected gain envelope before measuring.
-                repeat(32) { assertTrue(bridge.processMultiSourcePlanar(silence, count, output, block)) }
+                // Reset would erase the SDK-owned FFT IR. Drain between A/B
+                // passes, then advance all convolution histories by more than
+                // the full IR with negligible nonzero PCM. No resimulation.
+                val warmBlocks = ((plan.capacitySec + .5f) * 48000 / block).toInt() + 1
+                repeat(warmBlocks) { assertTrue(bridge.processMultiSourcePlanar(warm, count, output, block)) }
                 val pcm = ArrayList<FloatArray>()
                 val start = System.nanoTime()
                 samples.forEach {
@@ -258,11 +260,14 @@ class UltraConvolutionIntegrationTest {
                 } }
                 fun render(parallel:Boolean): Pair<FloatArray,LongArray> {
                     bridge.updateListenerPose(cfg.listener)
-                    bridge.resetAudioState()
+                    bridge.runSimulationSync() // snap pose; yaw-only does not regenerate IR
                     assertTrue(bridge.setParallelDspForTest(parallel))
                     val out = FloatArray(block*2)
-                    val silence = FloatArray(count*block)
-                    repeat(32) { assertTrue(bridge.processMultiSourcePlanar(silence,count,out,block)) }
+                    val warm = FloatArray(count*block) { 1e-10f }
+                    // Same consumable SDK IR in both passes, without effect
+                    // Reset; advance history beyond the complete IR capacity.
+                    val warmBlocks = ((plan.capacitySec + .5f)*48000/block).toInt()+1
+                    repeat(warmBlocks) { assertTrue(bridge.processMultiSourcePlanar(warm,count,out,block)) }
                     val before = LongArray(12)
                     val after = LongArray(12)
                     assertTrue(bridge.readDspStats(before))
@@ -325,6 +330,38 @@ class UltraConvolutionIntegrationTest {
                 assertTrue("Missing late energy",refLate>1e-12 && optLate>1e-12)
                 assertTrue("Late reflection energy changed",kotlin.math.abs(optLate/refLate-1)<.005)
             }
+        }
+    }
+
+    @Test fun hardResetRepublishesConsumedReflectionIrWithoutMovement() {
+        val opts = ultra.copy(directMix = 0f, reflectionsMix = 1f)
+        checkNotNull(SteamAudioEnvironmentBridge.create(maxSources = 1,
+            qualityTier = ultra.qualityTier)).use { bridge ->
+            assertTrue(bridge.applyConfig(config(opts),runSync=true))
+            val input = FloatArray(512)
+            val output = FloatArray(1024)
+            fun impulseEnergy(): Double {
+                input.fill(0f)
+                input[0]=.15f
+                assertTrue(bridge.processMultiSourcePlanar(input,1,output,512))
+                var late=0.0
+                var blocks=0
+                while(bridge.hasPendingTail() && blocks<30*48000/512) {
+                    assertTrue(bridge.processTail(output,512))
+                    if(blocks>=10) for(v in output) late+=v.toDouble()*v
+                    blocks++
+                }
+                assertFalse(bridge.hasPendingTail())
+                return late
+            }
+            assertTrue("Initial IR silent",impulseEnergy()>1e-14)
+            val before=LongArray(4)
+            val after=LongArray(4)
+            assertTrue(bridge.readSimulationStats(before))
+            bridge.resetAudioState()
+            assertTrue(bridge.readSimulationStats(after))
+            assertTrue("Consumed IR was not republished",after[2]>before[2])
+            assertTrue("IR lost after hard reset",impulseEnergy()>1e-14)
         }
     }
 

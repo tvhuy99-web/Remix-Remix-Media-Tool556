@@ -19,6 +19,9 @@ timeout 60s "$tmp/hoa-test"
 "${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/spatial_path_alignment_test.cpp" -o "$tmp/alignment-test"
 timeout 60s "$tmp/alignment-test"
 
+"${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/spatial_response_test.cpp" -o "$tmp/response-test"
+timeout 60s "$tmp/response-test"
+
 "${CXX:-c++}" "${flags[@]}" -O2 "$src/tests/environment_dsp_lane_pool_test.cpp" -o "$tmp/dsp-lane-test"
 timeout 60s "$tmp/dsp-lane-test"
 "${CXX:-c++}" "${flags[@]}" -O1 -g -fsanitize=undefined -fno-omit-frame-pointer "$src/tests/environment_dsp_lane_pool_test.cpp" -o "$tmp/dsp-lane-sanitized"

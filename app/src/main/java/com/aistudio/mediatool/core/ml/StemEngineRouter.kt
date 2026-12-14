@@ -52,7 +52,7 @@ class StemEngineRouter(
         spectrogramOnnxDelegate?.cancel()
     }
 
-    suspend fun separate(inputUri: Uri): Flow<SeparationState> {
+    suspend fun separate(inputUri: Uri, spatial: SpatialStemPcm? = null): Flow<SeparationState> {
         val work = flow {
             // Both the service and the spatial screen enter the same admission path,
             // after waiting for other heavy operations to release their workspace.
@@ -73,9 +73,9 @@ class StemEngineRouter(
             require(ModelDownloader(appContext).isModelFileValid(modelFile, model.modelSpec)) {
                 "Model AI không đúng dung lượng hoặc SHA-256; hãy tải lại model"
             }
-            emitAll(onnxDelegate?.separate(inputUri)
-                ?: mdxDelegate?.separate(inputUri)
-                ?: checkNotNull(spectrogramOnnxDelegate).separate(inputUri))
+            emitAll(onnxDelegate?.separate(inputUri, spatial)
+                ?: mdxDelegate?.separate(inputUri, spatial)
+                ?: checkNotNull(spectrogramOnnxDelegate).separate(inputUri, spatial))
         }.flowOn(Dispatchers.IO)
         return MediaResourceManager.coordinateOffline(appContext, "stem_${model.id}", work)
     }

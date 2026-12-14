@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.ui.screens
 
+import com.aistudio.mediatool.core.ml.SpatialStemPcm
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -321,7 +322,7 @@ fun SpatialSoundstageScreen(
         }
     }
 
-    suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource, referenceUri: Uri? = null) {
+    suspend fun loadStemSuccess(success: SeparationState.Success, source: SpatialSoundstageViewModel.LoadedStemSource, spatial: SpatialStemPcm? = null) {
         val pairs = buildList {
             add(SoundstageLayer.VOCALS to success.vocalsFile)
             val hasFour = success.drumsFile != null && success.bassFile != null && success.otherFile != null
@@ -337,7 +338,7 @@ fun SpatialSoundstageScreen(
         vm.separationProgress.value = 0.9f
         val previous = multiPlayer.currentTracks()
         try {
-            val ok = multiPlayer.loadStems(pairs, referenceUri)
+            val ok = multiPlayer.loadStems(pairs, spatial = spatial)
             if (!ok) Toast.makeText(context, "Không nạp được lớp mới.", Toast.LENGTH_LONG).show()
         } finally {
             // A cancellation at withContext's return boundary can occur after the
@@ -418,18 +419,20 @@ fun SpatialSoundstageScreen(
                 val modelFile = downloader.modelFile(readyModel.modelSpec)
                 val router = StemEngineRouter(context, modelFile, readyModel, UUID.randomUUID().toString())
                 vm.activeSeparator = router
-                router.separate(uri).collect { state ->
-                    when (state) {
-                        is SeparationState.Progress -> {
-                            val pct = (state.value * 100f).roundToInt().coerceIn(0, 100)
-                            MediaProcessingForegroundController.update(context, sepTaskId, "Đang tách lớp 3D ($pct%)")
-                            withContext(Dispatchers.Main) {
-                                vm.separationProgress.value = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                SpatialStemPcm(context.cacheDir).use { pcm ->
+                    router.separate(uri, pcm).collect { state ->
+                        when (state) {
+                            is SeparationState.Progress -> {
+                                val pct = (state.value * 100f).roundToInt().coerceIn(0, 100)
+                                MediaProcessingForegroundController.update(context, sepTaskId, "Đang tách lớp 3D ($pct%)")
+                                withContext(Dispatchers.Main) {
+                                    vm.separationProgress.value = (state.value * 0.9f).coerceIn(0.02f, 0.9f)
+                                }
                             }
-                        }
-                        is SeparationState.Success -> withContext(Dispatchers.Main) {
-                            vm.activeSeparator = null
-                            loadStemSuccess(state, stemSource, uri)
+                            is SeparationState.Success -> withContext(Dispatchers.Main) {
+                                vm.activeSeparator = null
+                                loadStemSuccess(state, stemSource, pcm)
+                            }
                         }
                     }
                 }

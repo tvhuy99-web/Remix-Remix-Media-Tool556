@@ -3,6 +3,7 @@
 
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
+#include "spatial_response.h"
 #include "steam_sofa_binaural.h"
 #include "spatial_loop_seam.h"
 
@@ -302,7 +303,7 @@ public:
             std::fabs(next.widthPercent - prev.widthPercent) > 0.25f ||
             std::fabs(next.elevationDeg - prev.elevationDeg) > 0.25f ||
             std::fabs(next.azimuthDeg - prev.azimuthDeg) > 0.25f ||
-            std::fabs(next.distanceM - prev.distanceM) > 0.01f;
+            next.distanceM != prev.distanceM;
         const bool reverbSendChanged = std::fabs(next.reverbSend - prev.reverbSend) > 0.005f;
         objects_[index] = next;
         if (initialized_ && (poseChanged || reverbSendChanged)) {
@@ -349,6 +350,7 @@ public:
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
             const bool audible = !op.muted && (!anySolo || op.solo);
+            bassGain_[obj] = mediatool_spatial::bassDistance(op.distanceM);
             smoothedGain_[obj] = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float width = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
             smoothedSideGain_[obj] = std::min(width, 1.0f);
@@ -572,6 +574,7 @@ private:
         for (int obj = 0; obj < numObjects_; ++obj) {
             const auto& op = objects_[obj];
             const bool audible = !op.muted && (!anySolo || op.solo);
+            const float targetBassGain = mediatool_spatial::bassDistance(op.distanceM);
             const float targetGain = audible ? std::pow(10.0f, clampF(op.gainDb, -24.0f, 12.0f, 0.0f) / 20.0f) : 0.0f;
             const float widthNorm = clampF(op.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
             const float targetSideGain = std::min(widthNorm, 1.0f);
@@ -595,8 +598,9 @@ private:
                     float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
                     crossL_[obj].split(rawL, bL, hiL);
                     crossR_[obj].split(rawR, bR, hiR);
-                    sumBassL_[static_cast<size_t>(i)] += bL * env;
-                    sumBassR_[static_cast<size_t>(i)] += bR * env;
+                    bassGain_[obj] = mediatool_spatial::moveGain(bassGain_[obj], targetBassGain, smoothStep);
+                    sumBassL_[static_cast<size_t>(i)] += bL * env * bassGain_[obj];
+                    sumBassR_[static_cast<size_t>(i)] += bR * env * bassGain_[obj];
                     procL = rawL * (1.0f - env) + hiL * env;
                     procR = rawR * (1.0f - env) + hiR * env;
                 }
@@ -799,6 +803,7 @@ private:
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
     float bassPreserveEnv_ = 1.0f;
+    float bassGain_[kMaxObjects] = {};
     float smoothedGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     float smoothedSideGain_[kMaxObjects] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 

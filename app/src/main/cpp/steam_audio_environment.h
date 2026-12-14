@@ -18,6 +18,7 @@
 
 #include "headphone_eq.h"
 #include "openal_spatial_common.h"
+#include "spatial_response.h"
 #include "propagation_delay.h"
 #include "environment_ambisonics.h"
 #include "environment_dsp_lane_pool.h"
@@ -243,9 +244,10 @@ public:
         // ~10 ms 1-pole smoothing coefficient for click-free gain & mix transitions
         gainSmoothCoeff_ = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.010f * static_cast<float>(sampleRate_)));
         const float frameSec = static_cast<float>(frameSize_) / static_cast<float>(sampleRate_);
-        // Smooth walking glide (~85 ms time constant) & responsive head-turn smoothing (~35 ms)
+        // Smooth walking glide (~85 ms time constant) & adaptive head-turn smoothing (15–35 ms)
         posSmoothAlpha_ = 1.0f - std::exp(-frameSec / 0.085f);
         oriSmoothAlpha_ = 1.0f - std::exp(-frameSec / 0.035f);
+        turnSmoothAlpha_ = 1.0f - std::exp(-frameSec / 0.015f);
         // 220 Hz 1-pole lowpass coefficient for near-field (< 1 m) bass proximity warmth
         nearBassCoeff_ = 1.0f - std::exp(-2.0f * 3.14159265358979323846f * 220.0f / static_cast<float>(sampleRate_));
         hasRenderedListener_ = false;
@@ -1578,13 +1580,13 @@ private:
             const float dRoll = listenerSnap.rollDeg - renderedListener_.rollDeg;
             renderedListener_.yawDeg = (std::fabs(dYaw) < 0.05f)
                 ? listenerSnap.yawDeg
-                : wrapAngleDeg(renderedListener_.yawDeg + dYaw * oriSmoothAlpha_);
+                : wrapAngleDeg(renderedListener_.yawDeg + dYaw * mediatool_spatial::turnAlpha(oriSmoothAlpha_, turnSmoothAlpha_, dYaw));
             renderedListener_.pitchDeg = (std::fabs(dPitch) < 0.05f)
                 ? listenerSnap.pitchDeg
-                : (renderedListener_.pitchDeg + dPitch * oriSmoothAlpha_);
+                : (renderedListener_.pitchDeg + dPitch * mediatool_spatial::turnAlpha(oriSmoothAlpha_, turnSmoothAlpha_, dPitch));
             renderedListener_.rollDeg = (std::fabs(dRoll) < 0.05f)
                 ? listenerSnap.rollDeg
-                : (renderedListener_.rollDeg + dRoll * oriSmoothAlpha_);
+                : (renderedListener_.rollDeg + dRoll * mediatool_spatial::turnAlpha(oriSmoothAlpha_, turnSmoothAlpha_, dRoll));
         }
 
         const IPLCoordinateSpace3 listenerSpace = poseToSteamSpace(
@@ -2146,7 +2148,20 @@ private:
             }
             return;
         }
-        if (runDirect) runTimedDirectSimulation();
+        if (runDirect) {
+            runTimedDirectSimulation();
+            // Publish the new direct path without waiting for a potentially long
+            // reflection trace. Keep the old reflection handles until the normal swap.
+            if (runReflections && qSnap.enableReflections) {
+                std::lock_guard<std::mutex> outLock(outputsMutex_);
+                for (auto& source : sources_) {
+                    if (!source.simRegistered) continue;
+                    IPLSimulationOutputs now{};
+                    iplSourceGetOutputs(source.simSource, IPL_SIMULATIONFLAGS_DIRECT, &now);
+                    source.latestOutputs.direct = now.direct;
+                }
+            }
+        }
         if (runReflections && qSnap.enableReflections) {
             runTimedReflectionSimulation();
             std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -2240,6 +2255,7 @@ private:
     float gainSmoothCoeff_ = 0.002f;
     float posSmoothAlpha_ = 0.12f;
     float oriSmoothAlpha_ = 0.26f;
+    float turnSmoothAlpha_ = 0.26f;
     float nearBassCoeff_ = 0.028f;
     float smoothedDirectMix_ = 1.0f;
     float smoothedReflMix_ = 1.0f;

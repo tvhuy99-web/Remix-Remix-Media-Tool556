@@ -63,7 +63,7 @@ class MdxAudioSeparator(
         if (sessionId >= 0L) FFmpegKit.cancel(sessionId)
     }
 
-    fun separate(inputUri: Uri): Flow<SeparationState> = flow {
+    fun separate(inputUri: Uri, spatial: SpatialStemPcm? = null): Flow<SeparationState> = flow<SeparationState> {
         cancelRequested.set(false)
         val pipelineStartedAt = SystemClock.elapsedRealtime()
         val sourceId = DiagnosticRedactor.stableId(inputUri.toString())
@@ -309,6 +309,13 @@ class MdxAudioSeparator(
                 report = qualityReport,
                 analysisElapsedMs = SystemClock.elapsedRealtime() - qualityStartedAt,
             )
+            if (spatial != null) {
+                val pcm = spatial.take(tempRawMix, mapOf("vocals" to tempRawVocals, "music" to tempRawMusic), sampleRate, channels,
+                    qualityReport.sharedGainDb)
+                emit(SeparationState.Progress(1f))
+                emit(pcm)
+                return@flow
+            }
             val outputFilterArguments = StemPcmToolkit.buildOutputFilterArguments(
                 sharedGainDb = qualityReport.sharedGainDb,
             )

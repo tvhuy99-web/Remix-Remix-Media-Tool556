@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include "openal_spatial_common.h"
+#include "spatial_response.h"
 #include "steam_sofa_binaural.h"
 
 #include "headphone_eq.h"
@@ -366,6 +367,34 @@ public:
 
         std::vector<uint8_t>().swap(pcmData); // Release raw bytes before allocating resampled channels.
 
+        // Energy normalization across front AND surround speakers for 7.1 BRIR headroom safety.
+        double frontEnergyL = 0.0;
+        double frontEnergyR = 0.0;
+        for (size_t i = 0; i < rawFrames; ++i) {
+            frontEnergyL += static_cast<double>(ch[0][i]) * ch[0][i] + static_cast<double>(ch[2][i]) * ch[2][i];
+            frontEnergyR += static_cast<double>(ch[1][i]) * ch[1][i] + static_cast<double>(ch[3][i]) * ch[3][i];
+        }
+        double refEnergy = 0.5 * (frontEnergyL + frontEnergyR);
+        if (numSpk == 7) {
+            double totalEnergyL = frontEnergyL;
+            double totalEnergyR = frontEnergyR;
+            for (int s = 2; s < 7; ++s) {
+                for (size_t i = 0; i < rawFrames; ++i) {
+                    const double eL = static_cast<double>(ch[s * 2][i]);
+                    const double eR = static_cast<double>(ch[s * 2 + 1][i]);
+                    totalEnergyL += eL * eL;
+                    totalEnergyR += eR * eR;
+                }
+            }
+            // Weighted blend between stereo-front energy and 7-speaker average energy so
+            // both 2-ch and 5.1/7.1 sources stay well within headroom without sounding quiet.
+            const double avgAll = 0.5 * (totalEnergyL + totalEnergyR) * (2.0 / 7.0);
+            refEnergy = std::max(refEnergy, avgAll * 1.15);
+        }
+
+        const bool rateChanged = static_cast<int>(sampleRate) != targetSampleRate;
+        const int cutoffHz = std::min(6000, std::min(static_cast<int>(sampleRate), targetSampleRate) / 4);
+        const double before = rateChanged ? mediatool_spatial::frontBandEnergy(ch, sampleRate, cutoffHz) : 0;
         // Blackman-windowed 16-tap sinc resampler with anti-aliasing cutoff (preserves HF pinna cues).
         if (static_cast<int>(sampleRate) != targetSampleRate) {
             const double ratio = static_cast<double>(targetSampleRate) / static_cast<double>(sampleRate);
@@ -408,32 +437,12 @@ public:
         const size_t irFrames = ch[0].size();
         if (irFrames == 0) return false;
 
-        // Energy normalization across front AND surround speakers for 7.1 BRIR headroom safety.
-        double frontEnergyL = 0.0;
-        double frontEnergyR = 0.0;
-        for (size_t i = 0; i < irFrames; ++i) {
-            frontEnergyL += static_cast<double>(ch[0][i]) * ch[0][i] + static_cast<double>(ch[2][i]) * ch[2][i];
-            frontEnergyR += static_cast<double>(ch[1][i]) * ch[1][i] + static_cast<double>(ch[3][i]) * ch[3][i];
+        float irScale = static_cast<float>(1.0 / std::sqrt(std::max(1e-8, refEnergy)));
+        if (rateChanged) {
+            const double after = mediatool_spatial::frontBandEnergy(ch, targetSampleRate, cutoffHz);
+            const double ratio = static_cast<double>(targetSampleRate) / sampleRate;
+            irScale *= static_cast<float>(mediatool_spatial::kernelGain(before, after, ratio));
         }
-        double refEnergy = 0.5 * (frontEnergyL + frontEnergyR);
-        if (numSpk == 7) {
-            double totalEnergyL = frontEnergyL;
-            double totalEnergyR = frontEnergyR;
-            for (int s = 2; s < 7; ++s) {
-                for (size_t i = 0; i < irFrames; ++i) {
-                    const double eL = static_cast<double>(ch[s * 2][i]);
-                    const double eR = static_cast<double>(ch[s * 2 + 1][i]);
-                    totalEnergyL += eL * eL;
-                    totalEnergyR += eR * eR;
-                }
-            }
-            // Weighted blend between stereo-front energy and 7-speaker average energy so
-            // both 2-ch and 5.1/7.1 sources stay well within headroom without sounding quiet.
-            const double avgAll = 0.5 * (totalEnergyL + totalEnergyR) * (2.0 / 7.0);
-            refEnergy = std::max(refEnergy, avgAll * 1.15);
-        }
-        const double safeEnergy = std::max(1e-8, refEnergy);
-        const float irScale = static_cast<float>(1.0 / std::sqrt(safeEnergy));
         for (int c = 0; c < numIr; ++c) {
             for (size_t i = 0; i < irFrames; ++i) {
                 ch[c][i] *= irScale;
@@ -1232,7 +1241,7 @@ public:
             std::fabs(next.widthPercent - params_.widthPercent) > 0.25f ||
             std::fabs(next.elevationDeg - params_.elevationDeg) > 0.25f ||
             std::fabs(next.azimuthDeg - params_.azimuthDeg) > 0.25f ||
-            std::fabs(next.distanceM - params_.distanceM) > 0.01f ||
+            next.distanceM != params_.distanceM ||
             std::fabs(next.sourceRadiusM - params_.sourceRadiusM) > 0.01f ||
             next.motionMode != params_.motionMode;
         const bool motionReset = next.motionMode != params_.motionMode;
@@ -1303,6 +1312,7 @@ public:
         wetMixEnvelope_ = params_.enabled ? (brirConvolver_.isLoaded() ? clampFinite(params_.brirWet, 0.0f, 1.0f, 1.0f) : 1.0f) : 0.0f;
         const float widthNorm = clampFinite(params_.widthPercent, 0.0f, 150.0f, 100.0f) / 100.0f;
         smoothSideGain_ = std::min(widthNorm, 1.0f);
+        bassGain_ = mediatool_spatial::bassDistance(params_.distanceM);
         bassPreserveEnv_ = params_.preserveBass ? 1.0f : 0.0f;
     }
 
@@ -1335,11 +1345,10 @@ public:
                     const float lfe = safe(fr[3]);
                     const float bl = safe(fr[4]);
                     const float br = safe(fr[5]);
-                    // 5.1 maps surround pair cleanly to SL/SR only (avoids 4-filter comb-filtering).
-                    const float sl = (inChannels == 8) ? safe(fr[6]) : bl;
-                    const float sr = (inChannels == 8) ? safe(fr[7]) : br;
-                    const float rl = (inChannels == 8) ? bl : 0.0f;
-                    const float rr = (inChannels == 8) ? br : 0.0f;
+                    const auto [sl, sr, rl, rr] = mediatool_spatial::brirSurround(
+                        inChannels, channelMask_, bl, br,
+                        inChannels == 8 ? safe(fr[6]) : 0.0f,
+                        inChannels == 8 ? safe(fr[7]) : 0.0f);
 
                     // Keep the same smoothly switchable bass preservation as the stereo BRIR path.
                     const float targetBass = params_.preserveBass ? 1.0f : 0.0f;
@@ -1627,6 +1636,7 @@ private:
             applySourcePositionsLocked(offset,mediatool_openal::computeMotionAngularVelRadPerSec(
                 params_.motionMode,motionPhaseRad_,params_.motionSpeedHz));
         }
+        const float targetBassGain = mediatool_spatial::bassDistance(params_.distanceM);
         const float dryGainL[7]={1,0,.70710678f,.70710678f,0,.70710678f,0};
         const float dryGainR[7]={0,1,.70710678f,0,.70710678f,0,.70710678f};
         auto safe=[](float v){return std::isfinite(v)?v:0.0f;};
@@ -1649,8 +1659,9 @@ private:
             multiLfe_[i]=lfeDelay_.process(lfeLowpass_.process(safe(fr[3])*.5f));
             multiDryL_[i]=dryDelayL_.process(dryL*.70f)+multiLfe_[i];
             multiDryR_[i]=dryDelayR_.process(dryR*.70f)+multiLfe_[i];
-            bassL_[i]=bassDelayL_.process(lowL*.70f)*bassPreserveEnv_;
-            bassR_[i]=bassDelayR_.process(lowR*.70f)*bassPreserveEnv_;
+            bassGain_ = mediatool_spatial::moveGain(bassGain_, targetBassGain, step);
+            bassL_[i]=bassDelayL_.process(lowL*.70f*bassGain_)*bassPreserveEnv_;
+            bassR_[i]=bassDelayR_.process(lowR*.70f*bassGain_)*bassPreserveEnv_;
         }
         for(int s=0;s<sourceCount_;++s){
             ALint state=AL_INITIAL; alGetSourcei(sources_[s],AL_SOURCE_STATE,&state);
@@ -1743,7 +1754,9 @@ private:
             applySourcePositionsLocked(curAzOffset, angVel);
         }
         const bool useSofa = sofaBank_.isLoaded();
+        const float targetBassGain = mediatool_spatial::bassDistance(params_.distanceM);
         for (int i = 0; i < count; ++i) {
+            bassGain_ = mediatool_spatial::moveGain(bassGain_, targetBassGain, smoothStep);
             smoothSideGain_ += coeff1Pole * (targetSideGain - smoothSideGain_);
             if (bassPreserveEnv_ < targetBassPreserve) bassPreserveEnv_ = std::min(targetBassPreserve, bassPreserveEnv_ + smoothStep);
             else if (bassPreserveEnv_ > targetBassPreserve) bassPreserveEnv_ = std::max(targetBassPreserve, bassPreserveEnv_ - smoothStep);
@@ -1753,8 +1766,8 @@ private:
             float bL = 0.0f, bR = 0.0f, hiL = rawL, hiR = rawR;
             crossoverL_.split(rawL, bL, hiL);
             crossoverR_.split(rawR, bR, hiR);
-            bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL) * bassPreserveEnv_;
-            bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR) * bassPreserveEnv_;
+            bassL_[static_cast<size_t>(i)] = bassDelayL_.process(bL * bassGain_) * bassPreserveEnv_;
+            bassR_[static_cast<size_t>(i)] = bassDelayR_.process(bR * bassGain_) * bassPreserveEnv_;
             const float procL = rawL * (1.0f - bassPreserveEnv_) + hiL * bassPreserveEnv_;
             const float procR = rawR * (1.0f - bassPreserveEnv_) + hiR * bassPreserveEnv_;
 
@@ -1905,6 +1918,7 @@ private:
     float listenerPitchDeg_ = 0.0f;
     float wetMixEnvelope_ = 1.0f;
     float smoothSideGain_ = 1.0f;
+    float bassGain_ = 1.0f;
     float bassPreserveEnv_ = 1.0f;
 
     SoundstageParams params_{};

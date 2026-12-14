@@ -314,7 +314,7 @@ class AudioSeparator(
         }
     }
 
-    suspend fun separate(inputUri: Uri): Flow<SeparationState> = flow {
+    suspend fun separate(inputUri: Uri, spatial: SpatialStemPcm? = null): Flow<SeparationState> = flow<SeparationState> {
         val pipelineStartedAt = SystemClock.elapsedRealtime()
         val sourceId = DiagnosticRedactor.stableId(inputUri.toString())
         checkpoint("pipeline_start", 0.01f)
@@ -963,6 +963,13 @@ class AudioSeparator(
                 analysisElapsedMs = SystemClock.elapsedRealtime() - qualityStartedAt,
             )
 
+            if (spatial != null) {
+                val pcm = spatial.take(tempRawMix, qualityStemFiles, sampleRate, channels,
+                    qualityReport.sharedGainDb, boundaryPaddingFrames)
+                emit(SeparationState.Progress(1f))
+                emit(pcm)
+                return@flow
+            }
             checkpoint("encoding", 0.90f)
             emit(SeparationState.Progress(0.9f))
 

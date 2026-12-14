@@ -77,7 +77,7 @@ class SpatialAudioProcessor(
 
     private fun sessionKey(cfg: SoundstageConfig, rate: Int): String =
         if (cfg.mode == SoundstageMode.BRIR_ROOM) {
-            "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}"
+            "$rate|BRIR|${cfg.selectedBrirRoomId}|${cfg.brirPreset}|${cfg.customBrirPath}|$activeInputMask"
         } else {
             "$rate|SOFA|${cfg.customSofaPath}|$activeInputMask"
         }

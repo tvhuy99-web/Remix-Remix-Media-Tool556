@@ -1,5 +1,6 @@
 package com.aistudio.mediatool.core.spatial
 
+import com.aistudio.mediatool.core.ml.SpatialStemPcm
 import android.content.BroadcastReceiver
 import com.aistudio.mediatool.core.MediaCachePins
 import com.aistudio.mediatool.core.SpatialStorageBudget
@@ -22,9 +23,6 @@ import com.aistudio.mediatool.core.media.OwnedFfmpeg
 import com.arthenica.ffmpegkit.ReturnCode
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -70,55 +68,6 @@ class MultiLayerAudioPlayer(
         val sourceUriText: String? = null,
         val sampleRate: Int = DEFAULT_SAMPLE_RATE,
     )
-
-    private class BufferedStereoPcmReader(private val raf: RandomAccessFile) {
-        private val buffer = ByteArray(65536) // 64 KB = 8,192 stereo float32 frames
-        private val byteBuf = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN)
-        private var bufPos = 0
-        private var bufLimit = 0
-        private var nextFramePos = 0L
-
-        fun seekFrame(frame: Long) {
-            if (frame == nextFramePos) return
-            bufPos = 0
-            bufLimit = 0
-            raf.seek(frame * BYTES_PER_FRAME)
-            nextFramePos = frame
-        }
-
-        fun readFrames(dstFlat: FloatArray, dstFloatOffset: Int, maxFrames: Int): Int {
-            var totalRead = 0
-            while (totalRead < maxFrames) {
-                val availBytes = bufLimit - bufPos
-                if (availBytes < BYTES_PER_FRAME) {
-                    if (availBytes > 0) {
-                        System.arraycopy(buffer, bufPos, buffer, 0, availBytes)
-                    }
-                    val n = raf.read(buffer, availBytes, buffer.size - availBytes)
-                    if (n <= 0) break
-                    bufPos = 0
-                    bufLimit = availBytes + n
-                }
-                val availFrames = (bufLimit - bufPos) / BYTES_PER_FRAME
-                if (availFrames <= 0) break
-                val take = minOf(maxFrames - totalRead, availFrames)
-                byteBuf.position(bufPos)
-                var dstIdx = dstFloatOffset + totalRead * 2
-                for (i in 0 until take) {
-                    dstFlat[dstIdx++] = byteBuf.float
-                    dstFlat[dstIdx++] = byteBuf.float
-                }
-                bufPos += take * BYTES_PER_FRAME
-                totalRead += take
-                nextFramePos += take.toLong()
-            }
-            return totalRead
-        }
-
-        fun close() {
-            raf.close()
-        }
-    }
 
     private val context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -324,7 +273,7 @@ class MultiLayerAudioPlayer(
         }
     }
 
-    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>, referenceUri: Uri? = null): Boolean = loadExclusive {
+    suspend fun loadStems(stems: List<Pair<SoundstageLayer, File>>, referenceUri: Uri? = null, spatial: SpatialStemPcm? = null): Boolean = loadExclusive {
         if (stems.isEmpty() || stems.size > MAX_SPEAKERS ||
             stems.map { it.first }.distinct().size != stems.size ||
             stems.any { !it.second.isFile || it.second.length() <= 0L }) return@loadExclusive false
@@ -343,7 +292,18 @@ class MultiLayerAudioPlayer(
             pinned = true
             val decoded = mutableListOf<LoadedStemTrack>()
             var maxFrames = 0L
-            val targetRate = MediaCachePins.retainFiles(stems.map { it.second }).use {
+            val targetRate = if (spatial != null) {
+                for ((index, pair) in stems.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    val (layer, source) = pair
+                    val pcm = File(workDir, "stem_${index}_${layer.name.lowercase()}.f32")
+                    spatial.adopt(source, pcm)
+                    val frames = pcm.length() / BYTES_PER_FRAME
+                    maxFrames = maxOf(maxFrames, frames)
+                    decoded += LoadedStemTrack(layer, pcm, pcm, frames, sampleRate = spatial.sampleRate)
+                }
+                spatial.sampleRate
+            } else MediaCachePins.retainFiles(stems.map { it.second }).use {
                 val probedRate = stems.mapNotNull { probeSampleRate(it.second) }.maxOrNull() ?: DEFAULT_SAMPLE_RATE
                 for ((index, pair) in stems.withIndex()) {
                     currentCoroutineContext().ensureActive()
@@ -364,7 +324,9 @@ class MultiLayerAudioPlayer(
             MediaProcessingForegroundController.update(context, decodeTaskId, "Đang kiểm tra độ dài, pha và chất lượng các lớp")
             val reference = File(workDir, "quality_reference.f32")
             var referenceReason: String? = if (referenceUri == null) "Chưa xác minh được tệp gốc của bộ lớp." else null
-            val quality = try {
+            val quality = if (spatial != null) {
+                StemQualityInspector.inspect(decoded.map { it.pcmFile }, spatial.reference, sampleRate = targetRate)
+            } else try {
                 val usable = if (referenceUri == null) false else try {
                     SpatialStorageBudget.requireFree(workDir, SpatialStorageBudget.framesBytes(maxFrames), "đối chiếu tệp gốc")
                     val input = if (referenceUri.scheme == "file") referenceUri.path else
@@ -620,35 +582,6 @@ class MultiLayerAudioPlayer(
         cacheDir = null
     }
 
-    private fun readTrackBlock(
-        reader: BufferedStereoPcmReader,
-        seam: SpatialLoopSeam,
-        trackFrames: Long,
-        startFrame: Long,
-        framesToRead: Int,
-        loop: Boolean,
-        dstFlat: FloatArray,
-        dstFloatOffset: Int,
-    ) {
-        if (trackFrames <= 0L || framesToRead <= 0) return
-        var filled = 0
-        var cursor = if (loop) startFrame % trackFrames else startFrame
-        while (filled < framesToRead) {
-            if (cursor >= trackFrames) {
-                if (!loop) break
-                cursor %= trackFrames
-            }
-            val want = minOf((framesToRead - filled).toLong(), trackFrames - cursor).toInt()
-            if (want <= 0) break
-            reader.seekFrame(cursor)
-            val got = reader.readFrames(dstFlat, dstFloatOffset + filled * 2, want)
-            check(got == want) { "Tệp PCM bị thiếu mẫu; hãy nạp lại nguồn âm thanh." }
-            if (loop) seam.apply(dstFlat, dstFloatOffset + filled * 2, got, cursor, startFrame + filled, totalFrames)
-            filled += got
-            cursor += got.toLong()
-        }
-    }
-
     private fun startPlaybackLoop() {
         val tracks = loadedTracks
         if (tracks.isEmpty()) return
@@ -736,7 +669,7 @@ class MultiLayerAudioPlayer(
             }
 
             var nativeSession: MultiSpatialSessionHandle? = null
-            val readers = mutableListOf<BufferedStereoPcmReader>()
+            var readAhead: PcmReadAhead? = null
             try {
                 check(audioTrack.state == AudioTrack.STATE_INITIALIZED &&
                     audioTrack.sampleRate == rate && audioTrack.channelCount == 2 &&
@@ -769,30 +702,9 @@ class MultiLayerAudioPlayer(
                 _hrtfStatus.value = PreviewHrtfStatus(loaded = true, activePath = activeSofaPath)
                 applyAudioTrackPlaybackParams(appliedConfig)
 
-                for (t in tracks) {
-                    val reader = RandomAccessFile(t.pcmFile, "r")
-                    try {
-                        check(reader.length() == Math.multiplyExact(t.frames, BYTES_PER_FRAME.toLong())) {
-                            "Dữ liệu PCM không đầy đủ."
-                        }
-                        readers += BufferedStereoPcmReader(reader)
-                    } catch (error: Throwable) {
-                        reader.close()
-                        throw error
-                    }
-                }
-                // Read endpoint samples once, not at each wrap or render block.
-                val loopSeams = tracks.mapIndexed { idx, track ->
-                    val reader = readers[idx]
-                    val n = minOf(track.frames, 2L).toInt()
-                    val head = FloatArray(n * 2)
-                    val tail = FloatArray(n * 2)
-                    reader.seekFrame(0L)
-                    check(reader.readFrames(head, 0, n) == n)
-                    reader.seekFrame(track.frames - n)
-                    check(reader.readFrames(tail, 0, n) == n)
-                    SpatialLoopSeam(track.frames, rate, head, tail)
-                }
+                val stream = PcmReadAhead(tracks.map { it.pcmFile }, tracks.map { it.frames }.toLongArray(),
+                    rate, BLOCK_FRAMES, totalFrames)
+                readAhead = stream
                 val flatInputs = FloatArray(numObjects * BLOCK_FRAMES * 2)
                 val mixedOutput = FloatArray(BLOCK_FRAMES * 2)
                 val previousOutput = FloatArray(BLOCK_FRAMES * 2)
@@ -833,8 +745,8 @@ class MultiLayerAudioPlayer(
                     updatePlayedFrames()
                     bufferController.observe(performance.sampleTrack(audioTrack))
                 }
-                fun renderBlock() {
-                    val started = System.nanoTime()
+                // Include consumer stalls and copies in the p99/deadline histogram.
+                fun renderBlock(started: Long = System.nanoTime()) {
                     activeSession.processMultiInterleaved(flatInputs, mixedOutput, BLOCK_FRAMES)
                     val fade = transition
                     val old = previousSession
@@ -1005,26 +917,16 @@ class MultiLayerAudioPlayer(
                     }
 
                     val framesToRead = minOf(BLOCK_FRAMES.toLong(), totalFrames - currentFrame).toInt()
-                    Arrays.fill(flatInputs, 0f)
-                    val readStarted = System.nanoTime()
-
+                    var loops = 0
                     for (obj in 0 until numObjects) {
-                        val trackFrames = tracks[obj].frames.takeIf { it > 0L } ?: totalFrames
-                        val pose = currentPoseFor(obj, appliedConfig, appliedCustomPoses)
-                        readTrackBlock(
-                            reader = readers[obj],
-                            seam = loopSeams[obj],
-                            trackFrames = trackFrames,
-                            startFrame = currentFrame,
-                            framesToRead = framesToRead,
-                            loop = pose.loop,
-                            dstFlat = flatInputs,
-                            dstFloatOffset = obj * BLOCK_FRAMES * 2,
-                        )
+                        if (currentPoseFor(obj, appliedConfig, appliedCustomPoses).loop) {
+                            loops = loops or (1 shl obj)
+                        }
                     }
-
+                    val readStarted = System.nanoTime()
+                    stream.read(currentFrame, loops, flatInputs)
                     performance.recordDiskRead(System.nanoTime() - readStarted)
-                    renderBlock()
+                    renderBlock(readStarted)
                     currentFrame += framesToRead
                     var framesToWrite = framesToRead
                     if (currentFrame >= totalFrames) {
@@ -1045,7 +947,7 @@ class MultiLayerAudioPlayer(
                 playing.set(false)
                 _isPlaying.value = false
                 abandonPlaybackAudioFocus()
-                readers.forEach { runCatching { it.close() } }
+                readAhead?.close()
                 val initFailed = _hrtfStatus.value.failed && !_hrtfStatus.value.loaded
                 finishTransition()
                 _hrtfStatus.value = PreviewHrtfStatus(failed = initFailed, requestedPath = activeSofaPath)

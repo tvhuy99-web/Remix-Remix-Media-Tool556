@@ -75,7 +75,7 @@ class SpectrogramOnnxSeparator(
         runCatching { activeRunOptions?.setTerminate(true) }
     }
 
-    fun separate(inputUri: Uri): Flow<SeparationState> = flow {
+    fun separate(inputUri: Uri, spatial: SpatialStemPcm? = null): Flow<SeparationState> = flow<SeparationState> {
         cancelRequested.set(false)
         val pipelineStartedAt = SystemClock.elapsedRealtime()
         val sourceId = DiagnosticRedactor.stableId(inputUri.toString())
@@ -430,7 +430,7 @@ class SpectrogramOnnxSeparator(
             }
 
             val qualityStartedAt = SystemClock.elapsedRealtime()
-            val stemMap = if (model.mode == StemMode.FOUR_STEM) {
+            val stemMap: LinkedHashMap<String, File> = if (model.mode == StemMode.FOUR_STEM) {
                 linkedMapOf(
                     "vocals" to tempRawVocals,
                     "music" to tempRawMusic,
@@ -463,6 +463,13 @@ class SpectrogramOnnxSeparator(
                 report = qualityReport,
                 analysisElapsedMs = SystemClock.elapsedRealtime() - qualityStartedAt,
             )
+            if (spatial != null) {
+                val pcm = spatial.take(tempRawMix, stemMap, sampleRate, channels,
+                    qualityReport.sharedGainDb)
+                emit(SeparationState.Progress(1f))
+                emit(pcm)
+                return@flow
+            }
             val outputFilterArgs = StemPcmToolkit.buildOutputFilterArguments(sharedGainDb = qualityReport.sharedGainDb)
 
             checkpoint("spec_onnx_encoding", 0.88f)
